@@ -11,6 +11,7 @@
 #include "common/threads.h"
 #include "common/timer.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -492,6 +493,12 @@ void WindowContext::ProcessEvent(double time_s) {
 			case SDLK_F8:
 				if (pressed) {
 					Controller::CycleKeyboardPlayer();
+				}
+				return;
+			case SDLK_F9:
+				if (pressed) {
+					// Two frames: one of each in an alternating (ping-pong) pair.
+					TextureCacheTraceFrames(2);
 				}
 				return;
 #if defined(__APPLE__)

@@ -24,6 +24,10 @@
 
 namespace Libs::Graphics {
 
+// Logs every texture-cache lookup, guest upload and free for the next frames.
+void TextureCacheTraceFrames(uint32_t frames) noexcept;
+
+
 struct GraphicContext;
 class Buffer;
 class BufferCache;

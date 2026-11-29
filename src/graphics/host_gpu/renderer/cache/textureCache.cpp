@@ -20,6 +20,8 @@
 
 #include <algorithm>
 #include <array>
+#include <fmt/format.h>
+#include <atomic>
 #include <bit>
 #include <cinttypes>
 #include <cstring>
@@ -31,6 +33,45 @@
 #include <vulkan/vulkan_format_traits.hpp>
 
 namespace Libs::Graphics {
+
+namespace TextureTrace {
+
+// F9 trace: every texture-cache lookup, guest upload and free for the next frames.
+std::atomic<uint32_t> g_frames {0};
+
+[[nodiscard]] bool Active() noexcept {
+	return g_frames.load(std::memory_order_relaxed) != 0;
+}
+
+[[nodiscard]] const char* BindingName(TextureCache::BindingType type) noexcept {
+	switch (type) {
+		case TextureCache::BindingType::Texture: return "texture";
+		case TextureCache::BindingType::Storage: return "storage";
+		case TextureCache::BindingType::RenderTarget: return "render-target";
+		case TextureCache::BindingType::DepthTarget: return "depth-target";
+		case TextureCache::BindingType::VideoOut: return "video-out";
+	}
+	return "?";
+}
+
+void Log(const char* event, const char* detail, uint64_t frame, ImageId id, const Image& image) {
+	const auto& info = image.info;
+	LOGF("TextureTrace frame=%" PRIu64 " %s %s id=%u addr=0x%016" PRIx64 " size=0x%" PRIx64
+	     " %s %ux%ux%u mips=%u layers=%u gpu=%d buf=%d cpu=%d\n",
+	     frame, event, detail, id.index, info.data.address, info.data.size,
+	     vk::to_string(info.pixel_format).c_str(), info.extent.width, info.extent.height,
+	     info.extent.depth, info.resources.levels, info.resources.layers,
+	     image.IsGpuModified() ? 1 : 0, image.IsBufferModified() ? 1 : 0,
+	     image.IsCpuDirty() ? 1 : 0);
+}
+
+} // namespace TextureTrace
+
+void TextureCacheTraceFrames(uint32_t frames) noexcept {
+	TextureTrace::g_frames.store(frames, std::memory_order_relaxed);
+	LOGF("TextureTrace: tracing the next %u frames\n", frames);
+}
+
 
 namespace {
 
@@ -282,6 +323,9 @@ void TextureCache::DeleteImage(ImageId id) {
 }
 
 void TextureCache::FreeImage(ImageId id) {
+	if (TextureTrace::Active()) {
+		TextureTrace::Log("free", "", m_gc_tick, id, m_slot_images[id]);
+	}
 	m_slot_images[id].ClearGpuModified();
 	DeleteImage(id);
 }
@@ -1017,6 +1061,9 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 
 void TextureCache::InitializeImage(ImageId id) {
 	auto& image = m_slot_images[id];
+	if (TextureTrace::Active()) {
+		TextureTrace::Log("upload-from-guest", "", m_gc_tick, id, image);
+	}
 	TrackImage(id);
 	if (image.info.metadata.compression != VideoOutCompression::Uncompressed) {
 		image.RefreshComplete();
@@ -1324,7 +1371,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		Common::SmallVector<ImageId, 8> candidates;
 		ForEachImageInRegion(desc.info.data.address, desc.info.data.size,
 		                     [&](ImageId id, Image&) { candidates.push_back(id); });
-		bool block_alias = false;
+		bool        block_alias = false;
+		const char* how         = "overlap";
 
 		for (const auto id: candidates) {
 			const auto& image = m_slot_images[id];
@@ -1345,6 +1393,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			if (image.info.resources.levels == desc.info.resources.levels &&
 			    SameBacking(image.info, desc.info, exact_format)) {
 				result = id;
+				how    = "exact";
 			} else if (image.SafeToDownload() &&
 			           BcAlias::Matches(desc.info, image.info)) {
 				block_alias = true;
@@ -1406,6 +1455,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			}
 		}
 		if (!result) {
+			how            = "new";
 			result         = InsertImage(desc.info);
 			auto& inserted = m_slot_images[result];
 			if (m_buffer_cache.HasGpuDirtyBytes(inserted.info.data.address,
@@ -1428,6 +1478,12 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		}
 		image.tick_accessed_last = m_gc_tick;
 		TouchImage(image);
+		if (TextureTrace::Active()) {
+			const auto detail = fmt::format("{}/{} want={} {}x{}", TextureTrace::BindingName(desc.type),
+			                                how, vk::to_string(desc.info.pixel_format),
+			                                desc.info.extent.width, desc.info.extent.height);
+			TextureTrace::Log("find", detail.c_str(), m_gc_tick, result, image);
+		}
 	}
 	MaterializeColorClear(result, desc, metadata_base_layer);
 	if (desc.type == BindingType::VideoOut &&
@@ -1521,6 +1577,9 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) {
 	std::scoped_lock lock {m_lock};
 	auto&            image = m_slot_images[id];
+	if (TextureTrace::Active()) {
+		TextureTrace::Log("bind", "render-target", m_gc_tick, id, image);
+	}
 	if (!image.registered || image.depth_id || image.binding.needs_rebind) {
 		EXIT("TextureCache: color target requires rediscovery before final acquisition\n");
 	}
@@ -2147,6 +2206,10 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;
+	if (const auto frames = TextureTrace::g_frames.load(std::memory_order_relaxed); frames != 0) {
+		TextureTrace::g_frames.store(frames - 1, std::memory_order_relaxed);
+		LOGF("TextureTrace ===== end of frame %" PRIu64 " (%u left) =====\n", tick, frames - 1);
+	}
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
 	}
