@@ -359,10 +359,12 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	const auto& program   = input_info.stage.module->info;
 	const auto& resources = *input_info.stage.resources;
+	// Keep metadata-producing dispatches on the native shader path. The metadata
+	// shortcut cannot prove that a shader has no additional side effects, so replacing
+	// the entire dispatch with a metadata clear can silently drop unrelated writes.
 	if (resources.specialization_reads.empty() &&
-	    (TryConsumeComputeMetaClear(input_info, buffer) ||
-	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
-	                           thread_group_z, mode))) {
+	    TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
+	                          thread_group_z, mode)) {
 		ResetBindings();
 		return;
 	}
