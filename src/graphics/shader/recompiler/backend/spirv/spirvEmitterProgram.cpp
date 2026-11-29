@@ -231,7 +231,16 @@ void Invoke(Return (*emit)(Context&, Args...), ValueEmitContext& ctx, const IR::
 	}(std::index_sequence_for<Args...> {});
 }
 
+void EmitDirectInstructionBody(ValueEmitContext& ctx, const IR::Inst& inst);
+
 void EmitDirectInstruction(ValueEmitContext& ctx, const IR::Inst& inst) {
+	EmitDirectInstructionBody(ctx, inst);
+	if (ctx.state.nan_trace) {
+		EmitNanTrace(ctx, inst);
+	}
+}
+
+void EmitDirectInstructionBody(ValueEmitContext& ctx, const IR::Inst& inst) {
 	using Op = IR::ValueOpcode;
 	const auto op = inst.GetOpcode();
 	if (ctx.half != 0 &&

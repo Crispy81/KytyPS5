@@ -22,6 +22,7 @@
 #include "kernel/memory.h"
 #include "loader/systemContent.h"
 
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -178,8 +179,9 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 }
 
 std::filesystem::path ShaderStorePath() {
+	// A NaN trace bakes its buffer address into the traced shader, which must not be stored.
 	if (KYTY_BUILD != KYTY_BUILD_RELEASE || !Config::ShaderCacheEnabled() ||
-	    Config::GraphicsDebugDumpEnabled()) {
+	    Config::GraphicsDebugDumpEnabled() || std::getenv("KYTY_NAN_TRACE_SHADER") != nullptr) {
 		return {};
 	}
 	const auto title_id = PipelineCacheTitleId();

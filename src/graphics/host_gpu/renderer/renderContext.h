@@ -64,6 +64,7 @@ public:
 	void               UnmapMemory(uint64_t vaddr, uint64_t size);
 	void               PrepareBda();
 	void               RunGarbageCollector();
+	void               ReportNanTrace();
 
 	void AddInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id);
 	void DeleteInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id);
@@ -98,6 +99,12 @@ private:
 	bool                      m_fault_process_pending = false;
 
 	std::unique_ptr<RayTracing> m_ray_tracing;
+
+	// NaN trace (diagnostics): device-address buffer the instrumented shader writes.
+
+	std::unique_ptr<Buffer> m_nan_trace_buffer;
+
+	uint32_t                m_nan_trace_reported = 0;
 
 	Common::Mutex                        m_interrupt_mutex;
 	std::vector<InterruptEqRegistration> m_interrupt_eqs;

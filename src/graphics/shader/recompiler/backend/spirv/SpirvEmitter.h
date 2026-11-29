@@ -28,6 +28,16 @@ struct Profile {
 
 inline constexpr Profile DefaultProfile {};
 
+// Diagnostics: instruments one mesh shader to record, through a device address, the IR
+// instruction that first turns non-NaN float inputs into a NaN. Set before shaders compile.
+struct NanTraceTarget {
+	uint64_t shader_hash    = 0;
+	uint64_t buffer_address = 0;
+	uint32_t capacity       = 0; // Instructions with a histogram slot.
+};
+inline constexpr uint32_t NanTraceHeaderWords = 16;
+void                      SetNanTraceTarget(const NanTraceTarget& target);
+
 // Resets and writes backend IDs and descriptor indices; do not emit the same program concurrently.
 std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo input_info,
                                   IR::PushData::Window push_data       = {},

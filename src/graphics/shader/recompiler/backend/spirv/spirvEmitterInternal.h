@@ -144,6 +144,13 @@ struct EmitterState {
 	uint32_t                   sampler_pointer_type                  = 0;
 	uint32_t                   main_func                             = 0;
 	uint32_t                   mesh_guest_func                       = 0;
+	// NaN trace (diagnostics): per-lane first origin index and its operand/result bits.
+	bool                                          nan_trace          = false;
+	uint64_t                                      nan_trace_address  = 0;
+	uint32_t                                      nan_trace_capacity = 0;
+	uint32_t                                      nan_first_variable = 0;
+	std::array<uint32_t, 4>                       nan_sample_variables {};
+	std::unordered_map<const IR::Inst*, uint32_t> nan_trace_index;
 	uint32_t                   mesh_allocation                       = 0;
 	std::array<uint32_t, 2>    mesh_primitive_data                   {};
 	uint32_t                   mesh_primitive_id                     = 0;
@@ -253,6 +260,10 @@ inline uint32_t Select(EmitterState& state, uint32_t type, uint32_t condition, u
 	state.builder.AddFunction(spv::OpSelect, type, result, condition, true_value, false_value);
 	return result;
 }
+
+struct ValueEmitContext;
+// NaN trace (diagnostics): records whether this float instruction created a NaN.
+void EmitNanTrace(ValueEmitContext& ctx, const IR::Inst& inst);
 
 struct ValueEmitContext {
 	explicit ValueEmitContext(EmitterState& state_): state(state_) {}

@@ -1,4 +1,20 @@
+#include "common/logging/log.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
+
+#include <cinttypes>
+#include <string>
+
+namespace Libs::Graphics::ShaderRecompiler::Spirv {
+
+namespace {
+NanTraceTarget g_nan_trace_target;
+} // namespace
+
+void SetNanTraceTarget(const NanTraceTarget& target) {
+	g_nan_trace_target = target;
+}
+
+} // namespace Libs::Graphics::ShaderRecompiler::Spirv
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 namespace {
@@ -107,7 +123,162 @@ void DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
 	                                    spv::BuiltInPrimitiveTriangleIndicesEXT};
 	state.builder.AddAnnotation(spv::OpDecorate, state.mesh_primitives, spv::DecorationBuiltIn,
 	                            indices[mesh.output_primitive_size - 1u]);
+
+	const auto& target = g_nan_trace_target;
+	if (target.shader_hash != 0 && target.shader_hash == state.program.shader_hash) {
+		const bool physical_addresses =
+		    state.program.info.uses_dma || state.program.info.uses_image_heap ||
+		    state.program.info.uses_device_address || state.program.info.ray_query;
+		if (!physical_addresses) {
+			LOGF("NanTrace: shader %016" PRIx64 " has no device addresses; not instrumented\n",
+			     state.program.shader_hash);
+		} else {
+			state.nan_trace          = true;
+			state.nan_trace_address  = target.buffer_address;
+			state.nan_trace_capacity = target.capacity;
+			state.nan_first_variable =
+			    MeshArray(state, spv::StorageClassPrivate, TypeU32(state), state.lane_count);
+			for (auto& variable: state.nan_sample_variables) {
+				variable = MeshArray(state, spv::StorageClassPrivate, TypeU32(state),
+				                     state.lane_count);
+			}
+			LOGF("NanTrace: instrumenting mesh shader %016" PRIx64 "\n", state.program.shader_hash);
+		}
+	}
 }
+
+namespace {
+
+uint32_t NanTracePointer(EmitterState& state, uint32_t word) {
+	const auto offset  = Unary(state, spv::OpUConvert, TypeU64(state),
+	                           Binary(state, spv::OpShiftLeftLogical, TypeU32(state), word,
+	                                  ConstantU32(state, 2u)));
+	const auto address = Binary(state, spv::OpIAdd, TypeU64(state),
+	                            ConstantU64(state, state.nan_trace_address), offset);
+	return Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), address);
+}
+
+uint32_t NanTraceAtomic(EmitterState& state, spv::Op op, uint32_t word, uint32_t value) {
+	const auto result = state.builder.AllocateId();
+	state.builder.AddFunction(op, TypeU32(state), result, NanTracePointer(state, word),
+	                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u), value);
+	return result;
+}
+
+void NanTraceStore(EmitterState& state, uint32_t word, uint32_t value) {
+	state.builder.AddFunction(spv::OpStore, NanTracePointer(state, word), value,
+	                          spv::MemoryAccessAlignedMask, 4u);
+}
+
+// Lanes start with no origin; after the guest function each lane reports its first origin.
+void EmitNanTraceBegin(EmitterState& state) {
+	for (uint32_t half = 0; half < state.lane_count; half++) {
+		state.builder.AddFunction(
+		    spv::OpStore,
+		    MeshElement(state, state.nan_first_variable, spv::StorageClassPrivate, TypeU32(state),
+		                ConstantU32(state, half)),
+		    ConstantU32(state, UINT32_MAX));
+	}
+}
+
+void EmitNanTraceEnd(EmitterState& state) {
+	const auto u32 = TypeU32(state);
+	for (uint32_t half = 0; half < state.lane_count; half++) {
+		const auto first = MeshLoad(state, state.nan_first_variable, spv::StorageClassPrivate, u32,
+		                            ConstantU32(state, half));
+		const auto has   = Binary(state, spv::OpINotEqual, TypeBool(state), first,
+		                          ConstantU32(state, UINT32_MAX));
+		const auto one   = Select(state, u32, has, ConstantU32(state, 1u), ConstantU32(state, 0u));
+		// Header: [0] lowest origin index, [1] lanes with an origin, [2] sample claim,
+		// [3] sample index, [4..6] sample float operands, [7] sample result.
+		(void)NanTraceAtomic(state, spv::OpAtomicUMin, ConstantU32(state, 0u), first);
+		(void)NanTraceAtomic(state, spv::OpAtomicIAdd, ConstantU32(state, 1u), one);
+		const auto capped = Select(state, u32, has,
+		                           Binary(state, spv::OpIAdd, u32, ConstantU32(state, NanTraceHeaderWords),
+		                                  first),
+		                           ConstantU32(state, NanTraceHeaderWords + state.nan_trace_capacity));
+		(void)NanTraceAtomic(state, spv::OpAtomicIAdd, capped, one);
+		const auto claim = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAtomicCompareExchange, u32, claim,
+		                          NanTracePointer(state, ConstantU32(state, 2u)),
+		                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u),
+		                          ConstantU32(state, 0u), one, ConstantU32(state, 0u));
+		const auto claimed = Binary(state, spv::OpLogicalAnd, TypeBool(state), has,
+		                            Binary(state, spv::OpIEqual, TypeBool(state), claim,
+		                                   ConstantU32(state, 0u)));
+		EmitIfCondition(state, claimed, [&] {
+			NanTraceStore(state, ConstantU32(state, 3u), first);
+			for (uint32_t sample = 0; sample < 4; sample++) {
+				NanTraceStore(state, ConstantU32(state, 4u + sample),
+				              MeshLoad(state, state.nan_sample_variables[sample],
+				                       spv::StorageClassPrivate, u32, ConstantU32(state, half)));
+			}
+		});
+	}
+}
+
+} // namespace
+
+void EmitNanTrace(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto& state = ctx.state;
+	if (inst.GetType() != IR::Type::F32 || inst.GetOpcode() == IR::ValueOpcode::Phi) {
+		return;
+	}
+	auto [found, inserted] = state.nan_trace_index.try_emplace(
+	    &inst, static_cast<uint32_t>(state.nan_trace_index.size()));
+	const auto index = found->second;
+	if (index >= state.nan_trace_capacity) {
+		return;
+	}
+	if (inserted) {
+		LOGF("NanTrace: shader %016" PRIx64 " index=%u op=%s args=%zu pc=0x%x\n",
+		     state.program.shader_hash, index,
+		     std::string(IR::ValueOpcodeName(inst.GetOpcode())).c_str(), inst.NumArgs(),
+		     state.current_block != nullptr ? state.current_block->start_pc : 0u);
+	}
+	const auto u32    = TypeU32(state);
+	const auto bool_t = TypeBool(state);
+	const auto result = ctx.Def(IR::Value(const_cast<IR::Inst*>(&inst)));
+	auto       any_input_nan = ConstantBool(state, false);
+	std::array<uint32_t, 3> operands {ConstantU32(state, 0u), ConstantU32(state, 0u),
+	                                  ConstantU32(state, 0u)};
+	uint32_t                float_args = 0;
+	for (size_t arg = 0; arg < inst.NumArgs(); arg++) {
+		if (inst.Arg(arg).GetType() != IR::Type::F32) {
+			continue;
+		}
+		const auto value = ctx.Arg(inst, arg);
+		any_input_nan    = Binary(state, spv::OpLogicalOr, bool_t, any_input_nan,
+		                          Unary(state, spv::OpIsNan, bool_t, value));
+		if (float_args < operands.size()) {
+			operands[float_args++] = Unary(state, spv::OpBitcast, u32, value);
+		}
+	}
+	const auto created = Binary(state, spv::OpLogicalAnd, bool_t,
+	                            Unary(state, spv::OpIsNan, bool_t, result),
+	                            Unary(state, spv::OpLogicalNot, bool_t, any_input_nan));
+	const auto lane    = ConstantU32(state, state.lane_half);
+	const auto first_pointer =
+	    MeshElement(state, state.nan_first_variable, spv::StorageClassPrivate, u32, lane);
+	const auto first = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, u32, first, first_pointer);
+	const auto take = Binary(state, spv::OpLogicalAnd, bool_t, created,
+	                         Binary(state, spv::OpIEqual, bool_t, first,
+	                                ConstantU32(state, UINT32_MAX)));
+	state.builder.AddFunction(spv::OpStore, first_pointer,
+	                          Select(state, u32, take, ConstantU32(state, index), first));
+	const std::array<uint32_t, 4> samples {operands[0], operands[1], operands[2],
+	                                       Unary(state, spv::OpBitcast, u32, result)};
+	for (uint32_t sample = 0; sample < samples.size(); sample++) {
+		const auto pointer = MeshElement(state, state.nan_sample_variables[sample],
+		                                 spv::StorageClassPrivate, u32, lane);
+		const auto old     = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, u32, old, pointer);
+		state.builder.AddFunction(spv::OpStore, pointer,
+		                          Select(state, u32, take, samples[sample], old));
+	}
+}
+
 
 uint32_t MeshOutputPointer(EmitterState& state, IR::StageOutputKind kind, uint32_t index) {
 	const auto output = std::ranges::find_if(state.outputs, [=](const OutputBinding& binding) {
@@ -153,8 +324,14 @@ void EmitMeshEntryPoint(EmitterState& state) {
 	state.builder.AddFunction(spv::OpFunction, TypeVoid(state), state.main_func,
 	                          spv::FunctionControlMaskNone, TypeFunction(state));
 	EmitLabel(state, state.builder.AllocateId());
+	if (state.nan_trace) {
+		EmitNanTraceBegin(state);
+	}
 	state.builder.AddFunction(spv::OpFunctionCall, TypeVoid(state), state.builder.AllocateId(),
 	                          state.mesh_guest_func);
+	if (state.nan_trace) {
+		EmitNanTraceEnd(state);
+	}
 	// All guest waves finish before the uniform Vulkan allocation and output stores.
 	EmitBarrier(state);
 	const auto vertices   = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup,
