@@ -272,6 +272,8 @@ private:
 	void ValidateImageDesc(const ImageDesc& desc) const;
 
 	[[nodiscard]] bool DownloadImageMemory(ImageId id);
+	// F9 trace: reads back the colour images written this frame and logs their statistics.
+	void TraceImageStatistics(uint64_t frame);
 	[[nodiscard]] bool DownloadQueuedImages();
 
 	GraphicContext&                                   m_graphics;

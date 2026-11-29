@@ -20,17 +20,21 @@
 
 #include <algorithm>
 #include <array>
-#include <fmt/format.h>
 #include <atomic>
 #include <bit>
 #include <cinttypes>
+#include <cmath>
 #include <cstring>
+#include <fmt/format.h>
 #include <limits>
 #include <mutex>
 #include <span>
+#include <string>
 #include <tuple>
 #include <utility>
+#include <vector>
 #include <vulkan/vulkan_format_traits.hpp>
+#include <xxhash.h>
 
 namespace Libs::Graphics {
 
@@ -65,6 +69,173 @@ void Log(const char* event, const char* detail, uint64_t frame, ImageId id, cons
 	     info.extent.depth, info.resources.levels, info.resources.layers,
 	     image.IsGpuModified() ? 1 : 0, image.IsBufferModified() ? 1 : 0,
 	     image.IsCpuDirty() ? 1 : 0);
+}
+
+// Colour images bound for writing in the traced frame; guarded by the texture cache lock.
+std::vector<uint32_t> g_written;
+
+void NoteWritten(ImageId id) {
+	if (std::find(g_written.begin(), g_written.end(), id.index) == g_written.end()) {
+		g_written.push_back(id.index);
+	}
+}
+
+[[nodiscard]] float HalfToFloat(uint16_t h) {
+	const uint32_t sign = (h >> 15u) & 1u;
+	const uint32_t exp  = (h >> 10u) & 0x1fu;
+	const uint32_t mant = h & 0x3ffu;
+	float          v    = 0.0f;
+	if (exp == 0) {
+		v = std::ldexp(static_cast<float>(mant), -24);
+	} else if (exp == 31) {
+		v = mant != 0 ? std::numeric_limits<float>::quiet_NaN()
+		              : std::numeric_limits<float>::infinity();
+	} else {
+		v = std::ldexp(static_cast<float>(mant | 0x400u), static_cast<int>(exp) - 25);
+	}
+	return sign != 0 ? -v : v;
+}
+
+// Unsigned small floats with a 5-bit exponent (B10G11R11).
+[[nodiscard]] float SmallFloat(uint32_t bits, uint32_t mantissa_bits) {
+	const uint32_t exp  = bits >> mantissa_bits;
+	const uint32_t mant = bits & ((1u << mantissa_bits) - 1u);
+	if (exp == 0) {
+		return std::ldexp(static_cast<float>(mant), -14 - static_cast<int>(mantissa_bits));
+	}
+	if (exp == 31) {
+		return mant != 0 ? std::numeric_limits<float>::quiet_NaN()
+		                 : std::numeric_limits<float>::infinity();
+	}
+	return std::ldexp(static_cast<float>(mant | (1u << mantissa_bits)),
+	                  static_cast<int>(exp) - 15 - static_cast<int>(mantissa_bits));
+}
+
+// Decodes one texel into up to four channels; false for formats the statistics skip.
+[[nodiscard]] bool DecodeTexel(vk::Format format, const uint8_t* texel, std::array<double, 4>& out,
+                               uint32_t& channels) {
+	const auto u8  = [&](int i) { return texel[i] / 255.0; };
+	const auto u16 = [&](int i) {
+		uint16_t v;
+		std::memcpy(&v, texel + 2 * i, 2);
+		return v;
+	};
+	const auto u32 = [&](int i) {
+		uint32_t v;
+		std::memcpy(&v, texel + 4 * i, 4);
+		return v;
+	};
+	switch (format) {
+		case vk::Format::eR8Unorm: channels = 1; out[0] = u8(0); return true;
+		case vk::Format::eR8Uint: channels = 1; out[0] = texel[0]; return true;
+		case vk::Format::eR8G8Unorm: channels = 2; out = {u8(0), u8(1)}; return true;
+		case vk::Format::eR8G8B8A8Unorm:
+		case vk::Format::eR8G8B8A8Srgb:
+		case vk::Format::eB8G8R8A8Unorm:
+		case vk::Format::eB8G8R8A8Srgb: channels = 4; out = {u8(0), u8(1), u8(2), u8(3)}; return true;
+		case vk::Format::eR8G8B8A8Snorm:
+			channels = 4;
+			for (int i = 0; i < 4; i++) out[i] = static_cast<int8_t>(texel[i]) / 127.0;
+			return true;
+		case vk::Format::eA2B10G10R10UnormPack32:
+		case vk::Format::eA2R10G10B10UnormPack32: {
+			const auto v = u32(0);
+			channels     = 4;
+			out = {(v & 0x3ffu) / 1023.0, ((v >> 10u) & 0x3ffu) / 1023.0,
+			       ((v >> 20u) & 0x3ffu) / 1023.0, (v >> 30u) / 3.0};
+			return true;
+		}
+		case vk::Format::eB10G11R11UfloatPack32: {
+			const auto v = u32(0);
+			channels     = 3;
+			out = {SmallFloat(v & 0x7ffu, 6), SmallFloat((v >> 11u) & 0x7ffu, 6),
+			       SmallFloat(v >> 22u, 5)};
+			return true;
+		}
+		case vk::Format::eR16Sfloat: channels = 1; out[0] = HalfToFloat(u16(0)); return true;
+		case vk::Format::eR16G16Sfloat:
+			channels = 2;
+			out      = {HalfToFloat(u16(0)), HalfToFloat(u16(1))};
+			return true;
+		case vk::Format::eR16G16B16A16Sfloat:
+			channels = 4;
+			for (int i = 0; i < 4; i++) out[i] = HalfToFloat(u16(i));
+			return true;
+		case vk::Format::eR16Unorm: channels = 1; out[0] = u16(0) / 65535.0; return true;
+		case vk::Format::eR16Snorm:
+			channels = 1;
+			out[0]   = static_cast<int16_t>(u16(0)) / 32767.0;
+			return true;
+		case vk::Format::eR16G16B16A16Unorm:
+			channels = 4;
+			for (int i = 0; i < 4; i++) out[i] = u16(i) / 65535.0;
+			return true;
+		case vk::Format::eR16G16B16A16Snorm:
+			channels = 4;
+			for (int i = 0; i < 4; i++) out[i] = static_cast<int16_t>(u16(i)) / 32767.0;
+			return true;
+		case vk::Format::eR32Sfloat:
+		case vk::Format::eR32G32Sfloat:
+		case vk::Format::eR32G32B32A32Sfloat:
+			channels = static_cast<uint32_t>(vk::blockSize(format) / 4);
+			for (uint32_t i = 0; i < channels; i++) {
+				float f;
+				std::memcpy(&f, texel + 4 * i, 4);
+				out[i] = f;
+			}
+			return true;
+		case vk::Format::eR32Uint:
+		case vk::Format::eR32G32Uint:
+		case vk::Format::eR32G32B32A32Uint:
+			channels = static_cast<uint32_t>(vk::blockSize(format) / 4);
+			for (uint32_t i = 0; i < channels; i++) out[i] = u32(static_cast<int>(i));
+			return true;
+		case vk::Format::eR32Sint:
+			channels = 1;
+			out[0]   = static_cast<int32_t>(u32(0));
+			return true;
+		default: return false;
+	}
+}
+
+void LogStatistics(uint64_t frame, uint32_t id, uint64_t address, vk::Format format,
+                   uint32_t width, uint32_t height, const uint8_t* data, uint64_t size) {
+	const auto hash = XXH3_64bits(data, static_cast<size_t>(size));
+	const auto texel_size = vk::blockSize(format);
+	std::array<double, 4> sum {}, low {}, high {};
+	low.fill(std::numeric_limits<double>::max());
+	high.fill(std::numeric_limits<double>::lowest());
+	uint64_t nan = 0, inf = 0, texels = 0;
+	uint32_t channels = 0;
+	for (uint64_t offset = 0; offset + texel_size <= size; offset += texel_size) {
+		std::array<double, 4> value {};
+		if (!DecodeTexel(format, data + offset, value, channels)) {
+			break;
+		}
+		texels++;
+		for (uint32_t c = 0; c < channels; c++) {
+			if (std::isnan(value[c])) {
+				nan++;
+				continue;
+			}
+			if (std::isinf(value[c])) {
+				inf++;
+				continue;
+			}
+			sum[c] += value[c];
+			low[c]  = std::min(low[c], value[c]);
+			high[c] = std::max(high[c], value[c]);
+		}
+	}
+	std::string channel_text;
+	for (uint32_t c = 0; c < channels && texels != 0; c++) {
+		channel_text += fmt::format(" c{}={:.4g}/{:.4g}/{:.4g}", c, low[c],
+		                            sum[c] / static_cast<double>(texels), high[c]);
+	}
+	LOGF("TextureTrace stats frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " %s %ux%u hash=%016" PRIx64
+	     " nan=%" PRIu64 " inf=%" PRIu64 "%s\n",
+	     frame, id, address, vk::to_string(format).c_str(), width, height, hash, nan, inf,
+	     texels == 0 ? " (format not decoded)" : channel_text.c_str());
 }
 
 } // namespace TextureTrace
@@ -1485,6 +1656,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		image.tick_accessed_last = m_gc_tick;
 		TouchImage(image);
 		if (TextureTrace::Active()) {
+			if (desc.type == BindingType::RenderTarget || desc.type == BindingType::Storage) {
+				TextureTrace::NoteWritten(result);
+			}
 			const auto detail = fmt::format("{}/{} want={} {}x{}", TextureTrace::BindingName(desc.type),
 			                                how, vk::to_string(desc.info.pixel_format),
 			                                desc.info.extent.width, desc.info.extent.height);
@@ -1584,6 +1758,7 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) 
 	std::scoped_lock lock {m_lock};
 	auto&            image = m_slot_images[id];
 	if (TextureTrace::Active()) {
+		TextureTrace::NoteWritten(id);
 		TextureTrace::Log("bind", "render-target", m_gc_tick, id, image);
 	}
 	if (!image.registered || image.depth_id || image.binding.needs_rebind) {
@@ -2213,6 +2388,7 @@ void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;
 	if (const auto frames = TextureTrace::g_frames.load(std::memory_order_relaxed); frames != 0) {
+		TraceImageStatistics(tick);
 		TextureTrace::g_frames.store(frames - 1, std::memory_order_relaxed);
 		LOGF("TextureTrace ===== end of frame %" PRIu64 " (%u left) =====\n", tick, frames - 1);
 	}
@@ -2301,6 +2477,60 @@ bool TextureCache::DownloadQueuedImages() {
 	}
 	m_download_images.clear();
 	return downloaded;
+}
+
+void TextureCache::TraceImageStatistics(uint64_t frame) {
+	const auto written = std::exchange(TextureTrace::g_written, {});
+	if (!m_scheduler.Active()) {
+		LOGF("TextureTrace: no active command buffer; skipping image statistics\n");
+		return;
+	}
+	for (const auto index: written) {
+		const ImageId id {index};
+		const auto*   found = m_slot_images.try_get(id);
+		if (found == nullptr || !found->registered) {
+			continue;
+		}
+		auto& image = m_slot_images[id];
+		const auto& backing = image.backing;
+		if (image.depth_id || image.info.IsDepth() || image.info.IsBlock() ||
+		    backing.samples != 1 || backing.image_type != vk::ImageType::e2D ||
+		    backing.image == nullptr) {
+			continue;
+		}
+		const uint64_t texel = vk::blockSize(backing.format);
+		const uint64_t size  = uint64_t {backing.extent.width} * backing.extent.height * texel;
+		if (size == 0) {
+			continue;
+		}
+		auto download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)
+		                    .MapDownload(size, std::max<uint64_t>(texel, 16));
+		vk::BufferImageCopy copy {};
+		copy.bufferOffset     = download.offset;
+		copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+		copy.imageExtent      = {backing.extent.width, backing.extent.height, 1};
+		image.Download({&copy, 1}, download.buffer->Handle(), download.offset, size);
+		vk::BufferMemoryBarrier barrier {};
+		barrier.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
+		barrier.dstAccessMask       = vk::AccessFlagBits::eHostRead;
+		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.buffer              = download.buffer->Handle();
+		barrier.offset              = download.offset;
+		barrier.size                = size;
+		m_scheduler.EndRendering();
+		m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+		                                               vk::PipelineStageFlagBits::eHost, {}, 0,
+		                                               nullptr, 1, &barrier, 0, nullptr);
+		m_scheduler.DeferPriorityOperation(
+		    [download = std::move(download), frame, index, address = image.info.data.address,
+		     format = backing.format, width = backing.extent.width,
+		     height = backing.extent.height, size] {
+			    download.buffer->Invalidate(download.offset, size);
+			    TextureTrace::LogStatistics(frame, index, address, format, width, height,
+			                                download.mapped, size);
+		    });
+	}
 }
 
 } // namespace Libs::Graphics
