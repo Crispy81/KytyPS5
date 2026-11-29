@@ -36,7 +36,7 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 			constexpr uint32_t capacity = 32768;
 			const auto         words    = ShaderRecompiler::Spirv::NanTraceHeaderWords + capacity + 1;
 			m_nan_trace_buffer          = std::make_unique<Buffer>(
-			    graphics, m_command_scheduler, MemoryUsage::Upload, 0,
+			    graphics, m_command_scheduler, MemoryUsage::Download, 0,
 			    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress,
 			    uint64_t {words} * 4u);
 			auto* data = reinterpret_cast<uint32_t*>(m_nan_trace_buffer->Mapped().data());
