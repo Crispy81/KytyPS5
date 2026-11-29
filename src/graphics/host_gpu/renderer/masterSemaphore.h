@@ -9,10 +9,11 @@
 namespace Libs::Graphics {
 
 struct GraphicContext;
+class CommandScheduler;
 
 class MasterSemaphore {
 public:
-	explicit MasterSemaphore(GraphicContext& graphics);
+	explicit MasterSemaphore(GraphicContext& graphics, CommandScheduler* owner = nullptr);
 	~MasterSemaphore();
 	KYTY_CLASS_NO_COPY(MasterSemaphore);
 
@@ -33,6 +34,7 @@ public:
 
 private:
 	GraphicContext&       m_graphics;
+	CommandScheduler*     m_owner = nullptr;
 	vk::Semaphore         m_semaphore = nullptr;
 	std::atomic<uint64_t> m_gpu_tick {0};
 	std::atomic<uint64_t> m_current_tick {1};

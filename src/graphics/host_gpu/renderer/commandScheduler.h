@@ -55,6 +55,7 @@ public:
 	[[nodiscard]] GraphicContext&  Graphics() const noexcept { return m_graphics; }
 
 private:
+	friend class MasterSemaphore;
 	class CommandPool {
 	public:
 		CommandPool(GraphicContext& graphics, MasterSemaphore& master);
@@ -93,6 +94,8 @@ private:
 	static constexpr size_t TraceCapacity = 4096;
 	std::vector<GpuCommandTrace> m_command_trace = std::vector<GpuCommandTrace>(TraceCapacity);
 	uint64_t m_trace_count = 0;
+	std::mutex m_trace_mutex;
+	bool m_failure_trace_reported = false;
 	void ReportFailedSubmission(uint64_t tick);
 	void BeginNext();
 	void PriorityOperationsThread(std::stop_token stop);

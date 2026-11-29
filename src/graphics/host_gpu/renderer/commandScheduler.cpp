@@ -77,7 +77,7 @@ bool CommandScheduler::InDeferredOperation() noexcept {
 }
 
 CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics)
-    : m_master(graphics), m_context(context), m_graphics(graphics),
+    : m_master(graphics, this), m_context(context), m_graphics(graphics),
       m_command_pool(graphics, m_master), m_command(*this),
       m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {}
 
@@ -304,12 +304,16 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 
 void CommandScheduler::NoteGpuCommand(const char* kind, std::array<uint64_t, 4> shaders,
                                       uint32_t x, uint32_t y, uint32_t z, uint64_t address) {
+	std::lock_guard lock(m_trace_mutex);
 	m_command_trace[m_trace_count % TraceCapacity] =
 	    {CurrentTick(), kind, shaders, x, y, z, address};
 	++m_trace_count;
 }
 
 void CommandScheduler::ReportFailedSubmission(uint64_t tick) {
+	std::lock_guard lock(m_trace_mutex);
+	if (m_failure_trace_reported) return;
+	m_failure_trace_reported = true;
 	const auto known = m_master.KnownGpuTick();
 	// Do not trust a device-lost timeline counter as proof of GPU completion.
 	const uint64_t first = m_trace_count > TraceCapacity ? m_trace_count - TraceCapacity : 0;
