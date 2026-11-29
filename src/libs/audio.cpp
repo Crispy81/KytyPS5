@@ -16,8 +16,12 @@
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdio>
 #include <cstring>
+#include <fmt/format.h>
 #include <magic_enum.hpp>
+#include <string>
 #include <vector>
 
 namespace Libs::Audio {
@@ -53,6 +57,51 @@ static bool audio_out_port_type_is_valid(int type) {
 	return (type >= AUDIO_OUT_PORT_TYPE_MAIN && type <= AUDIO_OUT_PORT_TYPE_PADSPK) ||
 	       type == AUDIO_OUT_PORT_TYPE_VIBRATION || type == AUDIO_OUT_PORT_TYPE_AUDIO3D ||
 	       type == AUDIO_OUT_PORT_TYPE_AUX;
+}
+
+// F10 capture window end, in process microseconds; 0 when no capture was requested.
+std::atomic<uint64_t> g_capture_until {0};
+
+void WriteLe(std::FILE* file, uint32_t value, int bytes) {
+	for (int i = 0; i < bytes; i++) {
+		std::fputc(static_cast<int>((value >> (8 * i)) & 0xffu), file);
+	}
+}
+
+// A 44-byte WAV header; the sizes are patched when the capture closes.
+std::FILE* OpenCapture(const std::string& path, uint32_t channels, uint32_t rate, bool is_float,
+                       uint32_t bytes_per_sample) {
+	std::FILE* file = std::fopen(path.c_str(), "wb");
+	if (file == nullptr) {
+		return nullptr;
+	}
+	const uint32_t block = channels * bytes_per_sample;
+	std::fwrite("RIFF", 1, 4, file);
+	WriteLe(file, 0, 4);
+	std::fwrite("WAVEfmt ", 1, 8, file);
+	WriteLe(file, 16, 4);
+	WriteLe(file, is_float ? 3u : 1u, 2);
+	WriteLe(file, channels, 2);
+	WriteLe(file, rate, 4);
+	WriteLe(file, rate * block, 4);
+	WriteLe(file, block, 2);
+	WriteLe(file, bytes_per_sample * 8, 2);
+	std::fwrite("data", 1, 4, file);
+	WriteLe(file, 0, 4);
+	return file;
+}
+
+void CloseCapture(std::FILE*& file) {
+	if (file == nullptr) {
+		return;
+	}
+	const auto size = static_cast<uint32_t>(std::ftell(file));
+	std::fseek(file, 4, SEEK_SET);
+	WriteLe(file, size - 8, 4);
+	std::fseek(file, 40, SEEK_SET);
+	WriteLe(file, size - 44, 4);
+	std::fclose(file);
+	file = nullptr;
 }
 
 } // namespace
@@ -124,6 +173,10 @@ private:
 		SDL_AudioStream*                      stream  = nullptr;
 		Controller::DualSenseHaptics::Stream* haptics = nullptr;
 
+		// F10 capture: the guest PCM and the mix sent to SDL, as WAV files.
+		std::FILE* capture_raw = nullptr;
+		std::FILE* capture_mix = nullptr;
+
 		// Diagnostics: SDL queue depth before each put, logged once a second.
 		struct {
 			uint64_t window_start = 0;
@@ -187,6 +240,12 @@ void AudioOutClose(int handle) {
 	if (g_audio != nullptr && handle > 0) {
 		(void)g_audio->AudioOutClose(Audio::Id(handle));
 	}
+}
+
+void AudioCaptureStart(uint32_t seconds) {
+	g_capture_until.store(LibKernel::KernelGetProcessTime() + uint64_t {seconds} * 1000000u,
+	                      std::memory_order_relaxed);
+	LOGF("AudioCapture: capturing the next %u seconds\n", seconds);
 }
 
 bool AudioOutHasDevice(int handle) {
@@ -417,6 +476,38 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 		}
 	}
 
+	{
+		const auto until = g_capture_until.load(std::memory_order_relaxed);
+		const auto now   = LibKernel::KernelGetProcessTime();
+		if (until != 0 && now < until) {
+			if (port->capture_raw == nullptr && port->capture_mix == nullptr) {
+				const auto tag = fmt::format(
+				    "_AudioCapture_{:04x}",
+				    static_cast<unsigned>(reinterpret_cast<uintptr_t>(port->stream) & 0xffffu));
+				const bool is_float = FormatIsFloat(port->format);
+				port->capture_raw =
+				    OpenCapture(tag + "_raw.wav", static_cast<uint32_t>(port->channels_num),
+				                port->freq, is_float, BytesPerSample(port->format));
+				port->capture_mix = OpenCapture(tag + "_mix.wav", output_channels, port->freq,
+				                                is_float, BytesPerSample(port->format));
+				LOGF("AudioCapture: recording %s_raw.wav (%d ch) and %s_mix.wav (%u ch)\n",
+				     tag.c_str(), port->channels_num, tag.c_str(), output_channels);
+			}
+			if (port->capture_raw != nullptr) {
+				std::fwrite(data, 1,
+				            static_cast<size_t>(BytesPerSample(port->format)) *
+				                static_cast<size_t>(port->channels_num) * port->samples_num,
+				            port->capture_raw);
+			}
+			if (port->capture_mix != nullptr) {
+				std::fwrite(prepared_data, 1, prepared_size, port->capture_mix);
+			}
+		} else if (port->capture_raw != nullptr || port->capture_mix != nullptr) {
+			CloseCapture(port->capture_raw);
+			CloseCapture(port->capture_mix);
+			LOGF("AudioCapture: finished\n");
+		}
+	}
 	{
 		// An empty SDL queue before a put after playback started is an audible gap (static),
 		// whether or not the guest waits on the push.
