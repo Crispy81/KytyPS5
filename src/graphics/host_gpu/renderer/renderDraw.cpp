@@ -1055,11 +1055,11 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	// submissions. Wait before resource preparation and after the completed draw,
 	// so a failure can be attributed to this interval instead of a large batch.
 	const bool isolate_mesh = mesh_task &&
-	    state.vertex_info[0].stage.module->info.shader_hash == 0x2f8e616e1ed8ecf9ULL;
+	    state.vertex_info[0].stage.module->info.shader_hash == 0x2889deee620bf536ULL;
 	auto& scheduler = m_context.GetCommandScheduler();
 	if (isolate_mesh) {
 		buffer.EndRendering();
-		scheduler.NoteGpuCommand("mesh-isolation-before", {0x2f8e616e1ed8ecf9ULL, 0, 0, 0},
+		scheduler.NoteGpuCommand("mesh-isolation-before", {0x2889deee620bf536ULL, 0, 0, 0},
 		                         0, 0, emit.indirect.count, emit.indirect.address);
 		scheduler.Wait(scheduler.CurrentTick());
 	}
@@ -1258,12 +1258,12 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	if (isolate_mesh) {
 		buffer.EndRendering();
-		scheduler.NoteGpuCommand("mesh-isolation-after", {0x2f8e616e1ed8ecf9ULL, 0, 0, 0},
+		scheduler.NoteGpuCommand("mesh-isolation-after", {0x2889deee620bf536ULL, 0, 0, 0},
 		                         0, 0, emit.indirect.count, emit.indirect.address);
 		scheduler.Wait(scheduler.CurrentTick());
 		static std::atomic_uint32_t completed {0};
 		if (completed.fetch_add(1, std::memory_order_relaxed) < 8u) {
-			Log::WriteToConsoleAndLog("GPU mesh isolation: shader 2f8e616e1ed8ecf9 completed\n");
+			Log::WriteToConsoleAndLog("GPU mesh isolation: shader 2889deee620bf536 completed\n");
 		}
 	}
 }
