@@ -497,8 +497,8 @@ void WindowContext::ProcessEvent(double time_s) {
 				return;
 			case SDLK_F9:
 				if (pressed) {
-					// Two frames: one of each in an alternating (ping-pong) pair.
-					TextureCacheTraceFrames(2);
+					// Four frames: two of each in an alternating (ping-pong) pair.
+					TextureCacheTraceFrames(4);
 				}
 				return;
 #if defined(__APPLE__)

@@ -308,6 +308,7 @@ void CommandScheduler::TraceGpuWork(const char* kind, uint64_t shader, uint64_t 
 		LOGF("TextureTrace work %s shader=0x%016" PRIx64 " ps=0x%016" PRIx64 " a=%" PRIu64
 		     " b=%" PRIu64 " c=0x%" PRIx64 "\n",
 		     kind, shader, secondary, a, b, c);
+		TextureCacheTraceWork(kind, shader, secondary);
 	}
 	m_gpu_trace[m_gpu_trace_count % GpuTraceCapacity] =
 	    {CurrentTick(), shader, secondary, a, b, c, kind};

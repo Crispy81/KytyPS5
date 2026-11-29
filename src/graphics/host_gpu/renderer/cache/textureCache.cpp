@@ -74,10 +74,29 @@ void Log(const char* event, const char* detail, uint64_t frame, ImageId id, cons
 // Colour images bound for writing in the traced frame; guarded by the texture cache lock.
 std::vector<uint32_t> g_written;
 
+// Images written by the current draw or dispatch, and per-work snapshots still to take. A
+// snapshot waits for the next texture-cache lookup, when the work is recorded and rendering can
+// end; all of these are guarded by the texture cache lock.
+std::vector<uint32_t>                                      g_work_written;
+std::vector<std::pair<std::string, std::vector<uint32_t>>> g_snapshots;
+std::mutex                                                 g_work_mutex;
+
 void NoteWritten(ImageId id) {
 	if (std::find(g_written.begin(), g_written.end(), id.index) == g_written.end()) {
 		g_written.push_back(id.index);
 	}
+	std::scoped_lock lock {g_work_mutex};
+	if (std::find(g_work_written.begin(), g_work_written.end(), id.index) ==
+	    g_work_written.end()) {
+		g_work_written.push_back(id.index);
+	}
+}
+
+// Per-work snapshots cover the hair visibility buffer and full-size HDR targets.
+[[nodiscard]] bool SnapshotPerWork(vk::Format format, uint32_t width) {
+	return width >= 1920 && (format == vk::Format::eR32G32Uint ||
+	                         format == vk::Format::eB10G11R11UfloatPack32 ||
+	                         format == vk::Format::eR16G16B16A16Sfloat);
 }
 
 [[nodiscard]] float HalfToFloat(uint16_t h) {
@@ -198,8 +217,9 @@ void NoteWritten(ImageId id) {
 	}
 }
 
-void LogStatistics(uint64_t frame, uint32_t id, uint64_t address, vk::Format format,
-                   uint32_t width, uint32_t height, const uint8_t* data, uint64_t size) {
+void LogStatistics(const std::string& label, uint64_t frame, uint32_t id, uint64_t address,
+                   vk::Format format, uint32_t width, uint32_t height, const uint8_t* data,
+                   uint64_t size) {
 	const auto hash = XXH3_64bits(data, static_cast<size_t>(size));
 	const auto texel_size = vk::blockSize(format);
 	std::array<double, 4> sum {}, low {}, high {};
@@ -232,10 +252,10 @@ void LogStatistics(uint64_t frame, uint32_t id, uint64_t address, vk::Format for
 		channel_text += fmt::format(" c{}={:.4g}/{:.4g}/{:.4g}", c, low[c],
 		                            sum[c] / static_cast<double>(texels), high[c]);
 	}
-	LOGF("TextureTrace stats frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " %s %ux%u hash=%016" PRIx64
+	LOGF("TextureTrace %s frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " %s %ux%u hash=%016" PRIx64
 	     " nan=%" PRIu64 " inf=%" PRIu64 "%s\n",
-	     frame, id, address, vk::to_string(format).c_str(), width, height, hash, nan, inf,
-	     texels == 0 ? " (format not decoded)" : channel_text.c_str());
+	     label.c_str(), frame, id, address, vk::to_string(format).c_str(), width, height, hash, nan,
+	     inf, texels == 0 ? " (format not decoded)" : channel_text.c_str());
 }
 
 } // namespace TextureTrace
@@ -247,6 +267,18 @@ void TextureCacheTraceFrames(uint32_t frames) noexcept {
 
 bool TextureCacheTraceActive() noexcept {
 	return TextureTrace::Active();
+}
+
+void TextureCacheTraceWork(const char* kind, uint64_t shader, uint64_t secondary) {
+	if (!TextureTrace::Active()) {
+		return;
+	}
+	std::scoped_lock lock {TextureTrace::g_work_mutex};
+	if (!TextureTrace::g_work_written.empty()) {
+		TextureTrace::g_snapshots.emplace_back(
+		    fmt::format("snap after {} {:016x}/{:016x}", kind, shader, secondary),
+		    std::exchange(TextureTrace::g_work_written, {}));
+	}
 }
 
 
@@ -1545,6 +1577,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 	ImageId result {};
 	{
 		std::scoped_lock lock {m_lock};
+		if (TextureTrace::Active()) {
+			TraceTakeSnapshots();
+		}
 		Common::SmallVector<ImageId, 8> candidates;
 		ForEachImageInRegion(desc.info.data.address, desc.info.data.size,
 		                     [&](ImageId id, Image&) { candidates.push_back(id); });
@@ -2479,57 +2514,78 @@ bool TextureCache::DownloadQueuedImages() {
 	return downloaded;
 }
 
+void TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::string& label,
+                                      bool per_work) {
+	const auto* found = m_slot_images.try_get(id);
+	if (found == nullptr || !found->registered) {
+		return;
+	}
+	auto&       image   = m_slot_images[id];
+	const auto& backing = image.backing;
+	if (image.depth_id || image.info.IsDepth() || image.info.IsBlock() || backing.samples != 1 ||
+	    backing.image_type != vk::ImageType::e2D || backing.image == nullptr ||
+	    (per_work && !TextureTrace::SnapshotPerWork(backing.format, backing.extent.width))) {
+		return;
+	}
+	const uint64_t texel = vk::blockSize(backing.format);
+	const uint64_t size  = uint64_t {backing.extent.width} * backing.extent.height * texel;
+	if (size == 0) {
+		return;
+	}
+	auto download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)
+	                    .MapDownload(size, std::max<uint64_t>(texel, 16));
+	vk::BufferImageCopy copy {};
+	copy.bufferOffset     = download.offset;
+	copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+	copy.imageExtent      = {backing.extent.width, backing.extent.height, 1};
+	image.Download({&copy, 1}, download.buffer->Handle(), download.offset, size);
+	vk::BufferMemoryBarrier barrier {};
+	barrier.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
+	barrier.dstAccessMask       = vk::AccessFlagBits::eHostRead;
+	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.buffer              = download.buffer->Handle();
+	barrier.offset              = download.offset;
+	barrier.size                = size;
+	m_scheduler.EndRendering();
+	m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                                               vk::PipelineStageFlagBits::eHost, {}, 0,
+	                                               nullptr, 1, &barrier, 0, nullptr);
+	m_scheduler.DeferPriorityOperation(
+	    [download = std::move(download), label, frame, index = id.index,
+	     address = image.info.data.address, format = backing.format,
+	     width = backing.extent.width, height = backing.extent.height, size] {
+		    download.buffer->Invalidate(download.offset, size);
+		    TextureTrace::LogStatistics(label, frame, index, address, format, width, height,
+		                                download.mapped, size);
+	    });
+}
+
+void TextureCache::TraceTakeSnapshots() {
+	std::vector<std::pair<std::string, std::vector<uint32_t>>> snapshots;
+	{
+		std::scoped_lock lock {TextureTrace::g_work_mutex};
+		snapshots = std::exchange(TextureTrace::g_snapshots, {});
+	}
+	if (snapshots.empty() || !m_scheduler.Active()) {
+		return;
+	}
+	for (const auto& [label, ids]: snapshots) {
+		for (const auto index: ids) {
+			TraceSnapshotImage(ImageId {index}, m_gc_tick, label, true);
+		}
+	}
+}
+
 void TextureCache::TraceImageStatistics(uint64_t frame) {
+	TraceTakeSnapshots();
 	const auto written = std::exchange(TextureTrace::g_written, {});
 	if (!m_scheduler.Active()) {
 		LOGF("TextureTrace: no active command buffer; skipping image statistics\n");
 		return;
 	}
 	for (const auto index: written) {
-		const ImageId id {index};
-		const auto*   found = m_slot_images.try_get(id);
-		if (found == nullptr || !found->registered) {
-			continue;
-		}
-		auto& image = m_slot_images[id];
-		const auto& backing = image.backing;
-		if (image.depth_id || image.info.IsDepth() || image.info.IsBlock() ||
-		    backing.samples != 1 || backing.image_type != vk::ImageType::e2D ||
-		    backing.image == nullptr) {
-			continue;
-		}
-		const uint64_t texel = vk::blockSize(backing.format);
-		const uint64_t size  = uint64_t {backing.extent.width} * backing.extent.height * texel;
-		if (size == 0) {
-			continue;
-		}
-		auto download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)
-		                    .MapDownload(size, std::max<uint64_t>(texel, 16));
-		vk::BufferImageCopy copy {};
-		copy.bufferOffset     = download.offset;
-		copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
-		copy.imageExtent      = {backing.extent.width, backing.extent.height, 1};
-		image.Download({&copy, 1}, download.buffer->Handle(), download.offset, size);
-		vk::BufferMemoryBarrier barrier {};
-		barrier.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
-		barrier.dstAccessMask       = vk::AccessFlagBits::eHostRead;
-		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		barrier.buffer              = download.buffer->Handle();
-		barrier.offset              = download.offset;
-		barrier.size                = size;
-		m_scheduler.EndRendering();
-		m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-		                                               vk::PipelineStageFlagBits::eHost, {}, 0,
-		                                               nullptr, 1, &barrier, 0, nullptr);
-		m_scheduler.DeferPriorityOperation(
-		    [download = std::move(download), frame, index, address = image.info.data.address,
-		     format = backing.format, width = backing.extent.width,
-		     height = backing.extent.height, size] {
-			    download.buffer->Invalidate(download.offset, size);
-			    TextureTrace::LogStatistics(frame, index, address, format, width, height,
-			                                download.mapped, size);
-		    });
+		TraceSnapshotImage(ImageId {index}, frame, "stats", false);
 	}
 }
 
