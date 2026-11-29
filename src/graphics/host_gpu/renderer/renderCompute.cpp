@@ -76,6 +76,10 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 				const auto descriptor =
 				    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
 				if (cache.ClearMeta(descriptor.Base48())) {
+					buffer.GetContext().GetCommandScheduler().NoteGpuCommand(
+					    "metadata-clear", {program.shader_hash, 0, 0, 0},
+					    input.workgroup_counts[0], input.workgroup_counts[1],
+					    input.workgroup_counts[2], descriptor.Base48());
 					return true;
 				}
 			}
@@ -355,28 +359,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	const auto& program   = input_info.stage.module->info;
 	const auto& resources = *input_info.stage.resources;
-	// A live metadata address is not proof that the shader is a full-surface clear.
-	// Execute such dispatches normally: their writes may include queue data or
-	// partial updates. Leave the existing fast path for unrelated resources intact.
-	bool touches_metadata = false;
-	auto& texture_cache = buffer.GetContext().GetTextureCache();
-	for (const auto& raw: resources.buffers) {
-		const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(raw);
-		if (texture_cache.IsMeta(descriptor.Base48())) {
-			touches_metadata = true;
-			static std::atomic<uint32_t> logged_metadata_dispatches {0};
-			if (logged_metadata_dispatches.fetch_add(1, std::memory_order_relaxed) < 32u) {
-				LOGF("Compute metadata isolation: executing shader=0x%016" PRIx64
-				     " addr=0x%016" PRIx64 " groups=%ux%ux%u\n",
-				     program.shader_hash, descriptor.Base48(), thread_group_x,
-				     thread_group_y, thread_group_z);
-			}
-			break;
-		}
-	}
-	if (!touches_metadata && resources.specialization_reads.empty() &&
-	    TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
-	                          thread_group_z, mode)) {
+	if (resources.specialization_reads.empty() &&
+	    (TryConsumeComputeMetaClear(input_info, buffer) ||
+	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
+	                           thread_group_z, mode))) {
 		ResetBindings();
 		return;
 	}
@@ -480,6 +466,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	m_context.GetCommandScheduler().NoteGpuCommand("dispatch",
+	    {program.shader_hash, 0, 0, 0}, thread_group_x, thread_group_y, thread_group_z);
 	constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
 	const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
 	                                   std::max(input_info.threads_num[1], 1u) *
@@ -558,6 +546,8 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	m_context.GetCommandScheduler().NoteGpuCommand("dispatch-indirect",
+	    {program.shader_hash, 0, 0, 0}, 0, 0, 0, args_addr);
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
