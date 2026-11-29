@@ -15,6 +15,11 @@
 #include <atomic>
 #include <cstdint>
 #include <fmt/format.h>
+#include <map>
+#include <mutex>
+#include <set>
+#include <tuple>
+#include <vector>
 #include <xxhash.h>
 
 namespace Libs::Graphics {
@@ -52,25 +57,87 @@ ImageCreateFlags(const GraphicContext& graphics, const ImageInfo& info, vk::Imag
 	return static_cast<bool>(properties.optimalTilingFeatures & feature);
 }
 
+// PS5 compute shaders encode BC blocks through 64- or 128-bit integer views of the same memory.
+// Vulkan derives the usage a BC image may have from the formats in its view-format list, so a
+// BC image only gains storage usage when the size-compatible integer formats are listed. The
+// list holds every format FindView accepts for the image, so no existing view is excluded.
+[[nodiscard]] const std::vector<vk::Format>& BlockViewFormats(vk::Format format) {
+	static std::mutex                                 mutex;
+	static std::map<vk::Format, std::vector<vk::Format>> cache;
+	std::scoped_lock                                  lock(mutex);
+	auto [it, inserted] = cache.try_emplace(format);
+	if (inserted) {
+		for (auto value = static_cast<int32_t>(vk::Format::eR4G4UnormPack8);
+		     value <= static_cast<int32_t>(vk::Format::eAstc12x12SrgbBlock); value++) {
+			const auto candidate = static_cast<vk::Format>(value);
+			if (ImageViewOps::FormatsCompatible(format, candidate)) {
+				it->second.push_back(candidate);
+			}
+		}
+	}
+	return it->second;
+}
+
+[[nodiscard]] vk::Result BlockImageFormatProperties(const GraphicContext&      graphics,
+                                                    const ImageInfo&           info,
+                                                    vk::ImageUsageFlags        usage,
+                                                    vk::ImageCreateFlags       flags,
+                                                    vk::ImageFormatProperties* properties) {
+	using Key = std::tuple<vk::Format, vk::ImageType, vk::ImageUsageFlags::MaskType,
+	                       vk::ImageCreateFlags::MaskType>;
+	static std::mutex                                                     mutex;
+	static std::map<Key, std::pair<vk::Result, vk::ImageFormatProperties>> cache;
+
+	const auto& view_formats = BlockViewFormats(info.pixel_format);
+	const Key   key {info.pixel_format, HostImageType(info.type),
+	               static_cast<vk::ImageUsageFlags::MaskType>(usage),
+	               static_cast<vk::ImageCreateFlags::MaskType>(flags)};
+	std::scoped_lock lock(mutex);
+	auto [it, inserted] = cache.try_emplace(key);
+	if (inserted) {
+		vk::ImageFormatListCreateInfo list {};
+		list.viewFormatCount = static_cast<uint32_t>(view_formats.size());
+		list.pViewFormats    = view_formats.data();
+		vk::PhysicalDeviceImageFormatInfo2 query {};
+		query.pNext  = &list;
+		query.format = info.pixel_format;
+		query.type   = HostImageType(info.type);
+		query.tiling = vk::ImageTiling::eOptimal;
+		query.usage  = usage;
+		query.flags  = flags;
+		const auto result = graphics.physical_device.getImageFormatProperties2(query);
+		it->second        = {result.result, result.value.imageFormatProperties};
+	}
+	if (properties != nullptr) {
+		*properties = it->second.second;
+	}
+	return it->second.first;
+}
+
+void WarnBlockStorage(vk::Format format) {
+	static std::mutex           mutex;
+	static std::set<vk::Format> warned;
+	std::scoped_lock            lock(mutex);
+	if (warned.insert(format).second) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Warning: format {} does not support storage access; guest compute writes to it use "
+		    "an uncompressed copy of the image.\n",
+		    vk::to_string(format)));
+	}
+}
+
 [[nodiscard]] vk::ImageUsageFlags ImageUsageFlags(GraphicContext& graphics, const ImageInfo& info) {
 	auto usage = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst;
 	if (info.IsBlock()) {
 		usage |= vk::ImageUsageFlagBits::eSampled;
 		if (graphics.supports_block_texel_view) {
 			const auto storage = usage | vk::ImageUsageFlagBits::eStorage;
-			if (graphics.GetImageFormatProperties(info.pixel_format, HostImageType(info.type),
-			                                      vk::ImageTiling::eOptimal, storage,
-			                                      ImageCreateFlags(graphics, info, storage),
-			                                      nullptr) == vk::Result::eSuccess) {
+			if (BlockImageFormatProperties(graphics, info, storage,
+			                               ImageCreateFlags(graphics, info, storage),
+			                               nullptr) == vk::Result::eSuccess) {
 				usage = storage;
 			} else {
-				static std::atomic_flag warned = ATOMIC_FLAG_INIT;
-				if (!warned.test_and_set(std::memory_order_relaxed)) {
-					Log::WriteToConsoleAndLog(fmt::format(
-					    "Warning: format {} does not support storage access; block-compressed "
-					    "textures written by the guest will not render.\n",
-					    vk::to_string(info.pixel_format)));
-				}
+				WarnBlockStorage(info.pixel_format);
 			}
 		}
 		return usage;
@@ -342,14 +409,26 @@ void Image::CopyImage(Image& source) {
 	}
 	const auto source_aspect      = DataAspect(source.backing.format);
 	const auto destination_aspect = DataAspect(backing.format);
+	// A copy between a BC image and its integer alias maps each 4x4 block to one texel, and
+	// vkCmdCopyImage measures the extent in source texels.
+	const uint32_t source_block      = source.info.IsBlock() ? 4u : 1u;
+	const uint32_t destination_block = info.IsBlock() ? 4u : 1u;
+	const auto     copy_extent       = [&](uint32_t source_size, uint32_t destination_size) {
+		if (source_block == destination_block) {
+			return std::min(source_size, destination_size);
+		}
+		const auto blocks = std::min((source_size + source_block - 1) / source_block,
+		                             (destination_size + destination_block - 1) / destination_block);
+		return std::min(blocks * source_block, source_size);
+	};
 	std::array<vk::ImageCopy, std::tuple_size_v<decltype(ImageInfo::mip_layout)>> copies {};
 	for (uint32_t level = 0; level < levels; level++) {
 		// Overlapping cache images can differ in size; copying the source extent into a smaller
 		// destination writes out of bounds and loses the device.
-		const auto width  = std::min(std::max(source.backing.extent.width >> level, 1u),
-		                             std::max(backing.extent.width >> level, 1u));
-		const auto height = std::min(std::max(source.backing.extent.height >> level, 1u),
-		                             std::max(backing.extent.height >> level, 1u));
+		const auto width  = copy_extent(std::max(source.backing.extent.width >> level, 1u),
+		                                std::max(backing.extent.width >> level, 1u));
+		const auto height = copy_extent(std::max(source.backing.extent.height >> level, 1u),
+		                                std::max(backing.extent.height >> level, 1u));
 		const auto depth  = std::max(base_depth >> level, 1u);
 		const auto [source_layers, destination_layers] = SanitizeCopyLayers(source, *this, depth);
 
@@ -684,10 +763,25 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 	create.initialLayout = vk::ImageLayout::eUndefined;
 	create.samples       = vulkan_sample_count(info.samples);
 
+	// A storage-capable BC image is only valid with the view-format list that granted storage.
+	const bool block_storage =
+	    info.IsBlock() && static_cast<bool>(create.usage & vk::ImageUsageFlagBits::eStorage);
+	vk::ImageFormatListCreateInfo view_format_list {};
+	if (block_storage) {
+		const auto& view_formats         = BlockViewFormats(info.pixel_format);
+		view_format_list.viewFormatCount = static_cast<uint32_t>(view_formats.size());
+		view_format_list.pViewFormats    = view_formats.data();
+		create.pNext                     = &view_format_list;
+	}
+
 	vk::ImageFormatProperties properties {};
-	if (graphics.GetImageFormatProperties(create.format, create.imageType, create.tiling,
-	                                      create.usage, create.flags,
-	                                      &properties) != vk::Result::eSuccess ||
+	const auto                support =
+	    block_storage ? BlockImageFormatProperties(graphics, info, create.usage, create.flags,
+	                                               &properties)
+	                  : graphics.GetImageFormatProperties(create.format, create.imageType,
+	                                                      create.tiling, create.usage,
+	                                                      create.flags, &properties);
+	if (support != vk::Result::eSuccess ||
 	    !static_cast<bool>(properties.sampleCounts & create.samples)) {
 		EXIT("image format does not support required usage: format=%d type=%d usage=0x%x "
 		     "flags=0x%x samples=%u\n",
