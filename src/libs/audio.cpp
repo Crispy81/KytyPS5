@@ -123,6 +123,17 @@ private:
 
 		SDL_AudioStream*                      stream  = nullptr;
 		Controller::DualSenseHaptics::Stream* haptics = nullptr;
+
+		// Diagnostics: SDL queue depth before each put, logged once a second.
+		struct {
+			uint64_t window_start = 0;
+			uint32_t puts         = 0;
+			uint32_t blocking     = 0;
+			uint32_t empty        = 0;
+			int      min_queued   = 0;
+			int      max_queued   = 0;
+			bool     started      = false;
+		} diag;
 	};
 
 	struct PortIn {
@@ -403,6 +414,43 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::AudioUnderruns);
 			}
 			port->queue_primed = false;
+		}
+	}
+
+	{
+		// An empty SDL queue before a put after playback started is an audible gap (static),
+		// whether or not the guest waits on the push.
+		auto&      diag   = port->diag;
+		const int  queued = SDL_GetAudioStreamQueued(port->stream);
+		const auto now    = LibKernel::KernelGetProcessTime();
+		if (diag.puts == 0) {
+			diag.window_start = now;
+			diag.min_queued   = queued;
+			diag.max_queued   = queued;
+		}
+		diag.puts++;
+		diag.blocking += blocking ? 1u : 0u;
+		diag.min_queued = std::min(diag.min_queued, queued);
+		diag.max_queued = std::max(diag.max_queued, queued);
+		if (diag.started && queued == 0) {
+			diag.empty++;
+			if (!blocking) {
+				Common::DebugCounters::Add(Common::DebugCounters::Counter::AudioUnderruns);
+			}
+		}
+		diag.started = true;
+		if (now - diag.window_start >= 1000000) {
+			const double bytes_per_ms =
+			    static_cast<double>(BytesPerSample(port->format) * output_channels) * port->freq /
+			    1000.0;
+			LOGF("AudioDiag stream=%04x type=%d ch=%d grain=%u puts=%u blocking=%u empty=%u "
+			     "queued_ms min=%.1f max=%.1f\n",
+			     static_cast<unsigned>(reinterpret_cast<uintptr_t>(port->stream) & 0xffffu), port->type, port->channels_num,
+			     port->samples_num, diag.puts, diag.blocking, diag.empty,
+			     diag.min_queued / bytes_per_ms, diag.max_queued / bytes_per_ms);
+			const bool started = diag.started;
+			diag               = {};
+			diag.started       = started;
 		}
 	}
 
