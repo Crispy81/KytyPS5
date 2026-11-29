@@ -409,14 +409,26 @@ void Image::CopyImage(Image& source) {
 	}
 	const auto source_aspect      = DataAspect(source.backing.format);
 	const auto destination_aspect = DataAspect(backing.format);
+	// A copy between a BC image and its integer alias maps each 4x4 block to one texel, and
+	// vkCmdCopyImage measures the extent in source texels.
+	const uint32_t source_block      = source.info.IsBlock() ? 4u : 1u;
+	const uint32_t destination_block = info.IsBlock() ? 4u : 1u;
+	const auto     copy_extent       = [&](uint32_t source_size, uint32_t destination_size) {
+		if (source_block == destination_block) {
+			return std::min(source_size, destination_size);
+		}
+		const auto blocks = std::min((source_size + source_block - 1) / source_block,
+		                             (destination_size + destination_block - 1) / destination_block);
+		return std::min(blocks * source_block, source_size);
+	};
 	std::array<vk::ImageCopy, std::tuple_size_v<decltype(ImageInfo::mip_layout)>> copies {};
 	for (uint32_t level = 0; level < levels; level++) {
 		// Overlapping cache images can differ in size; copying the source extent into a smaller
 		// destination writes out of bounds and loses the device.
-		const auto width  = std::min(std::max(source.backing.extent.width >> level, 1u),
-		                             std::max(backing.extent.width >> level, 1u));
-		const auto height = std::min(std::max(source.backing.extent.height >> level, 1u),
-		                             std::max(backing.extent.height >> level, 1u));
+		const auto width  = copy_extent(std::max(source.backing.extent.width >> level, 1u),
+		                                std::max(backing.extent.width >> level, 1u));
+		const auto height = copy_extent(std::max(source.backing.extent.height >> level, 1u),
+		                                std::max(backing.extent.height >> level, 1u));
 		const auto depth  = std::max(base_depth >> level, 1u);
 		const auto [source_layers, destination_layers] = SanitizeCopyLayers(source, *this, depth);
 
