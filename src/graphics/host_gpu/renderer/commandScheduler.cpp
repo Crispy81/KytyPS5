@@ -1,5 +1,7 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
+#include "graphics/host_gpu/renderer/cache/textureCache.h"
+
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -302,6 +304,11 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 
 void CommandScheduler::TraceGpuWork(const char* kind, uint64_t shader, uint64_t secondary,
                                     uint64_t a, uint64_t b, uint64_t c) {
+	if (TextureCacheTraceActive()) {
+		LOGF("TextureTrace work %s shader=0x%016" PRIx64 " ps=0x%016" PRIx64 " a=%" PRIu64
+		     " b=%" PRIu64 " c=0x%" PRIx64 "\n",
+		     kind, shader, secondary, a, b, c);
+	}
 	m_gpu_trace[m_gpu_trace_count % GpuTraceCapacity] =
 	    {CurrentTick(), shader, secondary, a, b, c, kind};
 	++m_gpu_trace_count;

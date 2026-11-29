@@ -24,8 +24,11 @@
 
 namespace Libs::Graphics {
 
-// Logs every texture-cache lookup, guest upload and free for the next frames.
+// Logs every texture-cache lookup, guest upload and free, and every draw and dispatch, for whole
+// frames starting at the next frame boundary.
 void TextureCacheTraceFrames(uint32_t frames) noexcept;
+// True while the F9 trace is recording a frame.
+bool TextureCacheTraceActive() noexcept;
 
 
 struct GraphicContext;

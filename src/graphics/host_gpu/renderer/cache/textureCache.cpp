@@ -36,8 +36,10 @@ namespace Libs::Graphics {
 
 namespace TextureTrace {
 
-// F9 trace: every texture-cache lookup, guest upload and free for the next frames.
+// F9 trace: every texture-cache lookup, guest upload and free for whole frames. F9 arms it;
+// it starts at the next frame boundary so each traced frame is complete.
 std::atomic<uint32_t> g_frames {0};
+std::atomic<uint32_t> g_pending {0};
 
 [[nodiscard]] bool Active() noexcept {
 	return g_frames.load(std::memory_order_relaxed) != 0;
@@ -68,8 +70,12 @@ void Log(const char* event, const char* detail, uint64_t frame, ImageId id, cons
 } // namespace TextureTrace
 
 void TextureCacheTraceFrames(uint32_t frames) noexcept {
-	TextureTrace::g_frames.store(frames, std::memory_order_relaxed);
-	LOGF("TextureTrace: tracing the next %u frames\n", frames);
+	TextureTrace::g_pending.store(frames, std::memory_order_relaxed);
+	LOGF("TextureTrace: tracing %u frames from the next frame boundary\n", frames);
+}
+
+bool TextureCacheTraceActive() noexcept {
+	return TextureTrace::Active();
 }
 
 
@@ -2209,6 +2215,11 @@ void TextureCache::RunGarbageCollector() {
 	if (const auto frames = TextureTrace::g_frames.load(std::memory_order_relaxed); frames != 0) {
 		TextureTrace::g_frames.store(frames - 1, std::memory_order_relaxed);
 		LOGF("TextureTrace ===== end of frame %" PRIu64 " (%u left) =====\n", tick, frames - 1);
+	}
+	if (const auto pending = TextureTrace::g_pending.exchange(0, std::memory_order_relaxed);
+	    pending != 0) {
+		TextureTrace::g_frames.store(pending, std::memory_order_relaxed);
+		LOGF("TextureTrace ===== start of frame %" PRIu64 " =====\n", tick + 1);
 	}
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
