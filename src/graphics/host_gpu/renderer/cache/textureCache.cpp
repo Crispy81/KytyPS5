@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cinttypes>
 #include <cstring>
@@ -730,6 +731,28 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	return replacement_id;
 }
 
+namespace TextureDiag {
+
+// Diagnostics for BC/integer conversions: the first entries of a run, then every 1000th.
+std::atomic<uint32_t> g_count {0};
+
+void Log(const char* reason, uint64_t tick, const ImageInfo& from, const ImageInfo& to) {
+	const auto count = g_count.fetch_add(1, std::memory_order_relaxed);
+	if (count >= 400 && count % 1000 != 0) {
+		return;
+	}
+	LOGF("TextureDiag %s #%u frame=%" PRIu64 " addr=0x%016" PRIx64 " size=0x%" PRIx64
+	     " %s %ux%ux%u mips=%u layers=%u tile=%u -> %s %ux%ux%u mips=%u layers=%u\n",
+	     reason, count, tick, from.data.address, from.data.size,
+	     vk::to_string(from.pixel_format).c_str(), from.extent.width, from.extent.height,
+	     from.extent.depth, from.resources.levels, from.resources.layers,
+	     static_cast<uint32_t>(from.tile_mode), vk::to_string(to.pixel_format).c_str(),
+	     to.extent.width, to.extent.height, to.extent.depth, to.resources.levels,
+	     to.resources.layers);
+}
+
+} // namespace TextureDiag
+
 namespace BcAlias {
 
 bool Matches(const ImageInfo& requested, const ImageInfo& cached) {
@@ -759,6 +782,8 @@ bool Publish(TextureCache& cache, Image& image) {
 void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id) {
 	auto& cached = cache.m_slot_images[cached_id];
 	auto* merged = merged_id ? &cache.m_slot_images[merged_id] : nullptr;
+	TextureDiag::Log("bc-alias-evict", cache.m_gc_tick, cached.info,
+	                 merged ? merged->info : cached.info);
 	// PS5 raw block images can span several packed BC mips. Transfer their complete
 	// guest bytes, including tail padding, before retiring the incompatible backing.
 	if (cached.SafeToDownload()) {
@@ -830,6 +855,16 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 			return {ExpandImage(requested, cached_id)};
 		}
 		if (requested.IsBlock() && !cached.info.IsBlock()) {
+			TextureDiag::Log("integer->bc", m_gc_tick, cached.info, requested);
+			return {ExpandImage(requested, cached_id)};
+		}
+		// Guest compute encodes BC blocks through a same-size integer storage view. A BC image
+		// created without storage usage cannot back that view, so its blocks move to an integer
+		// image; the branch above converts them back when the BC texture is next sampled.
+		if (binding == BindingType::Storage && cached.info.IsBlock() && !requested.IsBlock() &&
+		    !(cached.backing.usage & vk::ImageUsageFlagBits::eStorage) &&
+		    requested.resources == cached.info.resources) {
+			TextureDiag::Log("bc->integer(storage)", m_gc_tick, cached.info, requested);
 			return {ExpandImage(requested, cached_id)};
 		}
 		// Volume depth is not an array-layer count. A larger depth can retain the
