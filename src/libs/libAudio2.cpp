@@ -837,6 +837,15 @@ int KYTY_SYSV_ABI AudioOut2PortSetAttributes(AudioOut2PortHandle       port,
 	state->spatial = spatial;
 	if ((seen & (1u << AUDIO_OUT2_PORT_ATTRIBUTE_ID_PCM)) != 0) {
 		if (pcm_data != nullptr && state->audio_format != AudioInternal::Format::Unknown) {
+			if (!state->pcm_data.empty()) {
+				// A second block before the push replaces the first, which is never played.
+				static std::atomic<uint32_t> overwritten {0};
+				const auto count = overwritten.fetch_add(1, std::memory_order_relaxed) + 1;
+				if (count <= 20 || count % 100 == 0) {
+					LOGF("AudioOut2Diag: port 0x%08x PCM replaced before push (%u so far)\n",
+					     static_cast<unsigned>(port), count);
+				}
+			}
 			const auto* bytes = static_cast<const uint8_t*>(pcm_data);
 			state->pcm_data.assign(bytes, bytes + audioout2_pcm_size(*state));
 		} else {

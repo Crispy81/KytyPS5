@@ -461,6 +461,8 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 		auto       queued          = SDL_GetAudioStreamQueued(port->stream);
 		while (queued > static_cast<int>(min_queued_size)) {
 			if (LibKernel::KernelGetProcessTime() - wait_start > 200000) {
+				LOGF("AudioDiag: SDL queue did not drain for 200 ms; dropping %d queued bytes\n",
+				     queued);
 				SDL_ClearAudioStream(port->stream);
 				port->queue_primed = false;
 				break;
