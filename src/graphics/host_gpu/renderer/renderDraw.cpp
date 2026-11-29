@@ -1051,6 +1051,18 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	const auto& mesh          = state.vertex_info[0].mesh;
 	const auto& limits        = m_context.GetGraphics().mesh_shader_properties;
 	uint32_t    mesh_groups   = 0;
+	// Diagnostic isolation for the mesh shader recurring at the tail of device-lost
+	// submissions. Wait before resource preparation and after the completed draw,
+	// so a failure can be attributed to this interval instead of a large batch.
+	const bool isolate_mesh = mesh_task &&
+	    state.vertex_info[0].stage.module->info.shader_hash == 0x2889deee620bf536ULL;
+	auto& scheduler = m_context.GetCommandScheduler();
+	if (isolate_mesh) {
+		buffer.EndRendering();
+		scheduler.NoteGpuCommand("mesh-isolation-before", {0x2889deee620bf536ULL, 0, 0, 0},
+		                         0, 0, emit.indirect.count, emit.indirect.address);
+		scheduler.Wait(scheduler.CurrentTick());
+	}
 	if (mesh_active) {
 		EXIT_NOT_IMPLEMENTED(mesh.fast_launch && (draw.indexed || primitive_restart_enable));
 		static std::atomic_bool restart_warned = false;
@@ -1209,6 +1221,20 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
 	auto&         occlusion_queries = m_context.GetOcclusionQueries();
 	const int32_t occlusion_query   = occlusion_queries.Begin(vk_buffer);
+	std::array<uint64_t, 4> trace_shaders {};
+	for (size_t i = 0; i < std::min<size_t>(vertex_stages.size(), 3); ++i) {
+		if (vertex_stages[i].stage.module != nullptr) {
+			trace_shaders[i] = vertex_stages[i].stage.module->info.shader_hash;
+		}
+	}
+	if (state.ps_active && state.ps_input_info.stage.module != nullptr) {
+		trace_shaders[3] = state.ps_input_info.stage.module->info.shader_hash;
+	}
+	m_context.GetCommandScheduler().NoteGpuCommand(
+	    mesh_task ? "mesh-task" : mesh_active ? "mesh" :
+	    args_buffer.first != nullptr ? "draw-indirect" : "draw",
+	    trace_shaders, mesh_active ? mesh_groups : draw.index_count,
+	    draw.instance_count, emit.indirect.count, emit.indirect.address);
 	if (mesh_task) {
 		vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
 	} else if (mesh_active) {
@@ -1229,6 +1255,16 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	if (shader_write_stages) {
 		buffer.EndRendering();
 		ShaderWriteBarrier(vk_buffer, shader_write_stages);
+	}
+	if (isolate_mesh) {
+		buffer.EndRendering();
+		scheduler.NoteGpuCommand("mesh-isolation-after", {0x2889deee620bf536ULL, 0, 0, 0},
+		                         0, 0, emit.indirect.count, emit.indirect.address);
+		scheduler.Wait(scheduler.CurrentTick());
+		static std::atomic_uint32_t completed {0};
+		if (completed.fetch_add(1, std::memory_order_relaxed) < 8u) {
+			Log::WriteToConsoleAndLog("GPU mesh isolation: shader 2889deee620bf536 completed\n");
+		}
 	}
 }
 

@@ -76,6 +76,10 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 				const auto descriptor =
 				    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
 				if (cache.ClearMeta(descriptor.Base48())) {
+					buffer.GetContext().GetCommandScheduler().NoteGpuCommand(
+					    "metadata-clear", {program.shader_hash, 0, 0, 0},
+					    input.workgroup_counts[0], input.workgroup_counts[1],
+					    input.workgroup_counts[2], descriptor.Base48());
 					return true;
 				}
 			}
@@ -355,10 +359,12 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	const auto& program   = input_info.stage.module->info;
 	const auto& resources = *input_info.stage.resources;
+	// Keep metadata-producing dispatches on the native shader path. The metadata
+	// shortcut cannot prove that a shader has no additional side effects, so replacing
+	// the entire dispatch with a metadata clear can silently drop unrelated writes.
 	if (resources.specialization_reads.empty() &&
-	    (TryConsumeComputeMetaClear(input_info, buffer) ||
-	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
-	                           thread_group_z, mode))) {
+	    TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
+	                          thread_group_z, mode)) {
 		ResetBindings();
 		return;
 	}
@@ -462,6 +468,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	m_context.GetCommandScheduler().NoteGpuCommand("dispatch",
+	    {program.shader_hash, 0, 0, 0}, thread_group_x, thread_group_y, thread_group_z);
 	constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
 	const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
 	                                   std::max(input_info.threads_num[1], 1u) *
@@ -540,6 +548,8 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	m_context.GetCommandScheduler().NoteGpuCommand("dispatch-indirect",
+	    {program.shader_hash, 0, 0, 0}, 0, 0, 0, args_addr);
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);

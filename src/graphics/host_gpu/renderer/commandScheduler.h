@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
 
+#include <array>
 #include <condition_variable>
 #include <mutex>
 #include <queue>
@@ -28,6 +29,8 @@ public:
 	void           Finish();
 	CommandBuffer& BeginCommand();
 	uint64_t       Submit(SubmitInfo submit = {});
+	void NoteGpuCommand(const char* kind, std::array<uint64_t, 4> shaders,
+	                    uint32_t x, uint32_t y, uint32_t z, uint64_t address = 0);
 	// Deferred callbacks can observe an externally owned drain, but cannot initiate shutdown:
 	// the priority runner cannot join itself.
 	void                      Shutdown();
@@ -52,6 +55,7 @@ public:
 	[[nodiscard]] GraphicContext&  Graphics() const noexcept { return m_graphics; }
 
 private:
+	friend class MasterSemaphore;
 	class CommandPool {
 	public:
 		CommandPool(GraphicContext& graphics, MasterSemaphore& master);
@@ -80,6 +84,19 @@ private:
 		uint64_t                     tick = 0;
 	};
 
+	struct GpuCommandTrace {
+		uint64_t tick = 0;
+		const char* kind = nullptr;
+		std::array<uint64_t, 4> shaders {};
+		uint32_t x = 0, y = 0, z = 0;
+		uint64_t address = 0;
+	};
+	static constexpr size_t TraceCapacity = 4096;
+	std::vector<GpuCommandTrace> m_command_trace = std::vector<GpuCommandTrace>(TraceCapacity);
+	uint64_t m_trace_count = 0;
+	std::mutex m_trace_mutex;
+	bool m_failure_trace_reported = false;
+	void ReportFailedSubmission(uint64_t tick);
 	void BeginNext();
 	void PriorityOperationsThread(std::stop_token stop);
 	void QueueOperation(Common::UniqueFunction<void>&& operation, bool priority);
