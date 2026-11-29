@@ -832,6 +832,14 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		if (requested.IsBlock() && !cached.info.IsBlock()) {
 			return {ExpandImage(requested, cached_id)};
 		}
+		// Guest compute encodes BC blocks through a same-size integer storage view. A BC image
+		// created without storage usage cannot back that view, so its blocks move to an integer
+		// image; the branch above converts them back when the BC texture is next sampled.
+		if (binding == BindingType::Storage && cached.info.IsBlock() && !requested.IsBlock() &&
+		    !(cached.backing.usage & vk::ImageUsageFlagBits::eStorage) &&
+		    requested.resources == cached.info.resources) {
+			return {ExpandImage(requested, cached_id)};
+		}
 		// Volume depth is not an array-layer count. A larger depth can retain the
 		// same block-slice layout while requiring a larger native image.
 		if ((requested.IsVolume() || cached.info.IsVolume()) &&
