@@ -359,9 +359,6 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	const auto& program   = input_info.stage.module->info;
 	const auto& resources = *input_info.stage.resources;
-	// Isolate the final compute dispatch recorded immediately before device loss.
-	constexpr uint64_t isolate_shader_hash = 0x9f2abc22a7d31401ULL;
-	const bool isolate_compute = program.shader_hash == isolate_shader_hash;
 	if (resources.specialization_reads.empty() &&
 	    (TryConsumeComputeMetaClear(input_info, buffer) ||
 	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
@@ -377,12 +374,6 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 
 	buffer.EndRendering();
-	if (isolate_compute) {
-		auto& scheduler = m_context.GetCommandScheduler();
-		scheduler.NoteGpuCommand("compute-isolation-before", {isolate_shader_hash, 0, 0, 0},
-		                         thread_group_x, thread_group_y, thread_group_z);
-		scheduler.Wait(scheduler.CurrentTick());
-	}
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
@@ -502,18 +493,6 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	// The removed host fence also ordered read-only dispatches before later writers.
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
-	if (isolate_compute) {
-		buffer.EndRendering();
-		auto& scheduler = m_context.GetCommandScheduler();
-		scheduler.NoteGpuCommand("compute-isolation-after", {isolate_shader_hash, 0, 0, 0},
-		                         thread_group_x, thread_group_y, thread_group_z);
-		scheduler.Wait(scheduler.CurrentTick());
-		static std::atomic<uint32_t> completed {0};
-		if (completed.fetch_add(1, std::memory_order_relaxed) < 8u) {
-			LOGF("GPU compute isolation: shader 9f2abc22a7d31401 completed groups=%ux%ux%u\n",
-			     thread_group_x, thread_group_y, thread_group_z);
-		}
-	}
 	ResetBindings();
 }
 
