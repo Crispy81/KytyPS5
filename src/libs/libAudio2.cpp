@@ -180,9 +180,6 @@ struct AudioOut2PortStateEntry {
 	std::vector<uint8_t>   pcm_data;
 	// PCM each Advance latched for its grain, oldest first, until a push plays it.
 	std::deque<std::vector<uint8_t>> latched_pcm;
-	// Diagnostics: the context's advance count when pcm_data was last set.
-	uint64_t               pcm_advance = 0;
-	const void*            pcm_source  = nullptr;
 };
 
 struct AudioOut2ContextState {
@@ -195,7 +192,6 @@ struct AudioOut2ContextState {
 	uint64_t               last_update         = 0;
 	std::unique_ptr<SpatialRenderer> renderer;
 	uint32_t               max_ports           = 0;
-	uint64_t               advances            = 0; // Diagnostics: successful advances.
 	// Channel slots precede object slots; each partition has its own creation limit.
 	std::vector<AudioOut2PortStateEntry> ports;
 };
@@ -606,7 +602,6 @@ int KYTY_SYSV_ABI AudioOut2ContextAdvance(AudioOut2ContextHandle ctx) {
 		return AUDIO_OUT2_ERROR_NOT_READY;
 	}
 	state->reserved++;
-	state->advances++;
 	// PS5: an advance latches each channel port's current PCM for the reserved grain. A guest
 	// may set the next grain's PCM before it pushes, which must not replace the latched one.
 	for (size_t i = 0; i < state->max_ports && i < state->ports.size(); ++i) {
@@ -882,32 +877,7 @@ int KYTY_SYSV_ABI AudioOut2PortSetAttributes(AudioOut2PortHandle       port,
 	state->spatial = spatial;
 	if ((seen & (1u << AUDIO_OUT2_PORT_ATTRIBUTE_ID_PCM)) != 0) {
 		if (pcm_data != nullptr && state->audio_format != AudioInternal::Format::Unknown) {
-			const auto* bytes   = static_cast<const uint8_t*>(pcm_data);
-			const auto* context = audioout2_find_context_locked(state->context);
-			const auto  advance = context != nullptr ? context->advances : 0;
-			if (!state->pcm_data.empty()) {
-				// A second block before the push replaces the first, which is never played.
-				// Identical data or no advance in between is a harmless re-send.
-				static std::atomic<uint32_t> overwritten {0};
-				static std::atomic<uint32_t> distinct {0};
-				const bool same_data =
-				    std::memcmp(state->pcm_data.data(), bytes, state->pcm_data.size()) == 0;
-				const bool advanced = advance != state->pcm_advance;
-				const auto count    = overwritten.fetch_add(1, std::memory_order_relaxed) + 1;
-				const auto lost     = distinct.fetch_add(same_data ? 0u : 1u,
-				                                         std::memory_order_relaxed) +
-				                  (same_data ? 0u : 1u);
-				if (count <= 40 || count % 100 == 0) {
-					LOGF("AudioOut2Diag: port 0x%08x PCM replaced before push (%u so far, %u with "
-					     "different data): same_data=%d same_pointer=%d advanced_between=%d "
-					     "reserved=%u\n",
-					     static_cast<unsigned>(port), count, lost, same_data ? 1 : 0,
-					     pcm_data == state->pcm_source ? 1 : 0, advanced ? 1 : 0,
-					     context != nullptr ? context->reserved : 0u);
-				}
-			}
-			state->pcm_advance = advance;
-			state->pcm_source  = pcm_data;
+			const auto* bytes = static_cast<const uint8_t*>(pcm_data);
 			state->pcm_data.assign(bytes, bytes + audioout2_pcm_size(*state));
 		} else {
 			state->pcm_data.clear();

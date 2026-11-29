@@ -75,8 +75,6 @@ inline PortOutput GetPortOutput(int type) {
 int      AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, Format format);
 void     AudioOutClose(int handle);
 bool     AudioOutHasDevice(int handle);
-// Records the guest PCM and the SDL mix of each stream as WAV files for the next seconds.
-void     AudioCaptureStart(uint32_t seconds);
 uint32_t AudioOutOutputs(const OutputParam* params, uint32_t num, bool blocking = true);
 
 } // namespace Libs::Audio::AudioInternal

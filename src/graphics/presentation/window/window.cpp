@@ -21,7 +21,6 @@
 #include "graphics/presentation/window/hostInput.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "kytyGitVersion.h"
-#include "libs/audio_internal.h"
 #include "libs/controller.h"
 #include "loader/systemContent.h"
 
@@ -494,11 +493,6 @@ void WindowContext::ProcessEvent(double time_s) {
 			case SDLK_F8:
 				if (pressed) {
 					Controller::CycleKeyboardPlayer();
-				}
-				return;
-			case SDLK_F10:
-				if (pressed) {
-					Libs::Audio::AudioInternal::AudioCaptureStart(10);
 				}
 				return;
 			case SDLK_F9:
