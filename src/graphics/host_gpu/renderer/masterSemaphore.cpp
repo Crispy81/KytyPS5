@@ -2,7 +2,10 @@
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/logging/log.h"
 #include "graphics/host_gpu/graphicContext.h"
+
+#include <cinttypes>
 
 namespace Libs::Graphics {
 
@@ -26,6 +29,20 @@ void MasterSemaphore::Refresh() {
 	uint64_t   counter = 0;
 	const auto result  = m_graphics.device.getSemaphoreCounterValue(m_semaphore, &counter);
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+
+	// Only values reserved by NextTick can ever be signalled by this semaphore.
+	// A removed device may report an impossible value (notably UINT64_MAX).
+	// Never publish that value to the resource retirement or command-pool paths.
+	const auto next = CurrentTick();
+	if (counter >= next) {
+		static std::atomic<bool> reported {false};
+		if (!reported.exchange(true, std::memory_order_relaxed)) {
+			LOGF("GPU timeline: rejected counter=%" PRIu64
+			     " next_tick=%" PRIu64 " retained_completion=%" PRIu64 "\n",
+			     counter, next, KnownGpuTick());
+		}
+		return;
+	}
 
 	auto known = m_gpu_tick.load(std::memory_order_acquire);
 	while (known < counter &&
@@ -53,6 +70,12 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	const auto result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 	Refresh();
+	// Do not release deferred operations on an unverified completion after a bad
+	// counter query. Wait's callers assume the requested tick really completed.
+	if (!IsFree(tick)) {
+		EXIT("GPU timeline: wait returned without verified completion: requested=%" PRIu64
+		     " known=%" PRIu64 "\n", tick, KnownGpuTick());
+	}
 }
 
 } // namespace Libs::Graphics
