@@ -355,10 +355,28 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	const auto& program   = input_info.stage.module->info;
 	const auto& resources = *input_info.stage.resources;
-	if (resources.specialization_reads.empty() &&
-	    (TryConsumeComputeMetaClear(input_info, buffer) ||
-	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
-	                           thread_group_z, mode))) {
+	// A live metadata address is not proof that the shader is a full-surface clear.
+	// Execute such dispatches normally: their writes may include queue data or
+	// partial updates. Leave the existing fast path for unrelated resources intact.
+	bool touches_metadata = false;
+	auto& texture_cache = buffer.GetContext().GetTextureCache();
+	for (const auto& raw: resources.buffers) {
+		const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(raw);
+		if (texture_cache.IsMeta(descriptor.Base48())) {
+			touches_metadata = true;
+			static std::atomic<uint32_t> logged_metadata_dispatches {0};
+			if (logged_metadata_dispatches.fetch_add(1, std::memory_order_relaxed) < 32u) {
+				LOGF("Compute metadata isolation: executing shader=0x%016" PRIx64
+				     " addr=0x%016" PRIx64 " groups=%ux%ux%u\n",
+				     program.shader_hash, descriptor.Base48(), thread_group_x,
+				     thread_group_y, thread_group_z);
+			}
+			break;
+		}
+	}
+	if (!touches_metadata && resources.specialization_reads.empty() &&
+	    TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
+	                          thread_group_z, mode)) {
 		ResetBindings();
 		return;
 	}
