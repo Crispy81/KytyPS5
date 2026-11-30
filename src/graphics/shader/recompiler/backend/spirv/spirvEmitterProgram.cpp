@@ -83,6 +83,10 @@ void StoreDispatcherPhiEdge(ValueEmitContext& ctx, const DispatcherFunctionState
 }
 
 void EmitReturn(ValueEmitContext& ctx) {
+	// A traced compute shader reports its NaN origins as it ends; image stores count as exports.
+	if (ctx.state.nan_trace && ctx.state.program.stage == ShaderType::Compute) {
+		EmitNanTraceReport(ctx.state);
+	}
 	EmitKillIfPixelValidMaskInactive(ctx.state);
 	if (ctx.state.object_primitive_id_variable != 0) {
 		auto& state = ctx.state;
@@ -738,7 +742,8 @@ void EmitProgram(EmitterState& state) {
 		}
 	}
 	// The mesh entry point starts the trace before it calls this function.
-	if (state.nan_trace && state.program.stage == ShaderType::Pixel) {
+	if (state.nan_trace &&
+	    (state.program.stage == ShaderType::Pixel || state.program.stage == ShaderType::Compute)) {
 		EmitNanTraceBegin(state);
 	}
 	if (state.gds_variable != 0) {

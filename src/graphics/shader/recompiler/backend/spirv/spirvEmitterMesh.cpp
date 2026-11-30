@@ -249,7 +249,8 @@ void EmitExportWatch(EmitterState& state, uint32_t value, uint32_t target) {
 
 bool NanTraceSelected(const EmitterState& state) {
 	uint32_t region = 0;
-	return (state.program.stage == ShaderType::Mesh || state.program.stage == ShaderType::Pixel) &&
+	return (state.program.stage == ShaderType::Mesh || state.program.stage == ShaderType::Pixel ||
+	        state.program.stage == ShaderType::Compute) &&
 	       NanTraceRegion(state.program.shader_hash, region);
 }
 
@@ -275,7 +276,10 @@ void DefineNanTrace(EmitterState& state) {
 		variable = MeshArray(state, spv::StorageClassPrivate, TypeU32(state), state.lane_count);
 	}
 	LOGF("NanTrace: instrumenting %s shader %016" PRIx64 " (region %u)\n",
-	     state.program.stage == ShaderType::Mesh ? "mesh" : "pixel", state.program.shader_hash,
+	     state.program.stage == ShaderType::Mesh    ? "mesh"
+	     : state.program.stage == ShaderType::Pixel ? "pixel"
+	                                                : "compute",
+	     state.program.shader_hash,
 	     region);
 }
 
