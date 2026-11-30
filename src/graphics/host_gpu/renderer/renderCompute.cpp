@@ -1,3 +1,5 @@
+#include <string>
+#include <cstdlib>
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
@@ -243,6 +245,69 @@ static void CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stag
 	for (const auto [low, high]: info.user_address_bases) back(user[low], user[high]);
 }
 
+// KYTY_PROBE_CS=<hex hash>: before each dispatch of that shader, read the guest memory its
+// scalar loads fetch (paths specific to Resident Evil Requiem's ambient probe shader) and log
+// them when any holds a NaN, to see whether the NaN is already in memory at submission.
+static void ProbeComputeData(RenderContext& context, const HW::CsStageRegisters& unused,
+                             const HW::UserSgprInfo& sgpr, uint64_t hash) {
+	(void)unused;
+	static const uint64_t target = [] {
+		const char* text = std::getenv("KYTY_PROBE_CS");
+		return text != nullptr ? std::strtoull(text, nullptr, 16) : 0ull;
+	}();
+	if (target == 0 || hash != target) {
+		return;
+	}
+	const auto read64 = [](uint64_t address, uint64_t& value) {
+		return address != 0 && LibKernel::Memory::TryReadBacking(address, &value, 8);
+	};
+	const auto read_floats = [](uint64_t address, uint32_t count, std::array<uint32_t, 8>& out) {
+		return address != 0 && LibKernel::Memory::TryReadBacking(address, out.data(), count * 4u);
+	};
+	const uint64_t s01 = sgpr.value[0] | (uint64_t {sgpr.value[1]} << 32u);
+	const uint64_t s23 = sgpr.value[2] | (uint64_t {sgpr.value[3]} << 32u);
+	struct Field {
+		const char* name;
+		uint64_t    address;
+		uint32_t    count;
+	};
+	uint64_t p20 = 0, p12 = 0, p32 = 0;
+	std::array<uint32_t, 4> vsharp {};
+	(void)read64(s01 + 0x10, p20);
+	(void)read64(s01 + 0x00, p12);
+	(void)read64(s01 + 0x18, p32);
+	(void)LibKernel::Memory::TryReadBacking(s23 + 0x70, vsharp.data(), 16);
+	const uint64_t cb = (vsharp[0] | (uint64_t {vsharp[1]} << 32u)) & 0xffffffffffffull;
+	const Field fields[] = {{"s20+2d0", p20 + 0x2d0, 2}, {"s12+70", p12 + 0x70, 8},
+	                        {"s12+9c", p12 + 0x9c, 1},  {"s32+18", p32 + 0x18, 1},
+	                        {"cb+3c", cb + 0x3c, 2}};
+	static uint32_t dispatches = 0;
+	static uint32_t logged     = 0;
+	dispatches++;
+	std::string text;
+	bool        nan = false;
+	for (const auto& field: fields) {
+		std::array<uint32_t, 8> bits {};
+		if (!read_floats(field.address, field.count, bits)) {
+			text += fmt::format(" {}=@{:#x}:unreadable", field.name, field.address);
+			continue;
+		}
+		const bool gpu = context.GetBufferCache().IsRegionGpuModified(field.address, field.count * 4u);
+		text += fmt::format(" {}=@{:#x}{}:", field.name, field.address, gpu ? "(gpu)" : "");
+		for (uint32_t i = 0; i < field.count; i++) {
+			float value = 0;
+			std::memcpy(&value, &bits[i], 4);
+			nan = nan || std::isnan(value);
+			text += fmt::format(" {:08x}", bits[i]);
+		}
+	}
+	if ((nan && logged < 400) || dispatches <= 8) {
+		logged += nan ? 1 : 0;
+		LOGF("ProbeCS: dispatch=%u frame=%u nan=%d%s\n", dispatches,
+		     static_cast<uint32_t>(context.GetGpu().GetFrameNum()), nan ? 1 : 0, text.c_str());
+	}
+}
+
 // Recognized traversals trace the mirror of the TLAS whose header address the shader loads from
 // scalar data.
 static void PrepareRayQuery(RenderContext& context, const ShaderStageRuntime& stage,
@@ -359,6 +424,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 	m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	ProbeComputeData(m_context, cs_regs.cs_regs, cs_regs.cs_user_sgpr,
+	                 input_info.stage.module->info.shader_hash);
 	if (use_thread_dimensions) {
 		input_info.dispatch_threads_num[0]    = thread_group_x;
 		input_info.dispatch_threads_num[1]    = thread_group_y;
@@ -528,6 +595,8 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	input_info.indirect_args_address = args_addr;
 	m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	ProbeComputeData(m_context, cs_regs.cs_regs, cs_regs.cs_user_sgpr,
+	                 input_info.stage.module->info.shader_hash);
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
