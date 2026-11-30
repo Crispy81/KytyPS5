@@ -96,6 +96,9 @@ public:
 	void               QueueBdaSync(uint64_t vaddr, uint64_t size);
 	// Diagnostic: treat a range as CPU-written, so its next use uploads it again.
 	void ForceCpuResync(uint64_t vaddr, uint64_t size);
+	// Experimental (KYTY_ASYNC_READBACKS=1): a guest CPU read of GPU-written memory starts
+	// the download and returns at once with the bytes already in memory.
+	void ReadMemoryAsync(uint64_t vaddr, uint64_t size);
 	void               RunGarbageCollector();
 
 private:

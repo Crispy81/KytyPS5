@@ -278,9 +278,12 @@ static void ProbeComputeData(RenderContext& context, const HW::CsStageRegisters&
 	(void)read64(s01 + 0x18, p32);
 	(void)LibKernel::Memory::TryReadBacking(s23 + 0x70, vsharp.data(), 16);
 	const uint64_t cb = (vsharp[0] | (uint64_t {vsharp[1]} << 32u)) & 0xffffffffffffull;
+	std::array<uint32_t, 4> vsharp0 {};
+	(void)LibKernel::Memory::TryReadBacking(s23 + 0x00, vsharp0.data(), 16);
+	const uint64_t cb0 = (vsharp0[0] | (uint64_t {vsharp0[1]} << 32u)) & 0xffffffffffffull;
 	const Field fields[] = {{"s20+2d0", p20 + 0x2d0, 2}, {"s12+70", p12 + 0x70, 8},
 	                        {"s12+9c", p12 + 0x9c, 1},  {"s32+18", p32 + 0x18, 1},
-	                        {"cb+3c", cb + 0x3c, 2}};
+	                        {"cb+3c", cb + 0x3c, 2},    {"cb0+0", cb0, 8}};
 	static uint32_t dispatches = 0;
 	static uint32_t logged     = 0;
 	dispatches++;
@@ -299,7 +302,7 @@ static void ProbeComputeData(RenderContext& context, const HW::CsStageRegisters&
 		for (uint32_t i = 0; i < field.count; i++) {
 			float value = 0;
 			std::memcpy(&value, &bits[i], 4);
-			nan = nan || std::isnan(value);
+			nan = nan || std::isnan(value) || bits[i] == 0xffffffffu;
 			text += fmt::format(" {:08x}", bits[i]);
 		}
 	}

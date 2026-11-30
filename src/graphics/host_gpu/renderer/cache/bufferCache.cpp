@@ -383,6 +383,24 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 	});
 }
 
+void BufferCache::ReadMemoryAsync(uint64_t vaddr, uint64_t size) {
+	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size] {
+		if (!IsRegionRegistered(vaddr, size) || !IsRegionGpuModified(vaddr, size)) {
+			return;
+		}
+		auto&      buffer = m_slot_buffers[FindBuffer(vaddr, size)];
+		const auto start =
+		    std::max(Common::AlignDown(vaddr, DownloadWindowSize), buffer.CpuAddress());
+		const auto end = std::min(std::max(start + DownloadWindowSize, vaddr + size),
+		                          buffer.CpuAddress() + buffer.Size());
+		if (DownloadBufferMemory<true>(buffer, start, end - start)) {
+			m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
+			// Submit, so the copy completes and publishes without waiting for more work.
+			m_scheduler.Flush();
+		}
+	});
+}
+
 BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 	if (vaddr == 0) {
 		return NULL_BUFFER_ID;

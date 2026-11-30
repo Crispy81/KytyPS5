@@ -205,7 +205,15 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
 		m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
 	} else {
-		m_buffer_cache.ReadMemory(fault_vaddr, fault_size);
+		static const bool async_readbacks = [] {
+			const char* text = std::getenv("KYTY_ASYNC_READBACKS");
+			return text != nullptr && *text != '\0' && *text != '0';
+		}();
+		if (async_readbacks && !GuestGpu::IsGpuThread()) {
+			m_buffer_cache.ReadMemoryAsync(fault_vaddr, fault_size);
+		} else {
+			m_buffer_cache.ReadMemory(fault_vaddr, fault_size);
+		}
 	}
 	return true;
 }
