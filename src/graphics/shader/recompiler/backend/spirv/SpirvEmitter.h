@@ -39,10 +39,11 @@ struct NanTraceTarget {
 	uint64_t                                 buffer_address = 0;
 	uint32_t                                 capacity       = 0; // Instructions with a histogram slot.
 };
-// Region words: the header, then three histograms of capacity + 1 slots (the last slot counts
-// overflow): NaN origins, the latest origin of each NaN colour export, and its first origin.
+// Region words: the header, then four histograms of capacity + 1 slots (the last slot counts
+// overflow): NaN origins, the latest NaN origin of each NaN colour export, its first NaN
+// origin, and the latest infinity origin of each infinite colour export.
 [[nodiscard]] constexpr uint32_t NanTraceRegionWords(uint32_t capacity) {
-	return NanTraceHeaderWords + 3u * (capacity + 1u);
+	return NanTraceHeaderWords + 4u * (capacity + 1u);
 }
 void SetNanTraceTarget(const NanTraceTarget& target);
 

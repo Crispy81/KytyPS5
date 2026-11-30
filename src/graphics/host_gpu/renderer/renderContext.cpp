@@ -109,10 +109,12 @@ void RenderContext::ReportNanTrace() {
 		const auto as_float = [](uint32_t bits) { return std::bit_cast<float>(bits); };
 		LOGF("NanTrace: shader %016" PRIx64 " reports=%u with_origin=%u first_index=%u origins:%s | "
 		     "sample index=%u inputs=%g,%g,%g (0x%08x,0x%08x,0x%08x) result=0x%08x | "
-		     "nan_exports=%u latest_origin:%s first_origin:%s\n",
+		     "nan_exports=%u (mrt mask 0x%x) latest_origin:%s first_origin:%s | inf_exports=%u "
+		     "(mrt mask 0x%x) inf_origin:%s\n",
 		     m_nan_trace_targets[region], heartbeat, lanes, data[0], top(0).c_str(), data[3],
 		     as_float(data[4]), as_float(data[5]), as_float(data[6]), data[4], data[5], data[6],
-		     data[7], data[9], top(1).c_str(), top(2).c_str());
+		     data[7], data[9], data[12], top(1).c_str(), top(2).c_str(), data[11], data[13],
+		     top(3).c_str());
 	}
 }
 

@@ -180,6 +180,8 @@ void DefineNanTrace(EmitterState& state) {
 	    MeshArray(state, spv::StorageClassPrivate, TypeU32(state), state.lane_count);
 	state.nan_last_variable =
 	    MeshArray(state, spv::StorageClassPrivate, TypeU32(state), state.lane_count);
+	state.inf_last_variable =
+	    MeshArray(state, spv::StorageClassPrivate, TypeU32(state), state.lane_count);
 	for (auto& variable: state.nan_sample_variables) {
 		variable = MeshArray(state, spv::StorageClassPrivate, TypeU32(state), state.lane_count);
 	}
@@ -191,7 +193,8 @@ void DefineNanTrace(EmitterState& state) {
 // Lanes start with no origin.
 void EmitNanTraceBegin(EmitterState& state) {
 	for (uint32_t half = 0; half < state.lane_count; half++) {
-		for (const auto variable: {state.nan_first_variable, state.nan_last_variable}) {
+		for (const auto variable:
+		     {state.nan_first_variable, state.nan_last_variable, state.inf_last_variable}) {
 			state.builder.AddFunction(spv::OpStore,
 			                          MeshElement(state, variable, spv::StorageClassPrivate,
 			                                      TypeU32(state), ConstantU32(state, half)),
@@ -200,22 +203,37 @@ void EmitNanTraceBegin(EmitterState& state) {
 	}
 }
 
-// Header: [9] NaN colour exports, [10] lowest first origin among them.
-void EmitNanTraceExport(EmitterState& state, uint32_t half, uint32_t value) {
+// Header: [9] NaN colour exports, [10] lowest first origin among them, [11] infinite colour
+// exports, [12] MRT mask of NaN exports, [13] MRT mask of infinite exports.
+void EmitNanTraceExport(EmitterState& state, uint32_t half, uint32_t value, uint32_t target) {
 	const auto u32    = TypeU32(state);
 	const auto bool_t = TypeBool(state);
-	const auto nans   = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpIsNan, TypeBoolVector(state, 4), nans, value);
-	const auto leaked = Unary(state, spv::OpAny, bool_t, nans);
-	const auto one    = Select(state, u32, leaked, ConstantU32(state, 1u), ConstantU32(state, 0u));
-	const auto first  = MeshLoad(state, state.nan_first_variable, spv::StorageClassPrivate, u32,
-	                             ConstantU32(state, half));
-	const auto last   = MeshLoad(state, state.nan_last_variable, spv::StorageClassPrivate, u32,
-	                             ConstantU32(state, half));
-	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, ConstantU32(state, 9u), one);
+	const auto any_of = [&](spv::Op test) {
+		const auto lanes = state.builder.AllocateId();
+		state.builder.AddFunction(test, TypeBoolVector(state, 4), lanes, value);
+		return Unary(state, spv::OpAny, bool_t, lanes);
+	};
+	const auto nan     = any_of(spv::OpIsNan);
+	const auto inf     = any_of(spv::OpIsInf);
+	const auto counted = [&](uint32_t condition) {
+		return Select(state, u32, condition, ConstantU32(state, 1u), ConstantU32(state, 0u));
+	};
+	const auto nan_one = counted(nan);
+	const auto inf_one = counted(inf);
+	const auto mask    = ConstantU32(state, 1u << (target & 31u));
+	const auto load    = [&](uint32_t variable) {
+		return MeshLoad(state, variable, spv::StorageClassPrivate, u32, ConstantU32(state, half));
+	};
+	const auto first = load(state.nan_first_variable);
+	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, ConstantU32(state, 9u), nan_one);
 	(void)NanTraceAtomic(state, spv::OpAtomicUMin, ConstantU32(state, 10u),
-	                     Select(state, u32, leaked, first, ConstantU32(state, UINT32_MAX)));
-	const auto histogram = [&](uint32_t table, uint32_t index) {
+	                     Select(state, u32, nan, first, ConstantU32(state, UINT32_MAX)));
+	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, ConstantU32(state, 11u), inf_one);
+	(void)NanTraceAtomic(state, spv::OpAtomicOr, ConstantU32(state, 12u),
+	                     Select(state, u32, nan, mask, ConstantU32(state, 0u)));
+	(void)NanTraceAtomic(state, spv::OpAtomicOr, ConstantU32(state, 13u),
+	                     Select(state, u32, inf, mask, ConstantU32(state, 0u)));
+	const auto histogram = [&](uint32_t table, uint32_t index, uint32_t one) {
 		const auto capped =
 		    Select(state, u32,
 		           Binary(state, spv::OpULessThan, bool_t, index,
@@ -225,8 +243,9 @@ void EmitNanTraceExport(EmitterState& state, uint32_t half, uint32_t value) {
 		(void)NanTraceAtomic(state, spv::OpAtomicIAdd,
 		                     Binary(state, spv::OpIAdd, u32, ConstantU32(state, base), capped), one);
 	};
-	histogram(1u, last);
-	histogram(2u, first);
+	histogram(1u, load(state.nan_last_variable), nan_one);
+	histogram(2u, first, nan_one);
+	histogram(3u, load(state.inf_last_variable), inf_one);
 }
 
 // Header: [0] lowest origin index, [1] reports with an origin, [2] sample claim, [3] sample
@@ -294,7 +313,8 @@ void EmitNanTrace(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto u32    = TypeU32(state);
 	const auto bool_t = TypeBool(state);
 	const auto result = ctx.Def(IR::Value(const_cast<IR::Inst*>(&inst)));
-	auto       any_input_nan = ConstantBool(state, false);
+	auto       any_input_nan     = ConstantBool(state, false);
+	auto       any_input_special = ConstantBool(state, false);
 	std::array<uint32_t, 3> operands {ConstantU32(state, 0u), ConstantU32(state, 0u),
 	                                  ConstantU32(state, 0u)};
 	uint32_t                float_args = 0;
@@ -303,8 +323,11 @@ void EmitNanTrace(ValueEmitContext& ctx, const IR::Inst& inst) {
 			continue;
 		}
 		const auto value = ctx.Arg(inst, arg);
-		any_input_nan    = Binary(state, spv::OpLogicalOr, bool_t, any_input_nan,
-		                          Unary(state, spv::OpIsNan, bool_t, value));
+		const auto is_nan = Unary(state, spv::OpIsNan, bool_t, value);
+		any_input_nan     = Binary(state, spv::OpLogicalOr, bool_t, any_input_nan, is_nan);
+		any_input_special = Binary(state, spv::OpLogicalOr, bool_t, any_input_special,
+		                           Binary(state, spv::OpLogicalOr, bool_t, is_nan,
+		                                  Unary(state, spv::OpIsInf, bool_t, value)));
 		if (float_args < operands.size()) {
 			operands[float_args++] = Unary(state, spv::OpBitcast, u32, value);
 		}
@@ -312,6 +335,10 @@ void EmitNanTrace(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto created = Binary(state, spv::OpLogicalAnd, bool_t,
 	                            Unary(state, spv::OpIsNan, bool_t, result),
 	                            Unary(state, spv::OpLogicalNot, bool_t, any_input_nan));
+	// An infinity from finite inputs (a NaN input also counts as non-finite).
+	const auto created_inf = Binary(state, spv::OpLogicalAnd, bool_t,
+	                                Unary(state, spv::OpIsInf, bool_t, result),
+	                                Unary(state, spv::OpLogicalNot, bool_t, any_input_special));
 	const auto lane    = ConstantU32(state, state.lane_half);
 	const auto first_pointer =
 	    MeshElement(state, state.nan_first_variable, spv::StorageClassPrivate, u32, lane);
@@ -328,6 +355,12 @@ void EmitNanTrace(ValueEmitContext& ctx, const IR::Inst& inst) {
 	state.builder.AddFunction(spv::OpLoad, u32, last, last_pointer);
 	state.builder.AddFunction(spv::OpStore, last_pointer,
 	                          Select(state, u32, created, ConstantU32(state, index), last));
+	const auto inf_pointer =
+	    MeshElement(state, state.inf_last_variable, spv::StorageClassPrivate, u32, lane);
+	const auto inf_last = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, u32, inf_last, inf_pointer);
+	state.builder.AddFunction(spv::OpStore, inf_pointer,
+	                          Select(state, u32, created_inf, ConstantU32(state, index), inf_last));
 	const std::array<uint32_t, 4> samples {operands[0], operands[1], operands[2],
 	                                       Unary(state, spv::OpBitcast, u32, result)};
 	for (uint32_t sample = 0; sample < samples.size(); sample++) {
