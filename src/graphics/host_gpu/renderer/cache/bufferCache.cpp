@@ -1372,6 +1372,37 @@ void BufferCache::ApplyCpuPatches() {
 	}
 }
 
+bool BufferCache::TryReadMappedBytes(uint64_t vaddr, void* data, uint64_t size) {
+	if (!BarReadbackEnabled() || size == 0) {
+		return false;
+	}
+	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+	if (owner == nullptr || !*owner) {
+		return false;
+	}
+	auto& buffer = m_slot_buffers[*owner];
+	if (!buffer.IsInBounds(vaddr, size) || buffer.Mapped().empty() || !buffer.IsCoherent()) {
+		return false;
+	}
+	if (!LibKernel::Memory::TryReadBacking(vaddr, data, size)) {
+		return false;
+	}
+	if (!m_gpu_modified_ranges.Intersects(vaddr, size)) {
+		return true;
+	}
+	// Only the work that last wrote the buffer has to finish; the bytes stay GPU-owned.
+	const auto tick = buffer.write_pending || buffer.gpu_write_tick == 0
+	                      ? m_scheduler.CurrentTick()
+	                      : buffer.gpu_write_tick;
+	m_scheduler.Wait(tick);
+	auto& mapped = m_slot_buffers[*m_page_table.Find(vaddr >> PageTable::kPageBits)];
+	m_gpu_modified_ranges.ForEachInRange(vaddr, size, [&](uint64_t start, uint64_t end) {
+		CopyFromMappedVram(static_cast<uint8_t*>(data) + (start - vaddr),
+		                   mapped.Mapped().data() + (start - mapped.CpuAddress()), end - start);
+	});
+	return true;
+}
+
 void BufferCache::CommitWriteTicks(uint64_t tick) {
 	for (const auto id: m_pending_write_buffers) {
 		if (IsBufferInvalid(id)) {

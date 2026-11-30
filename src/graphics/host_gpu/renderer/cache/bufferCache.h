@@ -112,6 +112,10 @@ public:
 	// KYTY_PRECISE_FAULTS=1: a guest access that faults on bytes the GPU did not write, in a page
 	// it did, runs with the page opened for one instruction instead of a readback. The bytes it
 	// changed reach the GPU copy before the next GPU use. Any thread; false falls back.
+	// KYTY_BAR_READBACK: on the GPU thread, reads [vaddr, vaddr+size) with GPU-written bytes
+	// taken from mapped VRAM, leaving all tracking as it is. False when the bytes are not in one
+	// mapped buffer.
+	[[nodiscard]] bool TryReadMappedBytes(uint64_t vaddr, void* data, uint64_t size);
 	[[nodiscard]] bool BeginPreciseAccess(uint64_t fault_vaddr, bool is_write);
 	// Ends this thread's precise access, if one is open. False when none is.
 	[[nodiscard]] bool EndPreciseAccess();

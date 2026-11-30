@@ -6,6 +6,8 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/vulkanCommon.h" // IWYU pragma: export
 
+#include <string>
+#include <unordered_map>
 #include <map>
 #include <mutex>
 #include <span>
@@ -27,6 +29,8 @@ struct GraphicContext {
 	vk::PhysicalDeviceMemoryProperties physical_device_memory_properties     = {};
 	vk::Device                         device                                = nullptr;
 	VmaAllocator                       allocator                             = nullptr;
+	// KYTY_IMAGE_POOL: the creation key of each live image that may be pooled when deleted.
+	std::unordered_map<VmaAllocation, std::string> m_pool_keys;
 	bool                               memory_budget_ext_enabled             = false;
 	bool                               compute_subgroup_size_control_enabled = false;
 	bool                               shader_image_int64_atomics_enabled    = false;
