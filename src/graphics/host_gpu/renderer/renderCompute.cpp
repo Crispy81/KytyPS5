@@ -281,6 +281,22 @@ static void ProbeComputeData(RenderContext& context, const HW::CsStageRegisters&
 	const Field fields[] = {{"s20+2d0", p20 + 0x2d0, 2}, {"s12+70", p12 + 0x70, 8},
 	                        {"s12+9c", p12 + 0x9c, 1},  {"s32+18", p32 + 0x18, 1},
 	                        {"cb+3c", cb + 0x3c, 2}};
+	// KYTY_PROBE_CS_SYNC=1 re-uploads the memory the shader reads before each dispatch: if that
+	// removes the NaN, the GPU copy of CPU-written memory goes stale.
+	static const bool resync = [] {
+		const char* text = std::getenv("KYTY_PROBE_CS_SYNC");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	if (resync) {
+		auto& buffers = context.GetBufferCache();
+		buffers.ForceCpuResync(s01, 0x40);
+		buffers.ForceCpuResync(s23, 0xa0);
+		for (const auto& field: fields) {
+			if (field.address != 0) {
+				buffers.ForceCpuResync(field.address, field.count * 4u);
+			}
+		}
+	}
 	static uint32_t dispatches = 0;
 	static uint32_t logged     = 0;
 	dispatches++;

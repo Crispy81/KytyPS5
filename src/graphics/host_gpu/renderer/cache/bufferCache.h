@@ -94,6 +94,8 @@ public:
 	void SynchronizeBda(const RangeSet& mapped);
 	// Queue after the range's state change becomes visible, or a drain could consume it first.
 	void               QueueBdaSync(uint64_t vaddr, uint64_t size);
+	// Diagnostic: treat a range as CPU-written, so its next use uploads it again.
+	void ForceCpuResync(uint64_t vaddr, uint64_t size);
 	void               RunGarbageCollector();
 
 private:

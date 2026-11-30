@@ -731,6 +731,14 @@ void BufferCache::ProcessFaultBuffer() {
 	m_fault_manager.ProcessFaultBuffer();
 }
 
+void BufferCache::ForceCpuResync(uint64_t vaddr, uint64_t size) {
+	if (!IsRegionRegistered(vaddr, size) || IsRegionGpuModified(vaddr, size)) {
+		return;
+	}
+	m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
+	QueueBdaSync(vaddr, size);
+}
+
 void BufferCache::QueueBdaSync(uint64_t vaddr, uint64_t size) {
 	const auto begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 	const auto end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
