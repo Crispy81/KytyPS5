@@ -1,3 +1,4 @@
+#include <unordered_map>
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 
 #include "common/alignment.h"
@@ -94,9 +95,16 @@ void NoteWritten(ImageId id) {
 
 // Per-work snapshots cover the hair visibility buffer and full-size HDR targets.
 [[nodiscard]] bool SnapshotPerWork(vk::Format format, uint32_t width) {
-	return width >= 1920 && (format == vk::Format::eR32G32Uint ||
-	                         format == vk::Format::eB10G11R11UfloatPack32 ||
-	                         format == vk::Format::eR16G16B16A16Sfloat);
+	// Float images of any useful size, to find the work that first writes NaN, infinity or a
+	// value at the 16-bit float limit; the visibility buffer at full resolution.
+	if (width >= 1920 && format == vk::Format::eR32G32Uint) {
+		return true;
+	}
+	return width >= 32 && (format == vk::Format::eB10G11R11UfloatPack32 ||
+	                       format == vk::Format::eR16Sfloat || format == vk::Format::eR16G16Sfloat ||
+	                       format == vk::Format::eR16G16B16A16Sfloat ||
+	                       format == vk::Format::eR32Sfloat || format == vk::Format::eR32G32Sfloat ||
+	                       format == vk::Format::eR32G32B32A32Sfloat);
 }
 
 [[nodiscard]] float HalfToFloat(uint16_t h) {
@@ -246,6 +254,22 @@ void LogStatistics(const std::string& label, uint64_t frame, uint32_t id, uint64
 			low[c]  = std::min(low[c], value[c]);
 			high[c] = std::max(high[c], value[c]);
 		}
+	}
+	// Per-work snapshots log only images holding NaN, infinity or values of 60000 and more,
+	// and the snapshot where such an image becomes clean again.
+	if (label.rfind("snap", 0) == 0 && format != vk::Format::eR32G32Uint) {
+		static std::mutex                        flagged_mutex;
+		static std::unordered_map<uint32_t, bool> flagged;
+		bool extreme = nan != 0 || inf != 0;
+		for (uint32_t c = 0; c < channels && texels != 0; c++) {
+			extreme = extreme || high[c] >= 60000.0 || low[c] <= -60000.0;
+		}
+		std::scoped_lock lock {flagged_mutex};
+		auto&            was = flagged[id];
+		if (!extreme && !was) {
+			return;
+		}
+		was = extreme;
 	}
 	std::string channel_text;
 	for (uint32_t c = 0; c < channels && texels != 0; c++) {
