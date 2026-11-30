@@ -281,6 +281,28 @@ static void ProbeComputeData(RenderContext& context, const HW::CsStageRegisters&
 	const Field fields[] = {{"s20+2d0", p20 + 0x2d0, 2}, {"s12+70", p12 + 0x70, 8},
 	                        {"s12+9c", p12 + 0x9c, 1},  {"s32+18", p32 + 0x18, 1},
 	                        {"cb+3c", cb + 0x3c, 2}};
+	static uint32_t dispatches = 0;
+	static uint32_t logged     = 0;
+	dispatches++;
+	std::string text;
+	bool        nan = false;
+	for (const auto& field: fields) {
+		std::array<uint32_t, 8> bits {};
+		if (!read_floats(field.address, field.count, bits)) {
+			text += fmt::format(" {}=@{:#x}:unreadable", field.name, field.address);
+			continue;
+		}
+		const bool gpu = context.GetBufferCache().IsRegionGpuModified(field.address, field.count * 4u);
+		const bool reg = context.GetBufferCache().IsRegionRegistered(field.address, field.count * 4u);
+		text += fmt::format(" {}=@{:#x}{}{}:", field.name, field.address, gpu ? "(gpu)" : "",
+		                    reg ? "" : "(unregistered)");
+		for (uint32_t i = 0; i < field.count; i++) {
+			float value = 0;
+			std::memcpy(&value, &bits[i], 4);
+			nan = nan || std::isnan(value);
+			text += fmt::format(" {:08x}", bits[i]);
+		}
+	}
 	// KYTY_PROBE_CS_SYNC=1 re-uploads the memory the shader reads before each dispatch: if that
 	// removes the NaN, the GPU copy of CPU-written memory goes stale.
 	static const bool resync = [] {
@@ -295,26 +317,6 @@ static void ProbeComputeData(RenderContext& context, const HW::CsStageRegisters&
 			if (field.address != 0) {
 				buffers.ForceCpuResync(field.address, field.count * 4u);
 			}
-		}
-	}
-	static uint32_t dispatches = 0;
-	static uint32_t logged     = 0;
-	dispatches++;
-	std::string text;
-	bool        nan = false;
-	for (const auto& field: fields) {
-		std::array<uint32_t, 8> bits {};
-		if (!read_floats(field.address, field.count, bits)) {
-			text += fmt::format(" {}=@{:#x}:unreadable", field.name, field.address);
-			continue;
-		}
-		const bool gpu = context.GetBufferCache().IsRegionGpuModified(field.address, field.count * 4u);
-		text += fmt::format(" {}=@{:#x}{}:", field.name, field.address, gpu ? "(gpu)" : "");
-		for (uint32_t i = 0; i < field.count; i++) {
-			float value = 0;
-			std::memcpy(&value, &bits[i], 4);
-			nan = nan || std::isnan(value);
-			text += fmt::format(" {:08x}", bits[i]);
 		}
 	}
 	if ((nan && logged < 400) || dispatches <= 8) {

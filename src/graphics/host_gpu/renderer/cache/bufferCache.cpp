@@ -805,6 +805,10 @@ void BufferCache::ProcessFaultBuffer() {
 }
 
 void BufferCache::ForceCpuResync(uint64_t vaddr, uint64_t size) {
+	// Pointer-chased memory may have no buffer yet; create one so the BDA view covers it.
+	if (!IsRegionRegistered(vaddr, size)) {
+		(void)FindBuffer(vaddr, size);
+	}
 	if (!IsRegionRegistered(vaddr, size) || IsRegionGpuModified(vaddr, size)) {
 		return;
 	}
