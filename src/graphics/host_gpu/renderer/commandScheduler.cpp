@@ -9,6 +9,7 @@
 #include "common/debugCounters.h"
 #include "graphics/host_gpu/graphicContext.h"
 
+#include <array>
 #include <map>
 #include <atomic>
 #include <cstdlib>
@@ -344,7 +345,48 @@ void CommandScheduler::GpuTimeEnd(uint64_t tick) {
 	}
 }
 
+namespace {
+// KYTY_PERF_LOG=1: logs the emulator's frame counters every five seconds.
+void PerfLog() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_PERF_LOG");
+		const bool  on   = text != nullptr && *text != '\0' && *text != '0';
+		if (on) {
+			Common::DebugCounters::SetEnabled(true);
+		}
+		return on;
+	}();
+	if (!enabled) {
+		return;
+	}
+	using Common::DebugCounters::Counter;
+	static auto                                                    last = std::chrono::steady_clock::now();
+	static std::array<uint64_t, static_cast<size_t>(Counter::Count)> previous {};
+	const auto now = std::chrono::steady_clock::now();
+	const auto seconds = std::chrono::duration<double>(now - last).count();
+	if (seconds < 5.0) {
+		return;
+	}
+	last = now;
+	std::array<double, static_cast<size_t>(Counter::Count)> rate {};
+	for (size_t i = 0; i < previous.size(); i++) {
+		const auto value = Common::DebugCounters::Get(static_cast<Counter>(i));
+		rate[i]          = static_cast<double>(value - previous[i]) / seconds;
+		previous[i]      = value;
+	}
+	const auto at = [&](Counter counter) { return rate[static_cast<size_t>(counter)]; };
+	LOGF("PerfLog: flips %.1f/s, GPU thread busy %.0f ms/s, GPU waits %.0f ms/s (%.0f/s), "
+	     "present %.0f ms/s, submits %.0f/s, draws %.0f/s, dispatches %.0f/s, faults %.0f/s, "
+	     "compile %.0f ms/s\n",
+	     at(Counter::FlipsRequested), at(Counter::GpuThreadBusyNs) / 1e6,
+	     at(Counter::GpuWaitNs) / 1e6, at(Counter::GpuWaits), at(Counter::PresentNs) / 1e6,
+	     at(Counter::QueueSubmits), at(Counter::Draws), at(Counter::Dispatches),
+	     at(Counter::GpuFaults), (at(Counter::ShaderCompileNs) + at(Counter::PipelineCreateNs)) / 1e6);
+}
+} // namespace
+
 void CommandScheduler::GpuTimeCollect() {
+	PerfLog();
 	if (m_gpu_time_pool == nullptr) {
 		return;
 	}
