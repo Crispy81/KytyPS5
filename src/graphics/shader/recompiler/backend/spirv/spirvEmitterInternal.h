@@ -151,6 +151,7 @@ struct EmitterState {
 	uint32_t                                      nan_first_variable = 0;
 	uint32_t                                      nan_last_variable  = 0;
 	uint32_t                                      inf_last_variable  = 0;
+	uint32_t                                      big_last_variable  = 0;
 	std::array<uint32_t, 4>                       nan_sample_variables {};
 	std::unordered_map<const IR::Inst*, uint32_t> nan_trace_index;
 	uint32_t                   mesh_allocation                       = 0;
