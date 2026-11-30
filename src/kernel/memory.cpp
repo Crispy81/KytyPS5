@@ -814,9 +814,6 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size, const char*
 		}
 		auto& buffers = GetGpuResources().GetBufferCache();
 		if (buffers.HasGpuDirtyBytes(vaddr, size)) {
-			if (buffers.TryReadMappedBytes(vaddr, data, size)) {
-				return true;
-			}
 			// KYTY_RELAXED_SYNC=1: SRT walker loads take the bytes already in memory and start
 			// the download, rather than waiting for the GPU to go idle.
 			static const bool relaxed = [] {

@@ -1161,6 +1161,7 @@ struct PreciseAccess {
 	uint64_t                                     page       = 0;
 	uint64_t                                     fault      = 0;
 	uint64_t                                     generation = 0;
+	uint64_t                                     store_end  = 0; // Bytes the store writes.
 	alignas(64) std::array<uint8_t, TRACKER_PAGE_SIZE> before {};
 	alignas(64) std::array<uint8_t, TRACKER_PAGE_SIZE> after {};
 };
@@ -1205,7 +1206,7 @@ bool BufferCache::PreciseFaultsEnabled() {
 	return PreciseBudget() != 0;
 }
 
-bool BufferCache::BeginPreciseAccess(uint64_t fault_vaddr, bool is_write) {
+bool BufferCache::BeginPreciseAccess(uint64_t fault_vaddr, bool is_write, uint32_t store_width) {
 	auto& state = t_precise_access;
 	if (state.active || !PreciseFaultsEnabled()) {
 		return false;
@@ -1218,7 +1219,9 @@ bool BufferCache::BeginPreciseAccess(uint64_t fault_vaddr, bool is_write) {
 	// The host reports one byte. A load may read a few more, so reads keep clear of GPU bytes
 	// for a cache line; a write that reaches GPU bytes is caught after it runs.
 	const auto probe_end = std::min(page + TRACKER_PAGE_SIZE, fault_vaddr + (is_write ? 1 : 64));
-	{
+	// A plain store replaces its bytes whatever the GPU wrote there.
+	const bool plain_store = is_write && store_width != 0;
+	if (!plain_store) {
 		std::shared_lock lock(m_gpu_modified_mutex);
 		if (m_gpu_modified_ranges.Intersects(fault_vaddr, probe_end - fault_vaddr)) {
 			return false;
@@ -1247,10 +1250,12 @@ bool BufferCache::BeginPreciseAccess(uint64_t fault_vaddr, bool is_write) {
 	if (!m_page_manager.OpenPage(page)) {
 		return false;
 	}
-	state.active   = true;
-	state.is_write = is_write;
-	state.page     = page;
-	state.fault    = fault_vaddr;
+	state.active    = true;
+	state.is_write  = is_write;
+	state.page      = page;
+	state.fault     = fault_vaddr;
+	state.store_end = plain_store ? std::min(page + TRACKER_PAGE_SIZE, fault_vaddr + store_width)
+	                              : fault_vaddr;
 	g_precise_stats.accesses.fetch_add(1, std::memory_order_relaxed);
 	(is_write ? g_precise_stats.writes : g_precise_stats.reads).fetch_add(1, std::memory_order_relaxed);
 	return true;
@@ -1293,6 +1298,20 @@ bool BufferCache::EndPreciseAccess() {
 		}
 		i += 8;
 	}
+	// The store's own bytes count as written even where it wrote the value already there.
+	if (state.store_end > state.fault) {
+		runs.emplace_back(state.fault - state.page, state.store_end - state.page);
+		std::sort(runs.begin(), runs.end());
+		std::vector<std::pair<uint64_t, uint64_t>> merged;
+		for (const auto& run: runs) {
+			if (!merged.empty() && run.first <= merged.back().second) {
+				merged.back().second = std::max(merged.back().second, run.second);
+			} else {
+				merged.push_back(run);
+			}
+		}
+		runs = std::move(merged);
+	}
 	if (runs.empty()) {
 		g_precise_stats.unchanged.fetch_add(1, std::memory_order_relaxed);
 		return true;
@@ -1304,8 +1323,16 @@ bool BufferCache::EndPreciseAccess() {
 		const auto size  = last - first;
 		bool       overlap = raced;
 		if (!overlap) {
+			// GPU bytes inside the store are replaced; GPU bytes elsewhere in the run would need
+			// the readback.
 			std::shared_lock lock(m_gpu_modified_mutex);
-			overlap = m_gpu_modified_ranges.Intersects(vaddr, size);
+			const auto store_first = state.fault;
+			const auto store_last  = state.store_end;
+			m_gpu_modified_ranges.ForEachInRange(vaddr, size, [&](uint64_t begin, uint64_t end) {
+				if (begin < store_first || end > store_last) {
+					overlap = true;
+				}
+			});
 		}
 		if (overlap) {
 			// The CPU wrote over bytes only the GPU copy holds: take the usual readback, then

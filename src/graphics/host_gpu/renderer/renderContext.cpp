@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "common/hostException.h"
+#include "loader/x64InstructionEmulator.h"
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/presentation/videoOut.h"
@@ -215,7 +216,14 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr,
 			m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
 			m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
 		}
-		if (m_buffer_cache.BeginPreciseAccess(fault_vaddr, is_write)) {
+		uint32_t store_width = 0;
+		bool     write_only  = false;
+		if (is_write &&
+		    !(Loader::X64InstructionEmulator::DecodeStore(native_context, store_width, write_only) &&
+		      write_only)) {
+			store_width = 0;
+		}
+		if (m_buffer_cache.BeginPreciseAccess(fault_vaddr, is_write, store_width)) {
 			if (Common::HostException::RequestSingleStep(native_context)) {
 				return true;
 			}

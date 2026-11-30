@@ -852,6 +852,55 @@ bool TryEmulate(void* native_context) {
 	       TryEmulateCpuExtensions(context);
 }
 
+bool DecodeStore(void* native_context, uint32_t& width, bool& write_only) {
+	if (native_context == nullptr) {
+		return false;
+	}
+	Context                 context {static_cast<decltype(Context::native)>(native_context)};
+	ZydisDecoder            decoder {};
+	ZydisDecodedInstruction instruction {};
+	ZydisDecodedOperand     operands[ZYDIS_MAX_OPERAND_COUNT] {};
+	if (!ZYAN_SUCCESS(
+	        ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64)) ||
+	    !ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, reinterpret_cast<const void*>(context.Rip()),
+	                                         ZYDIS_MAX_INSTRUCTION_LENGTH, &instruction,
+	                                         operands))) {
+		return false;
+	}
+	// Masked and scattered stores write only some of their bytes.
+	if (instruction.avx.mask.mode != ZYDIS_MASK_MODE_DISABLED &&
+	    instruction.avx.mask.mode != ZYDIS_MASK_MODE_INVALID) {
+		return false;
+	}
+	switch (instruction.mnemonic) {
+		case ZYDIS_MNEMONIC_MASKMOVDQU:
+		case ZYDIS_MNEMONIC_MASKMOVQ:
+		case ZYDIS_MNEMONIC_VMASKMOVPS:
+		case ZYDIS_MNEMONIC_VMASKMOVPD:
+		case ZYDIS_MNEMONIC_VPMASKMOVD:
+		case ZYDIS_MNEMONIC_VPMASKMOVQ: return false;
+		default: break;
+	}
+	const ZydisDecodedOperand* store = nullptr;
+	for (uint32_t i = 0; i < instruction.operand_count; i++) {
+		const auto& operand = operands[i];
+		if (operand.type != ZYDIS_OPERAND_TYPE_MEMORY ||
+		    (operand.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) == 0) {
+			continue;
+		}
+		if (store != nullptr || operand.mem.type != ZYDIS_MEMOP_TYPE_MEM) {
+			return false;
+		}
+		store = &operand;
+	}
+	if (store == nullptr || store->size == 0 || store->size % 8 != 0) {
+		return false;
+	}
+	width      = store->size / 8u;
+	write_only = (store->actions & ZYDIS_OPERAND_ACTION_MASK_READ) == 0;
+	return true;
+}
+
 void CompleteLoad(void* native_context, size_t length, uint32_t value) {
 	Context context {static_cast<decltype(Context::native)>(native_context)};
 	context.Gpr(0) = value;

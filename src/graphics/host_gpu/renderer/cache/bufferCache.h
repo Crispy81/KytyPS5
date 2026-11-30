@@ -116,7 +116,10 @@ public:
 	// taken from mapped VRAM, leaving all tracking as it is. False when the bytes are not in one
 	// mapped buffer.
 	[[nodiscard]] bool TryReadMappedBytes(uint64_t vaddr, void* data, uint64_t size);
-	[[nodiscard]] bool BeginPreciseAccess(uint64_t fault_vaddr, bool is_write);
+	// `store_width` > 0: the faulting instruction only writes that many bytes at the fault, so it
+	// may overwrite GPU-written bytes without a readback.
+	[[nodiscard]] bool BeginPreciseAccess(uint64_t fault_vaddr, bool is_write,
+	                                      uint32_t store_width = 0);
 	// Ends this thread's precise access, if one is open. False when none is.
 	[[nodiscard]] bool EndPreciseAccess();
 	[[nodiscard]] static bool PreciseFaultsEnabled();
