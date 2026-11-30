@@ -33,7 +33,7 @@ inline constexpr Profile DefaultProfile {};
 // the IR instruction that first turns non-NaN float inputs into a NaN. Each target has its own
 // region of the buffer. Set before shaders compile.
 inline constexpr uint32_t NanTraceMaxTargets  = 8;
-inline constexpr uint32_t NanTraceHeaderWords = 16;
+inline constexpr uint32_t NanTraceHeaderWords = 24;
 struct NanTraceTarget {
 	std::array<uint64_t, NanTraceMaxTargets> shader_hashes {};
 	uint64_t                                 buffer_address = 0;

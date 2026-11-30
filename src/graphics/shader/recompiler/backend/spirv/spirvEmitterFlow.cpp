@@ -581,6 +581,23 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 			EmitNanTraceExport(state, ctx.half, value, exp.index);
 		}
 		if (state.program.stage == ShaderType::Pixel && exp.kind == IR::ExportTargetKind::Mrt &&
+		    vector_type == TypeF32Vector(state, 4) && exp.index < 8u &&
+		    (state.input_info.pixel->target_ufloat_clamp_mask & (1u << exp.index)) != 0u) {
+			// 64512 is the largest finite 10-bit value; larger values round to infinity in the
+			// narrowest channel, and NClamp turns NaN into zero.
+			const auto vec4 = TypeF32Vector(state, 4);
+			const auto zero = ConstantF32Value(state, 0.0f);
+			const auto top  = ConstantF32Value(state, 64512.0f);
+			const auto lo   = state.builder.AllocateId();
+			const auto hi   = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpCompositeConstruct, vec4, lo, zero, zero, zero, zero);
+			state.builder.AddFunction(spv::OpCompositeConstruct, vec4, hi, top, top, top, top);
+			const auto clamped = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpExtInst, vec4, clamped, GlslStd450(state),
+			                          GLSLstd450NClamp, value, lo, hi);
+			value = clamped;
+		}
+		if (state.program.stage == ShaderType::Pixel && exp.kind == IR::ExportTargetKind::Mrt &&
 		    exp.index == 0 && vector_type == TypeF32Vector(state, 4) &&
 		    state.input_info.pixel->alpha_blend_source != ShaderAlphaBlendSource::None) {
 			// Broadcast logical alpha before swizzling the primary output.

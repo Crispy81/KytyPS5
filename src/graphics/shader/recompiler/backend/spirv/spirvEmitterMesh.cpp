@@ -233,6 +233,45 @@ void EmitNanTraceExport(EmitterState& state, uint32_t half, uint32_t value, uint
 	                     Select(state, u32, nan, mask, ConstantU32(state, 0u)));
 	(void)NanTraceAtomic(state, spv::OpAtomicOr, ConstantU32(state, 13u),
 	                     Select(state, u32, inf, mask, ConstantU32(state, 0u)));
+	// Range of finite exports: [14] with a negative component, [16] above 64512, [17] bits of
+	// the largest component, [18] bits of the most negative one, [19] all exports.
+	const auto f32       = TypeF32(state);
+	const auto component = [&](uint32_t i) {
+		const auto c = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, f32, c, value, i);
+		return c;
+	};
+	auto hi = component(0);
+	auto lo = hi;
+	for (uint32_t i = 1; i < 4u; i++) {
+		const auto c  = component(i);
+		const auto h2 = state.builder.AllocateId();
+		const auto l2 = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpExtInst, f32, h2, GlslStd450(state), GLSLstd450NMax, hi, c);
+		state.builder.AddFunction(spv::OpExtInst, f32, l2, GlslStd450(state), GLSLstd450NMin, lo, c);
+		hi = h2;
+		lo = l2;
+	}
+	const auto finite = Unary(state, spv::OpLogicalNot, bool_t,
+	                          Binary(state, spv::OpLogicalOr, bool_t, nan, inf));
+	const auto negative = Binary(state, spv::OpLogicalAnd, bool_t, finite,
+	                             Binary(state, spv::OpFOrdLessThan, bool_t, lo,
+	                                    ConstantF32Value(state, 0.0f)));
+	const auto over = Binary(state, spv::OpLogicalAnd, bool_t, finite,
+	                         Binary(state, spv::OpFOrdGreaterThan, bool_t, hi,
+	                                ConstantF32Value(state, 64512.0f)));
+	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, ConstantU32(state, 14u), counted(negative));
+	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, ConstantU32(state, 16u), counted(over));
+	(void)NanTraceAtomic(
+	    state, spv::OpAtomicUMax, ConstantU32(state, 17u),
+	    Select(state, u32,
+	           Binary(state, spv::OpLogicalAnd, bool_t, finite,
+	                  Binary(state, spv::OpFOrdGreaterThan, bool_t, hi, ConstantF32Value(state, 0.0f))),
+	           Unary(state, spv::OpBitcast, u32, hi), ConstantU32(state, 0u)));
+	(void)NanTraceAtomic(state, spv::OpAtomicUMax, ConstantU32(state, 18u),
+	                     Select(state, u32, negative, Unary(state, spv::OpBitcast, u32, lo),
+	                            ConstantU32(state, 0u)));
+	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, ConstantU32(state, 19u), ConstantU32(state, 1u));
 	const auto histogram = [&](uint32_t table, uint32_t index, uint32_t one) {
 		const auto capped =
 		    Select(state, u32,

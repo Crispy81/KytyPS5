@@ -522,6 +522,7 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 	key.push_back(info.target_packed_unorm_mask | (uint32_t {info.target_round_mode} << 8u) |
 	              (uint32_t {info.target_uint_mask} << 16u) |
 	              (uint32_t {info.target_sint_mask} << 24u));
+	key.push_back(info.target_ufloat_clamp_mask);
 	const auto mask = info.target_shader_mask;
 	key.push_back((mask | (mask >> 1u) | (mask >> 2u) | (mask >> 3u)) & 0x11111111u);
 	for (uint32_t base = 0; base < info.target_export_mapping.size(); base += 4u) {

@@ -207,6 +207,9 @@ struct ShaderPixelInputInfo {
 	uint8_t                                        target_sint_mask             = 0;
 	// CB round mode per converted export: zero adds half an LSB, one truncates.
 	uint8_t                                        target_round_mode            = 0;
+	// Exports to unsigned 10/11-bit float targets (B10G11R11), clamped to [0, max finite] as the
+	// CB clamps them on hardware (BLEND_CLAMP, or no blending): NaN and negatives become zero.
+	uint8_t                                        target_ufloat_clamp_mask     = 0;
 	uint32_t                                       scratch_size_dwords          = 0;
 	// EXTRA_LDS_SIZE: LDS reserved beyond the interpolants (VGPR spills to LDS).
 	uint32_t                                       lds_size_dwords              = 0;

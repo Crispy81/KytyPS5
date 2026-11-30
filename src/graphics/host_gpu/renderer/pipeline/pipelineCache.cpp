@@ -711,6 +711,20 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 				pixel_info.target_sint_mask |= 1u << export_index;
 			}
 			const auto format = Prospero::ResolveRenderTargetFormat(rt.info.format, rt.info.channel_type);
+			if (format.buffer_format == Prospero::BufferFormat::k11_11_10Float ||
+			    format.buffer_format == Prospero::BufferFormat::k10_11_11Float) {
+				const bool blended = context.GetBlendControl(slot).enable && !rt.info.blend_bypass;
+				if (!blended || rt.info.blend_clamp) {
+					pixel_info.target_ufloat_clamp_mask |= 1u << export_index;
+				} else {
+					static bool logged = false;
+					if (!logged) {
+						logged = true;
+						printf("PixelExport: unclamped blending into unsigned float target slot=%u\n",
+						       slot);
+					}
+				}
+			}
 			if (format.buffer_format != Prospero::BufferFormat::k11_11_10UNorm) continue;
 			const auto mapping = pixel_info.target_export_mapping[export_index];
 			const auto shader_mask = render_target_mask_slot(pixel_info.target_shader_mask, slot);
