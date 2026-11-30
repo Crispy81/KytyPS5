@@ -16,13 +16,15 @@ so saves and settings stay where update_build.bat keeps them.
 param(
 	[Parameter(Mandatory = $true)] [string] $Build,   # Folder holding the built install tree.
 	[Parameter(Mandatory = $true)] [string] $Results, # Folder to write results to.
-	[string] $Configs = (Join-Path $PSScriptRoot "autotest-configs.json"),
+	[string] $Configs = "", # Defaults to autotest-configs.json beside this script.
 	[string] $Only = "",                              # Comma-separated configuration names.
 	[string] $TestDir = $(if ($env:KYTY_TEST_DIR) { $env:KYTY_TEST_DIR } else { "C:\Users\Home\Downloads\kytyTest" }),
 	[string] $Game = $(if ($env:KYTY_REQUIEM_GAME) { $env:KYTY_REQUIEM_GAME } else { "D:\Resident Evil Requiem [PPSA31246].zar" })
 )
 
 $ErrorActionPreference = "Stop"
+# Windows PowerShell 5.1 leaves $PSScriptRoot empty in parameter defaults.
+if (-not $Configs) { $Configs = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) "autotest-configs.json" }
 
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
