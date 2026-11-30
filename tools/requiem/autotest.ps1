@@ -1,0 +1,230 @@
+<#
+Runs Resident Evil Requiem (PPSA31246) in a build of KytyPS5, once per test configuration, and
+collects each run's perf counters, a screenshot and its log.
+
+Runs on the test PC, in a signed-in desktop session (the game needs a window to focus and to send
+keys to). The self-hosted GitHub Actions runner calls it after each build of fix/requiem-tiles; it
+can also run by hand:
+
+  powershell -ExecutionPolicy Bypass -File autotest.ps1 -Build kyty-build -Results results
+
+Each configuration starts the emulator, presses Cross (J) to get from the title through
+Main Story -> Continue (-> Next) into the AUTO 01 save, waits for the street to load, then records
+KYTY_PERF_LOG lines for the measurement window. The script copies the build over the test folder,
+so saves and settings stay where update_build.bat keeps them.
+#>
+param(
+	[Parameter(Mandatory = $true)] [string] $Build,   # Folder holding the built install tree.
+	[Parameter(Mandatory = $true)] [string] $Results, # Folder to write results to.
+	[string] $Configs = (Join-Path $PSScriptRoot "autotest-configs.json"),
+	[string] $Only = "",                              # Comma-separated configuration names.
+	[string] $TestDir = $(if ($env:KYTY_TEST_DIR) { $env:KYTY_TEST_DIR } else { "C:\Users\Home\Downloads\kytyTest" }),
+	[string] $Game = $(if ($env:KYTY_REQUIEM_GAME) { $env:KYTY_REQUIEM_GAME } else { "D:\Resident Evil Requiem [PPSA31246].zar" })
+)
+
+$ErrorActionPreference = "Stop"
+
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class KytyInput {
+	[StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+	[StructLayout(LayoutKind.Explicit, Size = 40)] struct INPUT { [FieldOffset(0)] public uint type; [FieldOffset(8)] public KEYBDINPUT ki; }
+	[DllImport("user32.dll")] static extern uint SendInput(uint count, INPUT[] inputs, int size);
+	[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+	[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int cmd);
+	[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+	[DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+	static void Key(ushort vk, ushort scan, bool up) {
+		var input = new INPUT[1];
+		input[0].type = 1;
+		input[0].ki.wVk = vk;
+		input[0].ki.wScan = scan;
+		input[0].ki.dwFlags = up ? 2u : 0u;
+		SendInput(1, input, Marshal.SizeOf(typeof(INPUT)));
+	}
+	public static void Tap(ushort vk, ushort scan) {
+		Key(vk, scan, false);
+		System.Threading.Thread.Sleep(120);
+		Key(vk, scan, true);
+	}
+	// Windows lets a process take the foreground only after input; a tapped Alt counts.
+	public static void Focus(IntPtr hwnd) {
+		if (GetForegroundWindow() == hwnd) return;
+		keybd_event(0x12, 0, 0, UIntPtr.Zero);
+		keybd_event(0x12, 0, 2, UIntPtr.Zero);
+		ShowWindow(hwnd, 9);
+		SetForegroundWindow(hwnd);
+	}
+}
+"@
+
+function Save-Screenshot([string] $Path) {
+	$bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+	$bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+	$graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+	try {
+		$graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+		# Half size keeps the artifact small and is enough to spot black patches.
+		$small = New-Object System.Drawing.Bitmap $bitmap, ([int]($bounds.Width / 2)), ([int]($bounds.Height / 2))
+		$small.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+		$small.Dispose()
+	} catch {
+		Write-Warning "Screenshot failed: $_"
+	} finally {
+		$graphics.Dispose()
+		$bitmap.Dispose()
+	}
+}
+
+function Get-Median([double[]] $Values) {
+	if ($Values.Count -eq 0) { return $null }
+	$sorted = $Values | Sort-Object
+	$mid = [int][math]::Floor($sorted.Count / 2)
+	if ($sorted.Count % 2) { return $sorted[$mid] }
+	return ($sorted[$mid - 1] + $sorted[$mid]) / 2
+}
+
+# Every switch the branch reads; each run clears them all first so runs don't inherit settings.
+$KnownSwitches = @(
+	"KYTY_PRECISE_FAULTS", "KYTY_GUEST_BARRIERS", "KYTY_BAR_READBACK", "KYTY_BAR_VERIFY",
+	"KYTY_IMAGE_POOL", "KYTY_HELD_FILTER", "KYTY_GPU_PROFILE", "KYTY_PERF_LOG", "KYTY_HOST_PROFILE",
+	"KYTY_SAMPLE_THREAD", "KYTY_NAN_TRACE_SHADER", "KYTY_EXPORT_WATCH", "KYTY_PROBE_CS",
+	"KYTY_WATCH_ADDR", "KYTY_FULL_BARRIERS", "KYTY_ASYNC_READBACKS", "KYTY_RELAXED_SYNC"
+)
+
+if (-not (Test-Path $Game)) { throw "Game not found: $Game (set KYTY_REQUIEM_GAME)" }
+if (-not (Test-Path $TestDir)) { throw "Test folder not found: $TestDir (set KYTY_TEST_DIR)" }
+New-Item -ItemType Directory -Force -Path $Results | Out-Null
+$Results = (Resolve-Path $Results).Path
+
+Get-Process kyty_emulator -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-Sleep -Seconds 2
+Write-Host "Copying build into $TestDir"
+Copy-Item -Path (Join-Path $Build "*") -Destination $TestDir -Recurse -Force
+
+$spec = Get-Content $Configs -Raw | ConvertFrom-Json
+$timing = $spec.timing
+$selected = @($spec.configs)
+if ($Only) {
+	$names = $Only.Split(",") | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+	$selected = @($selected | Where-Object { $names -contains $_.name })
+}
+if ($selected.Count -eq 0) { throw "No configurations selected" }
+
+$summary = @()
+foreach ($config in $selected) {
+	$name = $config.name
+	$out = Join-Path $Results $name
+	New-Item -ItemType Directory -Force -Path $out | Out-Null
+	Write-Host "=== $name"
+
+	foreach ($switch in $KnownSwitches) { Remove-Item "Env:$switch" -ErrorAction SilentlyContinue }
+	$env:KYTY_PERF_LOG = "1"
+	$config.env.PSObject.Properties | ForEach-Object { Set-Item "Env:$($_.Name)" ([string]$_.Value) }
+
+	$measure = if ($config.measure_seconds) { [int]$config.measure_seconds } else { [int]$timing.measure_seconds }
+	$log = Join-Path $TestDir "_kyty.txt"
+	Remove-Item $log -ErrorAction SilentlyContinue
+	$arguments = @("--game", "`"$Game`"", "--hdr", "--occlusion-queries",
+	               "--printf-direction", "File", "--printf-output-file", "_kyty.txt")
+	$started = Get-Date
+	$process = Start-Process -FilePath (Join-Path $TestDir "kyty_emulator.exe") -ArgumentList $arguments `
+		-WorkingDirectory $TestDir -PassThru
+	$null = $process.Handle # Keeps the exit code readable after exit.
+
+	$elapsed = { ((Get-Date) - $started).TotalSeconds }
+	$crashed = $false
+	# Title and menus: tap Cross until the save loads.
+	while ((& $elapsed) -lt [int]$timing.menu_end_seconds) {
+		if ($process.HasExited) { $crashed = $true; break }
+		if ((& $elapsed) -ge [int]$timing.menu_start_seconds) {
+			$process.Refresh()
+			if ($process.MainWindowHandle -ne [IntPtr]::Zero) {
+				[KytyInput]::Focus($process.MainWindowHandle)
+				[KytyInput]::Tap(0x4A, 0x24)
+			}
+		}
+		Start-Sleep -Seconds ([int]$timing.menu_tap_interval_seconds)
+	}
+	if (-not $crashed) { Save-Screenshot (Join-Path $out "menu.png") }
+	# Street loading, then the measurement window.
+	$measureStart = [int]$timing.settle_until_seconds
+	$end = $measureStart + $measure
+	$shot = $false
+	while (-not $crashed -and (& $elapsed) -lt $end) {
+		if ($process.HasExited) { $crashed = $true; break }
+		if (-not $shot -and (& $elapsed) -ge $end - 10) {
+			$process.Refresh()
+			if ($process.MainWindowHandle -ne [IntPtr]::Zero) { [KytyInput]::Focus($process.MainWindowHandle) }
+			Start-Sleep -Seconds 1
+			Save-Screenshot (Join-Path $out "street.png")
+			$shot = $true
+		}
+		Start-Sleep -Seconds 2
+	}
+	$runSeconds = [int](& $elapsed)
+	$exitCode = $null
+	if ($process.HasExited) {
+		$exitCode = $process.ExitCode
+	} else {
+		Stop-Process -Id $process.Id -Force
+		$process.WaitForExit(15000) | Out-Null
+	}
+	Start-Sleep -Seconds 2
+
+	# Results: perf lines by time since start (the log has no timestamps, so PerfLog lines are
+	# five seconds apart from the first).
+	$perf = @()
+	$fps = @()
+	if (Test-Path $log) {
+		# Full logs can reach gigabytes; keep only ones small enough to upload.
+		if ((Get-Item $log).Length -lt 100MB) { Copy-Item $log (Join-Path $out "_kyty.txt") }
+		$lines = Get-Content $log
+		$perf = @($lines | Where-Object { $_ -match "^(PerfLog|HostProfile|ReadbackProfile|GpuTime|GpuProfile):" })
+		$perfLines = @($lines | Where-Object { $_ -match "^PerfLog:" })
+		$count = $perfLines.Count
+		# The last measure/5 PerfLog lines fall in the measurement window.
+		$window = [math]::Min($count, [math]::Max(1, [int]($measure / 5)))
+		$perfLines | Select-Object -Last $window | ForEach-Object {
+			if ($_ -match "flips ([0-9.]+)/s") { $fps += [double]$Matches[1] }
+		}
+		$lines | Select-Object -Last 300 | Set-Content (Join-Path $out "tail.txt")
+		$errors = @($lines | Where-Object { $_ -match "--- Error ---|Unhandled host exception|[Dd]evice lost|DeviceLost" } | Select-Object -First 20)
+		# The line after "--- Error ---" holds the message.
+		$index = [array]::FindIndex([string[]]$lines, [Predicate[string]]{ param($l) $l -match "--- Error ---" })
+		if ($index -ge 0) { $errors = @($lines[$index..([math]::Min($lines.Count - 1, $index + 6))]) + $errors }
+		$errors | Set-Content (Join-Path $out "errors.txt")
+	} else {
+		$errors = @("no log written")
+	}
+	$perf | Set-Content (Join-Path $out "perf.txt")
+
+	$median = Get-Median $fps
+	$row = [ordered]@{
+		name        = $name
+		env         = ($config.env.PSObject.Properties | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join " "
+		fps_median  = if ($null -ne $median) { [math]::Round($median, 2) } else { $null }
+		fps_min     = if ($fps.Count) { ($fps | Measure-Object -Minimum).Minimum } else { $null }
+		fps_max     = if ($fps.Count) { ($fps | Measure-Object -Maximum).Maximum } else { $null }
+		samples     = $fps.Count
+		crashed     = $crashed
+		exit_code   = $exitCode
+		run_seconds = $runSeconds
+		first_error = if ($errors.Count) { ($errors | Select-Object -First 3) -join " / " } else { "" }
+	}
+	$summary += New-Object PSObject -Property $row
+	Write-Host ("{0}: fps median {1} ({2} samples), crashed={3}" -f $name, $row.fps_median, $row.samples, $crashed)
+	Start-Sleep -Seconds 5
+}
+
+$summary | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $Results "summary.json")
+$md = @("| Config | fps median | min-max | samples | crashed | first error |", "|---|---|---|---|---|---|")
+foreach ($row in $summary) {
+	$md += "| $($row.name) | $($row.fps_median) | $($row.fps_min)-$($row.fps_max) | $($row.samples) | $($row.crashed) | $($row.first_error -replace '\|', '/') |"
+}
+$md | Set-Content (Join-Path $Results "summary.md")
+$md | Write-Host
+if ($env:GITHUB_STEP_SUMMARY) { $md | Add-Content $env:GITHUB_STEP_SUMMARY }

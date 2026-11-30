@@ -26,6 +26,36 @@ Windows) in the opening street scene, loaded from the AUTO 01 save ("Wrenwood / 
 - **Remote testing gotcha:** when the remote file tools wrote `test_env.cmd` right after
   creating it, a blank copy landed twice. Write the file, wait a few seconds, then copy it over.
 
+## Automated test runs
+
+Every push to `fix/requiem-tiles` builds on GitHub, then the `requiem-autotest` job runs the game on
+the test PC through a self-hosted runner (`tools/requiem/autotest.ps1`).
+
+- **What a run does:**
+  1. Copies the build over the test folder.
+  2. Runs each configuration in `tools/requiem/autotest-configs.json`.
+  3. For each one, taps Cross (J) through the menus into the AUTO 01 save.
+  4. Records `KYTY_PERF_LOG` for 60 s in the street.
+  5. Uploads the `requiem-autotest` artifact: `summary.md`/`summary.json`, and per configuration
+     the perf lines, errors, log tail, the full log when under 100 MB, and `menu.png`/`street.png`
+     screenshots.
+- **Changing what runs:** edit `autotest-configs.json` (switches and timings). A manual run of the
+  build workflow on `fix/requiem-tiles` takes `autotest_configs` to run only some of them.
+- **Test PC needs:**
+  - A runner with the labels `self-hosted, Windows, requiem`, started with `run.cmd` in the
+    signed-in desktop session (not as a service, which has no desktop to send keys to).
+  - The screen unlocked during runs.
+  - `KYTY_TEST_DIR` and `KYTY_REQUIEM_GAME` set if the folder or the game path differ from the
+    defaults.
+- **One-time setup on GitHub:**
+  - Settings → Actions → Runners → New self-hosted runner (Windows x64): follow its commands in
+    e.g. `C:\actions-runner`, add the label `requiem` when `config.cmd` asks, decline running as a
+    service, then start `run.cmd`.
+  - Settings → Actions → General → "Fork pull request workflows from outside collaborators" →
+    *Require approval for all external contributors*. The repository is public, and this keeps
+    other people's pull requests off the test PC.
+- **If the runner is offline,** the job waits in the queue until the PC comes back.
+
 ## Best configuration so far
 
 Use these switches in `test_env.cmd`:

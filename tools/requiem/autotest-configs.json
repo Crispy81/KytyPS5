@@ -1,0 +1,23 @@
+{
+  "timing": {
+    "menu_start_seconds": 20,
+    "menu_tap_interval_seconds": 3,
+    "menu_end_seconds": 75,
+    "settle_until_seconds": 120,
+    "measure_seconds": 60
+  },
+  "configs": [
+    {
+      "name": "best",
+      "env": { "KYTY_PRECISE_FAULTS": "1", "KYTY_GUEST_BARRIERS": "1", "KYTY_BAR_READBACK": "1", "KYTY_HOST_PROFILE": "1" }
+    },
+    {
+      "name": "best-held",
+      "env": { "KYTY_PRECISE_FAULTS": "1", "KYTY_GUEST_BARRIERS": "1", "KYTY_BAR_READBACK": "1", "KYTY_HELD_FILTER": "1", "KYTY_HOST_PROFILE": "1" }
+    },
+    {
+      "name": "best-held-pool",
+      "env": { "KYTY_PRECISE_FAULTS": "1", "KYTY_GUEST_BARRIERS": "1", "KYTY_BAR_READBACK": "1", "KYTY_HELD_FILTER": "1", "KYTY_IMAGE_POOL": "1", "KYTY_HOST_PROFILE": "1" }
+    }
+  ]
+}

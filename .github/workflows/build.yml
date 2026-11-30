@@ -2,6 +2,11 @@ name: Build and Release KytyPS5
 
 on:
   workflow_dispatch:
+    inputs:
+      autotest_configs:
+        description: "Requiem autotest: comma-separated configuration names (empty runs all)"
+        required: false
+        default: ""
   push:
     branches: [ main, master ]
   pull_request:
@@ -170,3 +175,48 @@ jobs:
             gh release upload requiem-test kyty-map.zip --clobber
           }
           gh release edit requiem-test --notes $notes
+
+  # Runs the game on the test PC's self-hosted runner (labels: self-hosted, Windows, requiem) after
+  # each build of fix/requiem-tiles, from this repository only, never from a fork.
+  requiem-autotest:
+    name: Requiem autotest (test PC)
+    needs: windows
+    if: >-
+      github.repository == 'Crispy81/KytyPS5' &&
+      ((github.event_name == 'pull_request' && github.head_ref == 'fix/requiem-tiles' &&
+        github.event.pull_request.head.repo.full_name == github.repository) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/requiem-tiles'))
+    runs-on: [self-hosted, Windows, requiem]
+    timeout-minutes: 90
+    concurrency:
+      group: requiem-autotest
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout test scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/requiem
+
+      - name: Download build
+        uses: actions/download-artifact@v4
+        with:
+          name: KytyPS5-Windows-x64
+          path: kyty-build
+
+      - name: Run Requiem
+        shell: powershell
+        env:
+          AUTOTEST_ONLY: ${{ inputs.autotest_configs }}
+        run: |
+          Remove-Item autotest-results -Recurse -Force -ErrorAction SilentlyContinue
+          & powershell -NoProfile -ExecutionPolicy Bypass -File tools/requiem/autotest.ps1 -Build kyty-build -Results autotest-results -Only "$env:AUTOTEST_ONLY"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: requiem-autotest
+          path: autotest-results/**
+          retention-days: 14
