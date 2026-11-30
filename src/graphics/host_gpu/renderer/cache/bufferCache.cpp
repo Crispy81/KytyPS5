@@ -1200,6 +1200,14 @@ uint32_t PreciseBudget() {
 	}();
 	return budget;
 }
+// KYTY_PRECISE_STORES=1: a plain store may overwrite GPU-written bytes without a readback.
+bool PreciseStores() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_PRECISE_STORES");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
 } // namespace
 
 bool BufferCache::PreciseFaultsEnabled() {
@@ -1220,7 +1228,7 @@ bool BufferCache::BeginPreciseAccess(uint64_t fault_vaddr, bool is_write, uint32
 	// for a cache line; a write that reaches GPU bytes is caught after it runs.
 	const auto probe_end = std::min(page + TRACKER_PAGE_SIZE, fault_vaddr + (is_write ? 1 : 64));
 	// A plain store replaces its bytes whatever the GPU wrote there.
-	const bool plain_store = is_write && store_width != 0;
+	const bool plain_store = is_write && store_width != 0 && PreciseStores();
 	if (!plain_store) {
 		std::shared_lock lock(m_gpu_modified_mutex);
 		if (m_gpu_modified_ranges.Intersects(fault_vaddr, probe_end - fault_vaddr)) {

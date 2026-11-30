@@ -92,7 +92,7 @@ function Get-Median([double[]] $Values) {
 # Every switch the branch reads; each run clears them all first so runs don't inherit settings.
 $KnownSwitches = @(
 	"KYTY_PRECISE_FAULTS", "KYTY_GUEST_BARRIERS", "KYTY_BAR_READBACK", "KYTY_BAR_VERIFY",
-	"KYTY_IMAGE_POOL", "KYTY_HELD_FILTER", "KYTY_GPU_PROFILE", "KYTY_PERF_LOG", "KYTY_HOST_PROFILE",
+	"KYTY_IMAGE_POOL", "KYTY_HELD_FILTER", "KYTY_PRECISE_STORES", "KYTY_GPU_PROFILE", "KYTY_PERF_LOG", "KYTY_HOST_PROFILE",
 	"KYTY_SAMPLE_THREAD", "KYTY_NAN_TRACE_SHADER", "KYTY_EXPORT_WATCH", "KYTY_PROBE_CS",
 	"KYTY_WATCH_ADDR", "KYTY_FULL_BARRIERS", "KYTY_ASYNC_READBACKS", "KYTY_RELAXED_SYNC"
 )
@@ -219,6 +219,12 @@ foreach ($config in $selected) {
 	}
 	$summary += New-Object PSObject -Property $row
 	Write-Host ("{0}: fps median {1} ({2} samples), crashed={3}" -f $name, $row.fps_median, $row.samples, $crashed)
+	if ($crashed -and (Test-Path $log)) {
+		Write-Host "--- errors"
+		$errors | Select-Object -First 30 | ForEach-Object { Write-Host "  $_" }
+		Write-Host "--- last log lines"
+		Get-Content $log -Tail 60 | ForEach-Object { Write-Host "  $_" }
+	}
 	Start-Sleep -Seconds 5
 }
 
@@ -230,3 +236,5 @@ foreach ($row in $summary) {
 $md | Set-Content (Join-Path $Results "summary.md")
 $md | Write-Host
 if ($env:GITHUB_STEP_SUMMARY) { $md | Add-Content $env:GITHUB_STEP_SUMMARY }
+# A crash fails the job, so the check shows it.
+if (@($summary | Where-Object { $_.crashed }).Count -gt 0) { exit 2 }
