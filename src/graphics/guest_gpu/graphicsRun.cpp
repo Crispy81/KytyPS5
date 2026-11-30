@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/guestSync.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 
@@ -1016,7 +1017,7 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 		// CsPartialFlush, GsPartialFlush, PsPartialFlush.
 		case 0x00000007:
 		case 0x0000000f:
-		case 0x00000010: break;
+		case 0x00000010: RequestGuestBarrier(); break;
 		// CbDbDataWritebackInvalidate, CbDataWritebackInvalidate, DbDataWritebackInvalidate,
 		// DbMetadataWritebackInvalidate, CbMetadataWritebackInvalidate.
 		case 0x00000016:
@@ -1028,6 +1029,7 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 				EXIT("unknown event type: 0x%08" PRIx32 ", 0x%08" PRIx32 "\n", event_type,
 				     event_index);
 			}
+			RequestGuestBarrier();
 			break;
 		case 0x0000000d:
 		case 0x0000000e:

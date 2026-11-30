@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/guestSync.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
@@ -305,6 +306,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	m_dynamic_state.Invalidate();
 	GpuTimeBegin();
 	ProfileBegin();
+	RequestGuestBarrier();
 	return m_command;
 }
 

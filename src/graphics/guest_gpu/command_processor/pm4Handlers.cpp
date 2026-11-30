@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/guestSync.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -437,6 +438,7 @@ KYTY_CP_OP_PARSER(CpOpAcquireMem) {
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0055800 && cmd_id != 0xc0065800);
+	Libs::Graphics::RequestGuestBarrier();
 	// GCR_CNTL GL2_WB (bit 15) over the whole GL2 (GL2_RANGE, bits 11-12, zero) makes GPU writes
 	// visible to the CPU.
 	if (cmd_id == 0xc0065800 && (buffer[6] & 0x9800u) == 0x8000u) {
@@ -1192,6 +1194,7 @@ KYTY_CP_OP_PARSER(CpOpReleaseMem) {
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0064900);
+	Libs::Graphics::RequestGuestBarrier();
 
 	// The event type, cache actions and destination cache only order GPU work, which the renderer's
 	// resource barriers already order. A GL2 writeback (GCR_CNTL bit 9) also makes shader writes
@@ -1380,12 +1383,14 @@ static uint32_t CpOpWaitRegMemSized(CommandProcessor& cp, uint32_t cmd_id, const
 KYTY_CP_OP_PARSER(CpOpWaitRegMem32) {
 	KYTY_PROFILER_FUNCTION();
 
+	Libs::Graphics::RequestGuestBarrier();
 	return CpOpWaitRegMemSized<uint32_t>(cp, cmd_id, buffer);
 }
 
 KYTY_CP_OP_PARSER(CpOpWaitRegMem64) {
 	KYTY_PROFILER_FUNCTION();
 
+	Libs::Graphics::RequestGuestBarrier();
 	return CpOpWaitRegMemSized<uint64_t>(cp, cmd_id, buffer);
 }
 
