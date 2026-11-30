@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
 
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <queue>
@@ -107,6 +108,17 @@ private:
 	std::condition_variable      m_operation_available;
 	std::vector<GpuTraceEntry>    m_gpu_trace = std::vector<GpuTraceEntry>(GpuTraceCapacity);
 	uint64_t                     m_gpu_trace_count = 0;
+	// GPU busy time from per-command-buffer timestamps, logged every five seconds.
+	static constexpr uint32_t    GpuTimeSlots = 1024;
+	void                         GpuTimeBegin();
+	void                         GpuTimeEnd(uint64_t tick);
+	void                         GpuTimeCollect();
+	vk::QueryPool                m_gpu_time_pool = nullptr;
+	uint32_t                     m_gpu_time_slot = 0;
+	std::vector<uint64_t>        m_gpu_time_ticks = std::vector<uint64_t>(GpuTimeSlots, 0);
+	uint64_t                     m_gpu_time_busy_ns = 0;
+	uint64_t                     m_gpu_time_buffers = 0;
+	std::chrono::steady_clock::time_point m_gpu_time_start = std::chrono::steady_clock::now();
 	std::jthread                 m_priority_thread;
 	uint64_t                     m_priority_active_tick = 0; // 0 while none runs
 	OperationState               m_operation_state      = OperationState::Open;

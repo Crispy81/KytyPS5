@@ -302,7 +302,76 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	m_command.m_buffer = m_command_pool.Commit();
 	m_command.Begin();
 	m_dynamic_state.Invalidate();
+	GpuTimeBegin();
 	return m_command;
+}
+
+void CommandScheduler::GpuTimeBegin() {
+	if (m_gpu_time_pool == nullptr) {
+		vk::QueryPoolCreateInfo info {};
+		info.queryType  = vk::QueryType::eTimestamp;
+		info.queryCount = GpuTimeSlots * 2u;
+		if (m_graphics.device.createQueryPool(&info, nullptr, &m_gpu_time_pool) !=
+		    vk::Result::eSuccess) {
+			m_gpu_time_pool = nullptr;
+			return;
+		}
+	}
+	const auto slot = m_gpu_time_slot % GpuTimeSlots;
+	if (m_gpu_time_ticks[slot] != 0) {
+		// The ring is full of unread results; drop this command buffer's timing.
+		return;
+	}
+	m_command.Handle().resetQueryPool(m_gpu_time_pool, slot * 2u, 2u);
+	m_command.Handle().writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, m_gpu_time_pool,
+	                                  slot * 2u);
+	m_gpu_time_ticks[slot] = UINT64_MAX;
+}
+
+void CommandScheduler::GpuTimeEnd(uint64_t tick) {
+	if (m_gpu_time_pool == nullptr) {
+		return;
+	}
+	const auto slot = m_gpu_time_slot % GpuTimeSlots;
+	if (m_gpu_time_ticks[slot] == UINT64_MAX) {
+		m_gpu_time_ticks[slot] = tick;
+		m_gpu_time_slot++;
+	}
+}
+
+void CommandScheduler::GpuTimeCollect() {
+	if (m_gpu_time_pool == nullptr) {
+		return;
+	}
+	const auto known = m_master.KnownGpuTick();
+	for (uint32_t slot = 0; slot < GpuTimeSlots; slot++) {
+		const auto tick = m_gpu_time_ticks[slot];
+		if (tick == 0 || tick == UINT64_MAX || tick > known) {
+			continue;
+		}
+		uint64_t stamps[2] {};
+		if (m_graphics.device.getQueryPoolResults(m_gpu_time_pool, slot * 2u, 2u, sizeof(stamps),
+		                                          stamps, sizeof(uint64_t),
+		                                          vk::QueryResultFlagBits::e64) ==
+		        vk::Result::eSuccess &&
+		    stamps[1] >= stamps[0]) {
+			m_gpu_time_busy_ns += static_cast<uint64_t>(
+			    static_cast<double>(stamps[1] - stamps[0]) *
+			    m_graphics.physical_device_properties.limits.timestampPeriod);
+			m_gpu_time_buffers++;
+		}
+		m_gpu_time_ticks[slot] = 0;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (now - m_gpu_time_start >= std::chrono::seconds(5)) {
+		const double seconds = std::chrono::duration<double>(now - m_gpu_time_start).count();
+		LOGF("GpuTime: GPU busy %.1f ms/s over %.0f command buffers/s\n",
+		     static_cast<double>(m_gpu_time_busy_ns) / 1e6 / seconds,
+		     static_cast<double>(m_gpu_time_buffers) / seconds);
+		m_gpu_time_busy_ns = 0;
+		m_gpu_time_buffers = 0;
+		m_gpu_time_start   = now;
+	}
 }
 
 void CommandScheduler::TraceGpuWork(const char* kind, uint64_t shader, uint64_t secondary,
@@ -359,6 +428,13 @@ void CommandScheduler::DumpGpuWork(uint64_t failed_tick, uint64_t completed_tick
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	EXIT_IF(m_command.IsInvalid());
 
+	m_command.EndRendering();
+	if (m_gpu_time_pool != nullptr &&
+	    m_gpu_time_ticks[m_gpu_time_slot % GpuTimeSlots] == UINT64_MAX) {
+		m_command.Handle().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
+		                                  m_gpu_time_pool,
+		                                  (m_gpu_time_slot % GpuTimeSlots) * 2u + 1u);
+	}
 	m_command.End();
 	const auto buffer   = m_command.m_buffer;
 	auto&      graphics = m_graphics;
@@ -390,6 +466,8 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		result = graphics.queue.submit(1, &submit_info, nullptr);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
+	GpuTimeEnd(tick);
+	GpuTimeCollect();
 
 	if (result != vk::Result::eSuccess) {
 		if (result == vk::Result::eErrorDeviceLost) {

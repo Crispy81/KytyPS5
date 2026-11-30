@@ -806,14 +806,14 @@ bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return g_guest_address_space->TryReadBacking(vaddr, data, size);
 }
 
-bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
+bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size, const char* reason) {
 	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
 		if (!Graphics::GuestGpu::IsGpuThread()) {
 			return false;
 		}
 		auto& buffers = GetGpuResources().GetBufferCache();
 		if (buffers.HasGpuDirtyBytes(vaddr, size)) {
-			buffers.ReadMemory(vaddr, size, false, "gpu-thread-backing-read");
+			buffers.ReadMemory(vaddr, size, false, reason);
 		}
 	}
 	return TryReadBacking(vaddr, data, size);
@@ -824,7 +824,7 @@ void ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size) {
 	    !Graphics::GuestGpu::IsGpuThread() ||
 	    !GetGpuResources().GetBufferCache().IsRegionGpuModified(vaddr, size) ||
 	    GetGpuResources().GetTextureCache().WriteBackTick(vaddr, size) != 0 ||
-	    !TryReadBufferBacking(vaddr, data, size)) {
+	    !TryReadBufferBacking(vaddr, data, size, "guest-memory-read")) {
 		std::memcpy(data, reinterpret_cast<const void*>(vaddr), size);
 	}
 }
