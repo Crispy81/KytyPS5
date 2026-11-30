@@ -653,6 +653,45 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 				                          mapping.Map(3));
 				value = mapped;
 			}
+			if (const auto truncate = state.input_info.pixel->target_truncate_format[exp.index];
+			    truncate != Prospero::BufferFormat::kInvalid &&
+			    vector_type == TypeF32Vector(state, 4)) {
+				// CB ROUND_MODE truncates UNorm conversions; Vulkan rounds to nearest. Snap each
+				// component down to a representable value, which the conversion keeps exactly.
+				const auto info = Format::GetFormatInfo(truncate);
+				// Component c of the info is Vulkan component c except for 2_10_10_10, whose
+				// 2-bit field comes first; leave that one alone.
+				if (info.type == Format::ComponentType::Unorm &&
+				    truncate != Prospero::BufferFormat::k2_10_10_10UNorm) {
+					const auto f32 = TypeF32(state);
+					uint32_t   components[4];
+					for (uint32_t c = 0; c < 4u; c++) {
+						components[c] = state.builder.AllocateId();
+						state.builder.AddFunction(spv::OpCompositeExtract, f32, components[c], value, c);
+						if (c >= info.component_count || info.component_bits[c] == 0u ||
+						    info.component_bits[c] > 16u) {
+							continue;
+						}
+						const auto scale = ConstantF32Value(
+						    state, static_cast<float>((1u << info.component_bits[c]) - 1u));
+						const auto clamped = state.builder.AllocateId();
+						state.builder.AddFunction(spv::OpExtInst, f32, clamped, GlslStd450(state),
+						                          GLSLstd450NClamp, components[c],
+						                          ConstantF32Value(state, 0.0f),
+						                          ConstantF32Value(state, 1.0f));
+						const auto scaled = Binary(state, spv::OpFMul, f32, clamped, scale);
+						const auto floored = state.builder.AllocateId();
+						state.builder.AddFunction(spv::OpExtInst, f32, floored, GlslStd450(state),
+						                          GLSLstd450Floor, scaled);
+						components[c] = Binary(state, spv::OpFDiv, f32, floored, scale);
+					}
+					const auto truncated = state.builder.AllocateId();
+					state.builder.AddFunction(spv::OpCompositeConstruct, vector_type, truncated,
+					                          components[0], components[1], components[2],
+					                          components[3]);
+					value = truncated;
+				}
+			}
 			if ((state.input_info.pixel->target_packed_unorm_mask & (1u << exp.index)) != 0u) {
 				if (exp.compr || MrtOutputMode(state, exp) != 9u ||
 				    (mapping.ApplyMask(exp.en) & 7u) != 7u) {

@@ -715,6 +715,20 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 				pixel_info.target_sint_mask |= 1u << export_index;
 			}
 			const auto format = Prospero::ResolveRenderTargetFormat(rt.info.format, rt.info.channel_type);
+			if (rt.info.round_mode && rt.info.channel_type == Prospero::ChannelType::kUNorm &&
+			    format.buffer_format != Prospero::BufferFormat::k11_11_10UNorm &&
+			    !(context.GetBlendControl(slot).enable && !rt.info.blend_bypass)) {
+				pixel_info.target_truncate_format[export_index] = format.buffer_format;
+				static std::mutex                               truncate_mutex;
+				static std::set<std::pair<uint64_t, uint32_t>> truncate_logged;
+				std::scoped_lock                                lock {truncate_mutex};
+				if (truncate_logged.emplace(pixel_params.hash, slot).second) {
+					LOGF("PixelExport: ps %016" PRIx64 " slot=%u truncates UNorm export to format %u "
+					     "at 0x%" PRIx64 "\n",
+					     pixel_params.hash, slot, static_cast<uint32_t>(format.buffer_format),
+					     rt.base.addr);
+				}
+			}
 			if (format.buffer_format == Prospero::BufferFormat::k11_11_10Float ||
 			    format.buffer_format == Prospero::BufferFormat::k10_11_11Float) {
 				// The target cannot hold NaN, infinity or negatives, and the CB clamps every blend

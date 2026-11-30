@@ -523,6 +523,9 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 	              (uint32_t {info.target_uint_mask} << 16u) |
 	              (uint32_t {info.target_sint_mask} << 24u));
 	key.push_back(info.target_ufloat_clamp_mask);
+	for (const auto format: info.target_truncate_format) {
+		key.push_back(static_cast<uint32_t>(format));
+	}
 	const auto mask = info.target_shader_mask;
 	key.push_back((mask | (mask >> 1u) | (mask >> 2u) | (mask >> 3u)) & 0x11111111u);
 	for (uint32_t base = 0; base < info.target_export_mapping.size(); base += 4u) {

@@ -210,6 +210,9 @@ struct ShaderPixelInputInfo {
 	// Exports to unsigned 10/11-bit float targets (B10G11R11), clamped to [0, max finite] as the
 	// CB clamps them on hardware (BLEND_CLAMP, or no blending): NaN and negatives become zero.
 	uint8_t                                        target_ufloat_clamp_mask     = 0;
+	// Unblended exports to UNorm targets whose CB ROUND_MODE truncates: the guest buffer format
+	// of each such export (kInvalid for none). Vulkan rounds UNorm conversions to nearest.
+	std::array<Prospero::BufferFormat, 8>          target_truncate_format       = {};
 	uint32_t                                       scratch_size_dwords          = 0;
 	// EXTRA_LDS_SIZE: LDS reserved beyond the interpolants (VGPR spills to LDS).
 	uint32_t                                       lds_size_dwords              = 0;
