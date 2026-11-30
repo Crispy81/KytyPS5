@@ -97,7 +97,7 @@ $KnownSwitches = @(
 	"KYTY_WATCH_ADDR", "KYTY_FULL_BARRIERS", "KYTY_ASYNC_READBACKS", "KYTY_RELAXED_SYNC"
 )
 
-if (-not (Test-Path $Game)) { throw "Game not found: $Game (set KYTY_REQUIEM_GAME)" }
+if (-not (Test-Path -LiteralPath $Game)) { throw "Game not found: $Game (set KYTY_REQUIEM_GAME)" }
 if (-not (Test-Path $TestDir)) { throw "Test folder not found: $TestDir (set KYTY_TEST_DIR)" }
 New-Item -ItemType Directory -Force -Path $Results | Out-Null
 $Results = (Resolve-Path $Results).Path
