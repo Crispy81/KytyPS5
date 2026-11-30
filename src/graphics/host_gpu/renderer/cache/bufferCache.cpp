@@ -250,6 +250,10 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		return false;
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total_size);
+	std::vector<std::vector<uint8_t>> bar_staging;
+	uint64_t                          bar_tick        = 0;
+	uint64_t                          bar_buffer_tick = 0;
+	bool                              bar_pending     = false;
 	if constexpr (!async) {
 		if (BarReadbackEnabled() && !buffer.Mapped().empty() && buffer.IsCoherent()) {
 			// Wait only for the work that wrote the buffer, then read its mapped VRAM.
@@ -265,44 +269,19 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 				                   copies[i].size);
 			}
 			if (BarVerifyEnabled()) {
-				// Drain everything, read again: a difference means a write the tick missed.
-				const bool pending      = buffer.write_pending;
-				const auto buffer_tick  = buffer.gpu_write_tick;
-				const auto current_tick = m_scheduler.CurrentTick();
-				m_scheduler.Wait(current_tick);
-				std::vector<uint8_t> drained;
-				for (size_t i = 0; i < copies.size(); i++) {
-					drained.resize(copies[i].size);
-					CopyFromMappedVram(drained.data(), buffer.Mapped().data() + copies[i].srcOffset,
-					                   copies[i].size);
-					g_bar_verify_reads.fetch_add(1, std::memory_order_relaxed);
-					const auto mismatch = std::mismatch(staging[i].begin(), staging[i].end(),
-					                                    drained.begin());
-					if (mismatch.first != staging[i].end()) {
-						const auto count = g_bar_verify_mismatches.fetch_add(1);
-						if (count < 64) {
-							const auto offset =
-							    static_cast<uint64_t>(mismatch.first - staging[i].begin());
-							LOGF("BarVerify: stale read addr=0x%016" PRIx64 " buffer=0x%016" PRIx64
-							     " waited=%" PRIu64 " buffer_tick=%" PRIu64
-							     " pending=%d now=%" PRIu64 "\n",
-							     buffer_address + copies[i].srcOffset + offset,
-							     buffer.CpuAddress(), tick, buffer_tick, pending ? 1 : 0,
-							     current_tick);
-							LogDirtyOriginAlways("bar-verify",
-							                     buffer_address + copies[i].srcOffset + offset);
-						}
-						staging[i] = drained;
-					}
-				}
-				ReportBarVerify();
-			}
+				// Compare with the copy path below, which reads through the GPU caches.
+				bar_staging = std::move(staging);
+				bar_tick    = tick;
+				bar_pending = buffer.write_pending;
+				bar_buffer_tick = buffer.gpu_write_tick;
+			} else {
 			g_download_publish_generation.fetch_add(1, std::memory_order_acq_rel);
 			for (size_t i = 0; i < copies.size(); i++) {
 				Libs::LibKernel::Memory::WriteBacking(buffer_address + copies[i].srcOffset,
 				                                      staging[i].data(), copies[i].size);
 			}
 			return true;
+			}
 		}
 	}
 
@@ -339,6 +318,10 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	                       vk::PipelineStageFlagBits::eAllCommands |
 	                           vk::PipelineStageFlagBits::eHost,
 	                       {}, 0, nullptr, 1, &after, 0, nullptr);
+	const std::vector<vk::BufferCopy> publish_view =
+	    bar_staging.empty() ? std::vector<vk::BufferCopy> {} : copies;
+	const uint8_t* publish_mapped = download.mapped;
+	const uint64_t publish_offset = download.offset;
 	auto publish = [total_size, buffer_address, copies = std::move(copies),
 	                download = std::move(download)] {
 		g_download_publish_generation.fetch_add(1, std::memory_order_acq_rel);
@@ -355,6 +338,32 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		const auto tick = m_scheduler.CurrentTick();
 		m_scheduler.Wait(tick);
 		m_scheduler.WaitPriorityOperations(tick);
+		if (!bar_staging.empty()) {
+			// publish() still owns the copies; compare the mapped reads with the copied bytes.
+			const auto* first = publish_view.data();
+			for (size_t i = 0; i < publish_view.size(); i++) {
+				const auto& copy = first[i];
+				g_bar_verify_reads.fetch_add(1, std::memory_order_relaxed);
+				const auto* copied = publish_mapped + (copy.dstOffset - publish_offset);
+				for (uint64_t j = 0; j < copy.size; j++) {
+					if (copied[j] != bar_staging[i][j]) {
+						const auto count = g_bar_verify_mismatches.fetch_add(1);
+						if (count < 64) {
+							LOGF("BarVerify: stale mapped read addr=0x%016" PRIx64
+							     " buffer=0x%016" PRIx64 " waited=%" PRIu64
+							     " buffer_tick=%" PRIu64 " pending=%d now=%" PRIu64
+							     " mapped=0x%02x copied=0x%02x\n",
+							     buffer_address + copy.srcOffset + j, buffer_address, bar_tick,
+							     bar_buffer_tick, bar_pending ? 1 : 0, tick, bar_staging[i][j],
+							     copied[j]);
+							LogDirtyOriginAlways("bar-verify", buffer_address + copy.srcOffset + j);
+						}
+						break;
+					}
+				}
+			}
+			ReportBarVerify();
+		}
 		publish();
 	}
 	return true;
