@@ -33,6 +33,8 @@ jobs:
     name: Build KytyPS5 (Windows)
     needs: metadata
     runs-on: windows-2025
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -143,3 +145,21 @@ jobs:
           name: KytyPS5-Windows-x64
           path: _Build/windows/install/**
           if-no-files-found: error
+
+      - name: Publish test build
+        if: github.repository == 'Crispy81/KytyPS5' && github.head_ref == 'fix/requiem-tiles'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUILD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          # A fixed prerelease holds the latest test build, so it downloads without signing in.
+          Compress-Archive -Path _Build/windows/install/* -DestinationPath kyty-test.zip -Force
+          $notes = "Test build of $env:BUILD_SHA (fix/requiem-tiles)."
+          gh release view requiem-test *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create requiem-test --prerelease --title "Requiem test build" --notes $notes --target $env:BUILD_SHA
+          }
+          gh release upload requiem-test kyty-test.zip --clobber
+          gh release edit requiem-test --notes $notes
