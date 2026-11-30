@@ -444,7 +444,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, const
 }
 
 void BufferCache::ReadMemoryAsync(uint64_t vaddr, uint64_t size) {
-	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size] {
+	const auto start_download = [this, vaddr, size] {
 		if (!IsRegionRegistered(vaddr, size) || !IsRegionGpuModified(vaddr, size)) {
 			return;
 		}
@@ -458,7 +458,12 @@ void BufferCache::ReadMemoryAsync(uint64_t vaddr, uint64_t size) {
 			// Submit, so the copy completes and publishes without waiting for more work.
 			m_scheduler.Flush();
 		}
-	});
+	};
+	if (GuestGpu::IsGpuThread()) {
+		start_download();
+	} else {
+		m_scheduler.Context().GetGpu().SendCommandSync(start_download);
+	}
 }
 
 BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {

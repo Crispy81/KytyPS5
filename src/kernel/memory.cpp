@@ -11,6 +11,7 @@
 #include "libs/libs.h"
 #include "loader/systemContent.h"
 
+#include <string_view>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -813,7 +814,17 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size, const char*
 		}
 		auto& buffers = GetGpuResources().GetBufferCache();
 		if (buffers.HasGpuDirtyBytes(vaddr, size)) {
-			buffers.ReadMemory(vaddr, size, false, reason);
+			// KYTY_RELAXED_SYNC=1: SRT walker loads take the bytes already in memory and start
+			// the download, rather than waiting for the GPU to go idle.
+			static const bool relaxed = [] {
+				const char* text = std::getenv("KYTY_RELAXED_SYNC");
+				return text != nullptr && *text != '\0' && *text != '0';
+			}();
+			if (relaxed && std::string_view {reason} == "gpu-thread-backing-read") {
+				buffers.ReadMemoryAsync(vaddr, size);
+			} else {
+				buffers.ReadMemory(vaddr, size, false, reason);
+			}
 		}
 	}
 	return TryReadBacking(vaddr, data, size);
