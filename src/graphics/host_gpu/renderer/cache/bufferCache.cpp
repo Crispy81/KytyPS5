@@ -69,6 +69,28 @@ void CopyFromMappedVram(uint8_t* destination, const uint8_t* source, uint64_t si
 	}
 }
 
+std::atomic<uint64_t> g_bar_verify_reads {0};
+std::atomic<uint64_t> g_bar_verify_mismatches {0};
+
+bool BarVerifyEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_BAR_VERIFY");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+
+void ReportBarVerify() {
+	static auto last = std::chrono::steady_clock::now();
+	const auto  now  = std::chrono::steady_clock::now();
+	if (now - last < std::chrono::seconds(5)) {
+		return;
+	}
+	last = now;
+	LOGF("BarVerify: %" PRIu64 " reads checked, %" PRIu64 " stale so far\n",
+	     g_bar_verify_reads.load(), g_bar_verify_mismatches.load());
+}
+
 // Counts download publishes, so a precise access can tell a download's bytes from its own.
 std::atomic<uint64_t> g_download_publish_generation {0};
 } // namespace
@@ -236,13 +258,49 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			                      : buffer.gpu_write_tick;
 			m_scheduler.Wait(tick);
 			m_scheduler.WaitPriorityOperations(tick);
-			std::vector<uint8_t> staging;
-			for (const auto& copy: copies) {
-				staging.resize(copy.size);
-				CopyFromMappedVram(staging.data(), buffer.Mapped().data() + copy.srcOffset,
-				                   copy.size);
-				Libs::LibKernel::Memory::WriteBacking(buffer_address + copy.srcOffset,
-				                                      staging.data(), copy.size);
+			std::vector<std::vector<uint8_t>> staging(copies.size());
+			for (size_t i = 0; i < copies.size(); i++) {
+				staging[i].resize(copies[i].size);
+				CopyFromMappedVram(staging[i].data(), buffer.Mapped().data() + copies[i].srcOffset,
+				                   copies[i].size);
+			}
+			if (BarVerifyEnabled()) {
+				// Drain everything, read again: a difference means a write the tick missed.
+				const bool pending      = buffer.write_pending;
+				const auto buffer_tick  = buffer.gpu_write_tick;
+				const auto current_tick = m_scheduler.CurrentTick();
+				m_scheduler.Wait(current_tick);
+				std::vector<uint8_t> drained;
+				for (size_t i = 0; i < copies.size(); i++) {
+					drained.resize(copies[i].size);
+					CopyFromMappedVram(drained.data(), buffer.Mapped().data() + copies[i].srcOffset,
+					                   copies[i].size);
+					g_bar_verify_reads.fetch_add(1, std::memory_order_relaxed);
+					const auto mismatch = std::mismatch(staging[i].begin(), staging[i].end(),
+					                                    drained.begin());
+					if (mismatch.first != staging[i].end()) {
+						const auto count = g_bar_verify_mismatches.fetch_add(1);
+						if (count < 64) {
+							const auto offset =
+							    static_cast<uint64_t>(mismatch.first - staging[i].begin());
+							LOGF("BarVerify: stale read addr=0x%016" PRIx64 " buffer=0x%016" PRIx64
+							     " waited=%" PRIu64 " buffer_tick=%" PRIu64
+							     " pending=%d now=%" PRIu64 "\n",
+							     buffer_address + copies[i].srcOffset + offset,
+							     buffer.CpuAddress(), tick, buffer_tick, pending ? 1 : 0,
+							     current_tick);
+							LogDirtyOriginAlways("bar-verify",
+							                     buffer_address + copies[i].srcOffset + offset);
+						}
+						staging[i] = drained;
+					}
+				}
+				ReportBarVerify();
+			}
+			g_download_publish_generation.fetch_add(1, std::memory_order_acq_rel);
+			for (size_t i = 0; i < copies.size(); i++) {
+				Libs::LibKernel::Memory::WriteBacking(buffer_address + copies[i].srcOffset,
+				                                      staging[i].data(), copies[i].size);
 			}
 			return true;
 		}
@@ -476,6 +534,10 @@ void BufferCache::LogDirtyOrigin(const char* reason, uint64_t vaddr) {
 			return;
 		}
 	}
+	LogDirtyOriginAlways(reason, vaddr);
+}
+
+void BufferCache::LogDirtyOriginAlways(const char* reason, uint64_t vaddr) {
 	uint64_t dirty_begin = 0, dirty_end = 0;
 	(void)m_gpu_modified_ranges.Find(vaddr, dirty_begin, dirty_end);
 	std::string covers;

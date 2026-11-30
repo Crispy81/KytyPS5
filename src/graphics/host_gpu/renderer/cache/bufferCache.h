@@ -204,6 +204,7 @@ private:
 	};
 	std::map<uint64_t, BindWrite> m_bind_writes;
 	void                          LogDirtyOrigin(const char* reason, uint64_t vaddr);
+	void                          LogDirtyOriginAlways(const char* reason, uint64_t vaddr);
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
 	MemoryTracker                                     m_memory_tracker;
