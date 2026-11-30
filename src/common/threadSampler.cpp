@@ -37,12 +37,18 @@ struct Sample {
 	uint32_t                        count = 0;
 };
 
+struct StackBounds {
+	uint64_t low  = 0;
+	uint64_t high = 0;
+};
+
 // Walks the suspended thread's stack. Allocates nothing: the target may hold the heap lock.
-void Walk(CONTEXT context, Sample& sample) {
+void Walk(CONTEXT context, const StackBounds& stack, Sample& sample) {
 	sample.count = 0;
 	for (uint32_t depth = 0; depth < MaxFrames; depth++) {
 		const auto rip = context.Rip;
-		if (rip == 0) {
+		// Unwinding reads the stack, so stop as soon as the stack pointer leaves it.
+		if (rip == 0 || context.Rsp < stack.low || context.Rsp + 8 > stack.high) {
 			return;
 		}
 		sample.frames[sample.count++] = rip;
@@ -78,7 +84,7 @@ std::string ModuleName(uint64_t address) {
 	return slash != nullptr ? slash + 1 : path;
 }
 
-void Run(HANDLE thread, std::string name) {
+void Run(HANDLE thread, StackBounds stack, std::string name) {
 	const auto base = reinterpret_cast<uint64_t>(GetModuleHandleA(nullptr));
 	const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
 	const auto* nt  = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
@@ -108,7 +114,7 @@ void Run(HANDLE thread, std::string name) {
 		context.ContextFlags = CONTEXT_FULL;
 		const bool ok        = GetThreadContext(thread, &context) != 0;
 		if (ok) {
-			Walk(context, sample);
+			Walk(context, stack, sample);
 		}
 		ResumeThread(thread);
 		if (!ok || sample.count == 0) {
@@ -172,8 +178,11 @@ void StartForCurrentThread(const char* name) {
 	                    FALSE, 0) == 0) {
 		return;
 	}
+	ULONG_PTR low  = 0;
+	ULONG_PTR high = 0;
+	GetCurrentThreadStackLimits(&low, &high);
 	LOGF("Sampler: sampling thread %s\n", name);
-	std::thread(Run, thread, std::string {name}).detach();
+	std::thread(Run, thread, StackBounds {low, high}, std::string {name}).detach();
 }
 
 #else
