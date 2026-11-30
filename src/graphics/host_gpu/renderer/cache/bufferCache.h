@@ -13,6 +13,9 @@
 
 #include <array>
 #include <map>
+#include <atomic>
+#include <unordered_map>
+#include <shared_mutex>
 #include <mutex>
 #include <span>
 #include <utility>
@@ -106,6 +109,13 @@ public:
 	// Experimental (KYTY_ASYNC_READBACKS=1): a guest CPU read of GPU-written memory starts
 	// the download and returns at once with the bytes already in memory.
 	void ReadMemoryAsync(uint64_t vaddr, uint64_t size);
+	// KYTY_PRECISE_FAULTS=1: a guest access that faults on bytes the GPU did not write, in a page
+	// it did, runs with the page opened for one instruction instead of a readback. The bytes it
+	// changed reach the GPU copy before the next GPU use. Any thread; false falls back.
+	[[nodiscard]] bool BeginPreciseAccess(uint64_t fault_vaddr, bool is_write);
+	// Ends this thread's precise access, if one is open. False when none is.
+	[[nodiscard]] bool EndPreciseAccess();
+	[[nodiscard]] static bool PreciseFaultsEnabled();
 	void               RunGarbageCollector();
 
 private:
@@ -160,6 +170,9 @@ private:
 	template <bool async>
 	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size);
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
+	// Uploads the CPU bytes precise accesses changed. GPU thread.
+	void ApplyCpuPatches();
+	void ReportPreciseStats();
 
 	GraphicContext&                                   m_graphics;
 	CommandScheduler&                                 m_scheduler;
@@ -171,6 +184,15 @@ private:
 	BufferMap                                         m_buffers;
 	PageTable                                         m_page_table;
 	RangeSet                                          m_gpu_modified_ranges;
+	// The GPU thread writes m_gpu_modified_ranges under the exclusive lock and reads it without;
+	// other threads read under the shared lock.
+	mutable std::shared_mutex                         m_gpu_modified_mutex;
+	std::mutex                                        m_cpu_patch_mutex;
+	RangeSet                                          m_cpu_patches;
+	std::atomic_bool                                  m_cpu_patches_pending {false};
+	std::mutex                                        m_precise_budget_mutex;
+	std::unordered_map<uint64_t, uint32_t>            m_precise_budget;
+	uint64_t                                          m_precise_budget_epoch = 0;
 	// Diagnostics: GPU write bindings by start address (end, count, last shader-bound tick).
 	struct BindWrite {
 		uint64_t end   = 0;
@@ -191,6 +213,7 @@ private:
 	std::array<StreamCopy, 1u << STREAM_COPY_BITS>    m_stream_copies {};
 	uint64_t                                          m_draw_window = 0;
 	TextureCache&                                     m_texture_cache;
+	PageManager&                                      m_page_manager;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t m_trigger_gc_memory  = 1ull * 1024 * 1024 * 1024;
 	uint64_t m_critical_gc_memory = 2ull * 1024 * 1024 * 1024;

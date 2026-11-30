@@ -15,6 +15,8 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <array>
+#include <shared_mutex>
 #include <string>
 #include <unordered_set>
 #include <string_view>
@@ -30,6 +32,11 @@
 #include <vector>
 
 namespace Libs::Graphics {
+namespace {
+// Counts download publishes, so a precise access can tell a download's bytes from its own.
+std::atomic<uint64_t> g_download_publish_generation {0};
+} // namespace
+
 
 namespace {
 
@@ -161,6 +168,8 @@ void BufferCache::DeleteBuffer(BufferId id) {
 
 template <bool async>
 bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size) {
+	// A download must not overwrite CPU bytes still on their way to the GPU copy.
+	ApplyCpuPatches();
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size     = 0;
 	const auto                  buffer_address = buffer.CpuAddress();
@@ -173,7 +182,10 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			    // Start each packed range on its own 64-byte cache line.
 			    total_size += Common::AlignUp(end - start, 64);
 		    });
-		    m_gpu_modified_ranges.Subtract(address, bytes);
+		    {
+			    std::unique_lock modified_lock(m_gpu_modified_mutex);
+			    m_gpu_modified_ranges.Subtract(address, bytes);
+		    }
 		    ForgetColorMetadataChecks(address, bytes);
 	    });
 	if (copies.empty()) {
@@ -215,6 +227,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	                       {}, 0, nullptr, 1, &after, 0, nullptr);
 	auto publish = [total_size, buffer_address, copies = std::move(copies),
 	                download = std::move(download)] {
+		g_download_publish_generation.fetch_add(1, std::memory_order_acq_rel);
 		download.buffer->Invalidate(download.offset, total_size);
 		for (const auto& copy: copies) {
 			Libs::LibKernel::Memory::WriteBacking(
@@ -244,7 +257,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       m_stream_buffer(graphics, scheduler, MemoryUsage::Stream, 64 * MiB),
       m_download_buffer(graphics, scheduler, MemoryUsage::Download, 64 * MiB),
       m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 128 * MiB),
-      m_texture_cache(texture_cache) {
+      m_texture_cache(texture_cache), m_page_manager(page_manager) {
 	std::memset(m_gds_buffer.Mapped().data(), 0, static_cast<size_t>(m_gds_buffer.Size()));
 	m_gds_buffer.Flush(0, m_gds_buffer.Size());
 	SetVulkanObjectNameF(m_graphics.device, m_bda_pagetable_buffer.Handle(),
@@ -681,6 +694,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
                                                        bool is_written, bool is_texel_buffer,
                                                        BufferId id) {
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
+	ApplyCpuPatches();
 
 	if (!is_written && size <= CACHING_PAGESIZE &&
 	    !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
@@ -729,13 +743,17 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			entry.count++;
 			entry.tick = m_scheduler.CurrentTick();
 		}
-		m_gpu_modified_ranges.Add(vaddr, size);
+		{
+			std::unique_lock modified_lock(m_gpu_modified_mutex);
+			m_gpu_modified_ranges.Add(vaddr, size);
+		}
 		ForgetColorMetadataChecks(vaddr, size);
 	}
 	return {&buffer, buffer.Offset(vaddr)};
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, uint64_t size) {
+	ApplyCpuPatches();
 	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
 	if (owner != nullptr && *owner) {
 		auto& buffer = m_slot_buffers[*owner];
@@ -759,6 +777,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 }
 
 void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds) {
+	ApplyCpuPatches();
 	if ((vaddr & 3u) != 0 || size == 0 || (size & 3u) != 0 || size > UINT64_MAX - vaddr) {
 		EXIT("BufferCache: fill range must be dword aligned\n");
 	}
@@ -788,6 +807,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 
 void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
                              bool src_gds) {
+	ApplyCpuPatches();
 	const bool dst_memory = !dst_gds;
 	const bool src_memory = !src_gds;
 	if ((dst_memory && dst_vaddr == 0) || (src_memory && src_vaddr == 0) || size == 0 ||
@@ -880,6 +900,7 @@ bool BufferCache::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::RunGarbageCollector() {
+	ReportPreciseStats();
 	const auto tick = m_gc_tick++;
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
@@ -953,6 +974,7 @@ void BufferCache::QueueBdaSync(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::SynchronizeBda(const RangeSet& mapped) {
+	ApplyCpuPatches();
 	const auto queued = [this] {
 		std::lock_guard lock(m_bda_sync_mutex);
 		return std::exchange(m_bda_sync, {});
@@ -988,6 +1010,253 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 		});
 	});
 	UploadCopies(uploads, copies, total_size);
+}
+
+namespace {
+struct PreciseAccess {
+	bool                                         active     = false;
+	bool                                         is_write   = false;
+	uint64_t                                     page       = 0;
+	uint64_t                                     fault      = 0;
+	uint64_t                                     generation = 0;
+	alignas(64) std::array<uint8_t, TRACKER_PAGE_SIZE> before {};
+	alignas(64) std::array<uint8_t, TRACKER_PAGE_SIZE> after {};
+};
+thread_local PreciseAccess t_precise_access;
+
+struct PreciseStats {
+	std::atomic<uint64_t> accesses {0};
+	std::atomic<uint64_t> writes {0};
+	std::atomic<uint64_t> reads {0};
+	std::atomic<uint64_t> unchanged {0};
+	std::atomic<uint64_t> patched_runs {0};
+	std::atomic<uint64_t> patched_bytes {0};
+	std::atomic<uint64_t> fallbacks {0};
+	std::atomic<uint64_t> raced {0};
+	std::atomic<uint64_t> budget_rejects {0};
+	std::atomic<uint64_t> uploads {0};
+	std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+};
+PreciseStats g_precise_stats;
+
+uint32_t PreciseBudget() {
+	static const uint32_t budget = [] {
+		// Only the Windows exception filter arms single steps.
+		const char* text = KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		                       ? std::getenv("KYTY_PRECISE_FAULTS")
+		                       : nullptr;
+		if (text == nullptr) {
+			return uint32_t {0};
+		}
+		const auto value = std::strtoul(text, nullptr, 10);
+		if (value == 0) {
+			return uint32_t {0};
+		}
+		// 1 picks the default per-page budget; larger values set it.
+		return value == 1 ? uint32_t {2048} : static_cast<uint32_t>(value);
+	}();
+	return budget;
+}
+} // namespace
+
+bool BufferCache::PreciseFaultsEnabled() {
+	return PreciseBudget() != 0;
+}
+
+bool BufferCache::BeginPreciseAccess(uint64_t fault_vaddr, bool is_write) {
+	auto& state = t_precise_access;
+	if (state.active || !PreciseFaultsEnabled()) {
+		return false;
+	}
+	const auto page = Common::AlignDown(fault_vaddr, TRACKER_PAGE_SIZE);
+	// A page the GPU never wrote needs no readback; the usual path is cheaper.
+	if (!m_memory_tracker.IsRegionGpuModified(page, TRACKER_PAGE_SIZE)) {
+		return false;
+	}
+	// The host reports one byte. A load may read a few more, so reads keep clear of GPU bytes
+	// for a cache line; a write that reaches GPU bytes is caught after it runs.
+	const auto probe_end = std::min(page + TRACKER_PAGE_SIZE, fault_vaddr + (is_write ? 1 : 64));
+	{
+		std::shared_lock lock(m_gpu_modified_mutex);
+		if (m_gpu_modified_ranges.Intersects(fault_vaddr, probe_end - fault_vaddr)) {
+			return false;
+		}
+	}
+	{
+		const auto epoch = static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::seconds>(
+		        std::chrono::steady_clock::now().time_since_epoch())
+		        .count());
+		std::scoped_lock lock(m_precise_budget_mutex);
+		if (epoch != m_precise_budget_epoch) {
+			m_precise_budget.clear();
+			m_precise_budget_epoch = epoch;
+		}
+		// A page written over and over is cheaper to read back once and leave unprotected.
+		if (++m_precise_budget[page] > PreciseBudget()) {
+			g_precise_stats.budget_rejects.fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
+	}
+	state.generation = g_download_publish_generation.load(std::memory_order_acquire);
+	if (!LibKernel::Memory::TryReadBacking(page, state.before.data(), TRACKER_PAGE_SIZE)) {
+		return false;
+	}
+	if (!m_page_manager.OpenPage(page)) {
+		return false;
+	}
+	state.active   = true;
+	state.is_write = is_write;
+	state.page     = page;
+	state.fault    = fault_vaddr;
+	g_precise_stats.accesses.fetch_add(1, std::memory_order_relaxed);
+	(is_write ? g_precise_stats.writes : g_precise_stats.reads).fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+
+bool BufferCache::EndPreciseAccess() {
+	auto& state = t_precise_access;
+	if (!state.active) {
+		return false;
+	}
+	state.active = false;
+	m_page_manager.ClosePage(state.page);
+	if (!LibKernel::Memory::TryReadBacking(state.page, state.after.data(), TRACKER_PAGE_SIZE)) {
+		EXIT("BufferCache: failed to read back a precisely accessed page 0x%016" PRIx64 "\n",
+		     state.page);
+	}
+	// A download that published while the page was open changed bytes the CPU did not write.
+	const bool raced =
+	    g_download_publish_generation.load(std::memory_order_acquire) != state.generation;
+	if (raced) {
+		g_precise_stats.raced.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	// Changed runs, joined across gaps shorter than a cache line.
+	std::vector<std::pair<uint64_t, uint64_t>> runs;
+	for (uint64_t i = 0; i < TRACKER_PAGE_SIZE;) {
+		if (std::memcmp(state.before.data() + i, state.after.data() + i, 8) == 0) {
+			i += 8;
+			continue;
+		}
+		for (uint64_t j = i; j < i + 8; j++) {
+			if (state.before[j] == state.after[j]) {
+				continue;
+			}
+			if (!runs.empty() && j - runs.back().second < 64) {
+				runs.back().second = j + 1;
+			} else {
+				runs.emplace_back(j, j + 1);
+			}
+		}
+		i += 8;
+	}
+	if (runs.empty()) {
+		g_precise_stats.unchanged.fetch_add(1, std::memory_order_relaxed);
+		return true;
+	}
+
+	bool queued = false;
+	for (const auto& [first, last]: runs) {
+		const auto vaddr = state.page + first;
+		const auto size  = last - first;
+		bool       overlap = raced;
+		if (!overlap) {
+			std::shared_lock lock(m_gpu_modified_mutex);
+			overlap = m_gpu_modified_ranges.Intersects(vaddr, size);
+		}
+		if (overlap) {
+			// The CPU wrote over bytes only the GPU copy holds: take the usual readback, then
+			// put the CPU's bytes back over the downloaded ones.
+			g_precise_stats.fallbacks.fetch_add(1, std::memory_order_relaxed);
+			m_memory_tracker.InvalidateRegion(
+			    vaddr, size, [this, vaddr, size] { ReadMemory(vaddr, size, true, "precise-overlap"); });
+			LibKernel::Memory::WriteBacking(vaddr, state.after.data() + first, size);
+			QueueBdaSync(vaddr, size);
+			continue;
+		}
+		g_precise_stats.patched_runs.fetch_add(1, std::memory_order_relaxed);
+		g_precise_stats.patched_bytes.fetch_add(size, std::memory_order_relaxed);
+		std::scoped_lock lock(m_cpu_patch_mutex);
+		m_cpu_patches.Add(vaddr, size);
+		queued = true;
+	}
+	if (queued) {
+		m_cpu_patches_pending.store(true, std::memory_order_release);
+	}
+	return true;
+}
+
+void BufferCache::ApplyCpuPatches() {
+	if (!m_cpu_patches_pending.load(std::memory_order_acquire)) {
+		return;
+	}
+	const auto patches = [this] {
+		std::scoped_lock lock(m_cpu_patch_mutex);
+		m_cpu_patches_pending.store(false, std::memory_order_relaxed);
+		return std::exchange(m_cpu_patches, {});
+	}();
+	std::vector<vk::BufferCopy> copies;
+	std::vector<BufferUpload>   uploads;
+	uint64_t                    total_size = 0;
+	patches.ForEach([&](uint64_t begin, uint64_t end) {
+		{
+			// The CPU write is newer than any GPU write recorded before it.
+			std::unique_lock lock(m_gpu_modified_mutex);
+			m_gpu_modified_ranges.Subtract(begin, end - begin);
+		}
+		auto it = m_buffers.upper_bound(begin);
+		if (it != m_buffers.begin()) {
+			--it;
+		}
+		for (; it != m_buffers.end() && it->first < end; ++it) {
+			auto&      buffer = m_slot_buffers[it->second];
+			const auto first  = std::max(buffer.CpuAddress(), begin);
+			const auto last   = std::min(buffer.CpuAddress() + buffer.Size(), end);
+			if (first >= last) {
+				continue;
+			}
+			if (uploads.empty() || uploads.back().buffer != &buffer) {
+				uploads.push_back({&buffer, 0});
+			}
+			copies.emplace_back(total_size, buffer.Offset(first), last - first);
+			uploads.back().end = copies.size();
+			total_size += last - first;
+		}
+	});
+	if (!copies.empty()) {
+		g_precise_stats.uploads.fetch_add(copies.size(), std::memory_order_relaxed);
+		UploadCopies(uploads, copies, total_size);
+	}
+}
+
+void BufferCache::ReportPreciseStats() {
+	if (!PreciseFaultsEnabled()) {
+		return;
+	}
+	const auto now     = std::chrono::steady_clock::now();
+	const auto elapsed = std::chrono::duration<double>(now - g_precise_stats.start).count();
+	if (elapsed < 5.0) {
+		return;
+	}
+	g_precise_stats.start = now;
+	const auto rate = [elapsed](std::atomic<uint64_t>& counter) {
+		return static_cast<uint64_t>(static_cast<double>(counter.exchange(0)) / elapsed);
+	};
+	const auto accesses  = rate(g_precise_stats.accesses);
+	const auto writes    = rate(g_precise_stats.writes);
+	const auto reads     = rate(g_precise_stats.reads);
+	const auto unchanged = rate(g_precise_stats.unchanged);
+	const auto runs      = rate(g_precise_stats.patched_runs);
+	const auto bytes     = rate(g_precise_stats.patched_bytes);
+	const auto fallbacks = rate(g_precise_stats.fallbacks);
+	const auto raced     = rate(g_precise_stats.raced);
+	const auto rejects   = rate(g_precise_stats.budget_rejects);
+	const auto uploads   = rate(g_precise_stats.uploads);
+	LOGF("PreciseFaults: %" PRIu64 " accesses/s (%" PRIu64 " writes, %" PRIu64 " reads, %" PRIu64
+	     " unchanged), %" PRIu64 " patch runs/s (%" PRIu64 " B/s, %" PRIu64 " uploads/s), %" PRIu64
+	     " fallbacks/s, %" PRIu64 " raced/s, %" PRIu64 " over budget/s\n",
+	     accesses, writes, reads, unchanged, runs, bytes, uploads, fallbacks, raced, rejects);
 }
 
 } // namespace Libs::Graphics

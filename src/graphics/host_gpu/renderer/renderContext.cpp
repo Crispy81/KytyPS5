@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 
 #include "common/assert.h"
+#include "common/hostException.h"
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/presentation/videoOut.h"
@@ -189,7 +190,12 @@ VideoOut::VideoOutDriver& RenderContext::GetVideoOut() const {
 	return *m_video_out;
 }
 
-bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept {
+bool RenderContext::HandleStep() noexcept {
+	return m_buffer_cache.EndPreciseAccess();
+}
+
+bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr,
+                                void* native_context) noexcept {
 	// The host reports the faulting byte, not the instruction's access width. Both caches
 	// resolve its page; guessing a width can cross the end of a valid guest mapping.
 	constexpr uint64_t fault_size = 1;
@@ -199,6 +205,22 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	// The access retries once the image write-backs over its page land.
 	if (WaitWriteBacks(fault_vaddr, fault_size)) {
 		return true;
+	}
+	// KYTY_PRECISE_FAULTS=1: an access to bytes the GPU did not write runs with its page open
+	// for one instruction, rather than waiting on the GPU for the page's other bytes.
+	if (native_context != nullptr && access != PageFaultAccess::Execute &&
+	    !GuestGpu::IsGpuThread() && BufferCache::PreciseFaultsEnabled()) {
+		const bool is_write = access == PageFaultAccess::Write;
+		if (is_write) {
+			m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
+			m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
+		}
+		if (m_buffer_cache.BeginPreciseAccess(fault_vaddr, is_write)) {
+			if (Common::HostException::RequestSingleStep(native_context)) {
+				return true;
+			}
+			(void)m_buffer_cache.EndPreciseAccess();
+		}
 	}
 	if (access == PageFaultAccess::Write) {
 		m_buffer_cache.InvalidateMemory(fault_vaddr, fault_size);
