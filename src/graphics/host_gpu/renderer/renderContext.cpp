@@ -91,23 +91,28 @@ void RenderContext::ReportNanTrace() {
 			continue;
 		}
 		reported = {lanes, heartbeat};
-		std::vector<std::pair<uint32_t, uint32_t>> histogram;
-		for (uint32_t word = header; word < region_words; word++) {
-			if (data[word] != 0) {
-				histogram.emplace_back(data[word], word - header);
+		const auto top = [&](uint32_t table) {
+			std::vector<std::pair<uint32_t, uint32_t>> histogram;
+			const auto base = header + table * (capacity + 1u);
+			for (uint32_t slot = 0; slot <= capacity; slot++) {
+				if (data[base + slot] != 0) {
+					histogram.emplace_back(data[base + slot], slot);
+				}
 			}
-		}
-		std::sort(histogram.rbegin(), histogram.rend());
-		std::string top;
-		for (size_t i = 0; i < std::min<size_t>(histogram.size(), 10); i++) {
-			top += fmt::format(" {}x{}", histogram[i].second, histogram[i].first);
-		}
+			std::sort(histogram.rbegin(), histogram.rend());
+			std::string text;
+			for (size_t i = 0; i < std::min<size_t>(histogram.size(), 10); i++) {
+				text += fmt::format(" {}x{}", histogram[i].second, histogram[i].first);
+			}
+			return text;
+		};
 		const auto as_float = [](uint32_t bits) { return std::bit_cast<float>(bits); };
 		LOGF("NanTrace: shader %016" PRIx64 " reports=%u with_origin=%u first_index=%u origins:%s | "
-		     "sample index=%u inputs=%g,%g,%g (0x%08x,0x%08x,0x%08x) result=0x%08x\n",
-		     m_nan_trace_targets[region], heartbeat, lanes, data[0], top.c_str(), data[3],
+		     "sample index=%u inputs=%g,%g,%g (0x%08x,0x%08x,0x%08x) result=0x%08x | "
+		     "nan_exports=%u latest_origin:%s first_origin:%s\n",
+		     m_nan_trace_targets[region], heartbeat, lanes, data[0], top(0).c_str(), data[3],
 		     as_float(data[4]), as_float(data[5]), as_float(data[6]), data[4], data[5], data[6],
-		     data[7]);
+		     data[7], data[9], top(1).c_str(), top(2).c_str());
 	}
 }
 

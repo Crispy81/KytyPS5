@@ -149,6 +149,7 @@ struct EmitterState {
 	uint64_t                                      nan_trace_address  = 0;
 	uint32_t                                      nan_trace_capacity = 0;
 	uint32_t                                      nan_first_variable = 0;
+	uint32_t                                      nan_last_variable  = 0;
 	std::array<uint32_t, 4>                       nan_sample_variables {};
 	std::unordered_map<const IR::Inst*, uint32_t> nan_trace_index;
 	uint32_t                   mesh_allocation                       = 0;
@@ -268,6 +269,8 @@ void               DefineNanTrace(EmitterState& state);
 void               EmitNanTraceBegin(EmitterState& state);
 // Branch-free, so it is valid anywhere: reports each lane's first NaN-creating instruction.
 void               EmitNanTraceReport(EmitterState& state);
+// Branch-free: counts a NaN in an exported colour against the lane's origins.
+void               EmitNanTraceExport(EmitterState& state, uint32_t half, uint32_t value);
 // Records whether this float instruction created a NaN.
 void               EmitNanTrace(ValueEmitContext& ctx, const IR::Inst& inst);
 
