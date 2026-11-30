@@ -15,6 +15,8 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <string_view>
+#include <cstdlib>
 #include <unordered_map>
 #include <mutex>
 #include <chrono>
@@ -282,8 +284,48 @@ BufferCache::~BufferCache() {
 
 void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	m_memory_tracker.InvalidateRegion(vaddr, size,
-	                                  [this, vaddr, size] { ReadMemory(vaddr, size, true); });
+	                                  [this, vaddr, size] { ReadMemory(vaddr, size, true, "cpu-write"); });
 	QueueBdaSync(vaddr, size);
+}
+
+namespace {
+struct AddressWatch {
+	uint64_t begin = 0;
+	uint64_t end   = 0;
+	AddressWatch() {
+		if (const char* text = std::getenv("KYTY_WATCH_ADDR"); text != nullptr) {
+			char*      next = nullptr;
+			const auto addr = std::strtoull(text, &next, 16);
+			uint64_t   size = 0x100;
+			if (next != nullptr && *next == ',') {
+				size = std::strtoull(next + 1, nullptr, 16);
+			}
+			begin = addr;
+			end   = addr + size;
+		}
+	}
+};
+const AddressWatch      g_address_watch;
+std::atomic<uint32_t>   g_address_watch_logged {0};
+thread_local bool       g_address_watch_pending = false;
+} // namespace
+
+bool WatchAddressTakePending() {
+	return std::exchange(g_address_watch_pending, false);
+}
+
+bool WatchAddressHit(uint64_t vaddr, uint64_t size) {
+	return g_address_watch.end != 0 && vaddr < g_address_watch.end &&
+	       vaddr + size > g_address_watch.begin;
+}
+
+void WatchAddressLog(const char* what, uint64_t vaddr, uint64_t size, uint64_t extra) {
+	if (!WatchAddressHit(vaddr, size) || g_address_watch_logged.fetch_add(1) >= 4000) {
+		return;
+	}
+	LOGF("AddrWatch: %s addr=0x%016" PRIx64 " size=0x%" PRIx64 " extra=0x%" PRIx64 "\n", what, vaddr,
+	     size, extra);
+	g_address_watch_pending = std::strcmp(what, "bind-write") == 0 || std::strcmp(what, "read") == 0;
 }
 
 namespace {
@@ -303,8 +345,14 @@ struct ReadbackProfile {
 	uint64_t                               total_ns = 0;
 	uint64_t                               total    = 0;
 
-	void Add(uint64_t vaddr, uint64_t size, bool is_write, bool gpu_dirty, uint64_t ns) {
+	std::unordered_map<std::string_view, std::pair<uint64_t, uint64_t>> reasons;
+
+	void Add(const char* reason, uint64_t vaddr, uint64_t size, bool is_write, bool gpu_dirty,
+	         uint64_t ns) {
 		std::scoped_lock lock {mutex};
+		auto&            by_reason = reasons[reason];
+		by_reason.first++;
+		by_reason.second += ns;
 		auto&            entry = windows[vaddr & ~uint64_t {0xffff}];
 		entry.count++;
 		entry.ns += ns;
@@ -324,6 +372,13 @@ struct ReadbackProfile {
 		LOGF("ReadbackProfile: %.1f ms/s over %" PRIu64 " readbacks/s in %zu windows\n",
 		     static_cast<double>(total_ns) / 1e6 / seconds,
 		     static_cast<uint64_t>(static_cast<double>(total) / seconds), windows.size());
+		for (const auto& [name, stat]: reasons) {
+			LOGF("ReadbackProfile:   reason %.*s: %.1f ms/s %.0f/s\n",
+			     static_cast<int>(name.size()), name.data(),
+			     static_cast<double>(stat.second) / 1e6 / seconds,
+			     static_cast<double>(stat.first) / seconds);
+		}
+		reasons.clear();
 		for (size_t i = 0; i < std::min<size_t>(sorted.size(), 12); i++) {
 			const auto& [window, e] = sorted[i];
 			LOGF("ReadbackProfile:   0x%016" PRIx64 " %.1f ms/s %.0f/s writes=%" PRIu64
@@ -340,7 +395,7 @@ struct ReadbackProfile {
 ReadbackProfile g_readback_profile;
 } // namespace
 
-void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
+void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, const char* reason) {
 	const auto profile_start = std::chrono::steady_clock::now();
 	bool       profile_dirty = false;
 	struct ProfileScope {
@@ -348,14 +403,19 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		bool                                   is_write;
 		bool&                                  dirty;
 		std::chrono::steady_clock::time_point start;
+		const char*                            reason;
 		~ProfileScope() {
 			g_readback_profile.Add(
-			    vaddr, size, is_write, dirty,
+			    reason, vaddr, size, is_write, dirty,
 			    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 			                              std::chrono::steady_clock::now() - start)
 			                              .count()));
 		}
-	} profile_scope {vaddr, size, is_write, profile_dirty, profile_start};
+	} profile_scope {vaddr, size, is_write, profile_dirty, profile_start,
+	                 GuestGpu::IsGpuThread() ? (std::string_view {reason} == "fault"
+	                                                ? "gpu-thread-fault"
+	                                                : reason)
+	                                         : reason};
 	if (!GuestGpu::IsGpuThread() && CommandScheduler::InDeferredOperation()) {
 		EXIT("unsupported buffer readback from an asynchronous GPU completion, "
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
@@ -620,6 +680,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	TouchBuffer(buffer);
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
 	if (is_written) {
+		WatchAddressLog("bind-write", vaddr, size, 0);
 		m_gpu_modified_ranges.Add(vaddr, size);
 		ForgetColorMetadataChecks(vaddr, size);
 	}
@@ -663,6 +724,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	if (vaddr == 0) {
 		EXIT("BufferCache: invalid fill memory address\n");
 	}
+	WatchAddressLog(IsRegionGpuModified(vaddr, size) ? "fill-gpu" : "fill-cpu", vaddr, size, value);
 	(void)m_texture_cache.ClearMeta(vaddr);
 	if (!IsRegionGpuModified(vaddr, size)) {
 		(void)m_scheduler.Context().InvalidateMemory(vaddr, size);
@@ -689,6 +751,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		     " size=0x%016" PRIx64 " src_gds=%d dst_gds=%d\n",
 		     src_vaddr, dst_vaddr, size, static_cast<int>(src_gds), static_cast<int>(dst_gds));
 	}
+	WatchAddressLog("copy-dst", dst_vaddr, size, src_vaddr);
 	// A copy into whole levels of a GPU-written image lands on its GPU contents, not stale guest
 	// bytes, while no buffer holds the range.
 	if (src_memory && dst_memory && !IsRegionRegistered(dst_vaddr, size) &&

@@ -212,7 +212,7 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		if (async_readbacks && !GuestGpu::IsGpuThread()) {
 			m_buffer_cache.ReadMemoryAsync(fault_vaddr, fault_size);
 		} else {
-			m_buffer_cache.ReadMemory(fault_vaddr, fault_size);
+			m_buffer_cache.ReadMemory(fault_vaddr, fault_size, false, "fault");
 		}
 	}
 	return true;

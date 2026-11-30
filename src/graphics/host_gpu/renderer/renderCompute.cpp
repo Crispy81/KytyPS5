@@ -284,6 +284,7 @@ static void ProbeComputeData(RenderContext& context, const HW::CsStageRegisters&
 	const Field fields[] = {{"s20+2d0", p20 + 0x2d0, 2}, {"s12+70", p12 + 0x70, 8},
 	                        {"s12+9c", p12 + 0x9c, 1},  {"s32+18", p32 + 0x18, 1},
 	                        {"cb+3c", cb + 0x3c, 2},    {"cb0+0", cb0, 8}};
+	WatchAddressLog("read", cb0, 32, hash);
 	static uint32_t dispatches = 0;
 	static uint32_t logged     = 0;
 	dispatches++;
@@ -351,7 +352,7 @@ static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& inp
 	}
 	auto& cache = context.GetBufferCache();
 	if (indirect_args != 0) {
-		cache.ReadMemory(indirect_args, sizeof(vk::DispatchIndirectCommand));
+		cache.ReadMemory(indirect_args, sizeof(vk::DispatchIndirectCommand), false, "indirect-args");
 		std::memcpy(input.workgroup_counts, reinterpret_cast<const void*>(indirect_args),
 		            sizeof(input.workgroup_counts));
 	}

@@ -20,6 +20,12 @@
 
 namespace Libs::Graphics {
 
+// KYTY_WATCH_ADDR=<hex address>[,<hex size>]: log GPU writes, fills, copies and CP writes that
+// touch the range, with the guest frame, to see who writes it and in what order.
+[[nodiscard]] bool WatchAddressHit(uint64_t vaddr, uint64_t size);
+void               WatchAddressLog(const char* what, uint64_t vaddr, uint64_t size, uint64_t extra);
+[[nodiscard]] bool WatchAddressTakePending();
+
 struct GraphicContext;
 class CommandScheduler;
 class TextureCache;
@@ -53,7 +59,8 @@ public:
 	KYTY_CLASS_NO_COPY(BufferCache);
 
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
-	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
+	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false,
+	                                  const char* reason = "other");
 	// Ends the draw window, whose draws share the stream copies of CPU-written ranges.
 	void                   EndDrawWindow() noexcept { m_draw_window++; }
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }

@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
@@ -6,6 +7,8 @@
 #include "common/debugCounters.h"
 #include "graphics/host_gpu/graphicContext.h"
 
+#include <atomic>
+#include <cstdlib>
 #include <algorithm>
 #include <optional>
 
@@ -304,6 +307,11 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 
 void CommandScheduler::TraceGpuWork(const char* kind, uint64_t shader, uint64_t secondary,
                                     uint64_t a, uint64_t b, uint64_t c) {
+	if (WatchAddressTakePending()) {
+		// Names the draw or dispatch whose binding wrote the watched range.
+		LOGF("AddrWatch: by work %s shader=0x%016" PRIx64 " ps=0x%016" PRIx64 "\n", kind, shader,
+		     secondary);
+	}
 	if (TextureCacheTraceActive()) {
 		LOGF("TextureTrace work %s shader=0x%016" PRIx64 " ps=0x%016" PRIx64 " a=%" PRIu64
 		     " b=%" PRIu64 " c=0x%" PRIx64 "\n",

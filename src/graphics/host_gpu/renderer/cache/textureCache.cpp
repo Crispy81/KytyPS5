@@ -1488,7 +1488,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		Common::DebugCounters::ScopedTimer timer(
 		    Common::DebugCounters::Counter::ColorMetadataReadbacks,
 		    Common::DebugCounters::Counter::ColorMetadataReadbackNs);
-		m_buffer_cache.ReadMemory(viewed.address, viewed.size, false);
+		m_buffer_cache.ReadMemory(viewed.address, viewed.size, false, "color-metadata");
 	}
 	for (uint32_t slice = 0; slice < count; slice++) {
 		const auto address = run(slice);
