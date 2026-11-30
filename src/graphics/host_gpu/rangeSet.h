@@ -12,6 +12,21 @@ namespace Libs::Graphics {
 
 class RangeSet final {
 public:
+	// The whole range containing address, if any.
+	[[nodiscard]] bool Find(uint64_t address, uint64_t& begin, uint64_t& end) const {
+		auto it = m_ranges.upper_bound(address);
+		if (it == m_ranges.begin()) {
+			return false;
+		}
+		--it;
+		if (address >= it->second) {
+			return false;
+		}
+		begin = it->first;
+		end   = it->second;
+		return true;
+	}
+
 	void Add(uint64_t address, uint64_t size) {
 		const auto end = End(address, size);
 		auto       it  = m_ranges.lower_bound(address);

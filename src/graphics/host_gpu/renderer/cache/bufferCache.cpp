@@ -15,6 +15,8 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <string>
+#include <unordered_set>
 #include <string_view>
 #include <cstdlib>
 #include <unordered_map>
@@ -395,6 +397,37 @@ struct ReadbackProfile {
 ReadbackProfile g_readback_profile;
 } // namespace
 
+void BufferCache::LogDirtyOrigin(const char* reason, uint64_t vaddr) {
+	// Once per 4 KiB page: which dirty range and which write bindings cover a readback.
+	static std::mutex                   mutex;
+	static std::unordered_set<uint64_t> pages;
+	{
+		std::scoped_lock lock {mutex};
+		if (pages.size() >= 400 || !pages.insert(vaddr >> 12u).second) {
+			return;
+		}
+	}
+	uint64_t dirty_begin = 0, dirty_end = 0;
+	(void)m_gpu_modified_ranges.Find(vaddr, dirty_begin, dirty_end);
+	std::string covers;
+	auto        it      = m_bind_writes.upper_bound(vaddr);
+	uint32_t    scanned = 0;
+	while (it != m_bind_writes.begin() && scanned++ < 4096) {
+		--it;
+		if (it->second.end > vaddr) {
+			covers += fmt::format(" [0x{:x}+0x{:x} x{} tick {}]", it->first,
+			                      it->second.end - it->first, it->second.count, it->second.tick);
+			if (covers.size() > 400) {
+				break;
+			}
+		}
+	}
+	LOGF("DirtyOrigin: %s addr=0x%016" PRIx64 " dirty=[0x%" PRIx64 "+0x%" PRIx64 "] now=%" PRIu64
+	     " writes:%s\n",
+	     reason, vaddr, dirty_begin, dirty_end - dirty_begin, m_scheduler.CurrentTick(),
+	     covers.c_str());
+}
+
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, const char* reason) {
 	const auto profile_start = std::chrono::steady_clock::now();
 	bool       profile_dirty = false;
@@ -421,13 +454,14 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, const
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
 	}
-	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write, &profile_dirty] {
+	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write, &profile_dirty, reason] {
 		if (is_write && !IsRegionRegistered(vaddr, size)) {
 			return;
 		}
 		auto& buffer = m_slot_buffers[FindBuffer(vaddr, size)];
 		if (IsRegionGpuModified(vaddr, size)) {
 			profile_dirty = true;
+			LogDirtyOrigin(reason, vaddr);
 			const auto start =
 			    std::max(Common::AlignDown(vaddr, DownloadWindowSize), buffer.CpuAddress());
 			const auto end = std::min(std::max(start + DownloadWindowSize, vaddr + size),
@@ -686,6 +720,15 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
 	if (is_written) {
 		WatchAddressLog("bind-write", vaddr, size, 0);
+		{
+			if (m_bind_writes.size() > 200000) {
+				m_bind_writes.clear();
+			}
+			auto& entry = m_bind_writes[vaddr];
+			entry.end   = std::max(entry.end, vaddr + size);
+			entry.count++;
+			entry.tick = m_scheduler.CurrentTick();
+		}
 		m_gpu_modified_ranges.Add(vaddr, size);
 		ForgetColorMetadataChecks(vaddr, size);
 	}

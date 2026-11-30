@@ -171,6 +171,14 @@ private:
 	BufferMap                                         m_buffers;
 	PageTable                                         m_page_table;
 	RangeSet                                          m_gpu_modified_ranges;
+	// Diagnostics: GPU write bindings by start address (end, count, last shader-bound tick).
+	struct BindWrite {
+		uint64_t end   = 0;
+		uint64_t count = 0;
+		uint64_t tick  = 0;
+	};
+	std::map<uint64_t, BindWrite> m_bind_writes;
+	void                          LogDirtyOrigin(const char* reason, uint64_t vaddr);
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
 	MemoryTracker                                     m_memory_tracker;
