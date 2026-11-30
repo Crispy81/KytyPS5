@@ -37,6 +37,7 @@
 #include <span>
 #include <unordered_map>
 #include <vector>
+#include "graphics/host_gpu/renderer/debugBarrier.h"
 
 namespace Libs::Graphics {
 static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::DescriptorValue> sources,
@@ -474,6 +475,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	m_context.GetCommandScheduler().TraceGpuWork("dispatch", program.shader_hash, mode,
 	                                             thread_group_x, thread_group_y, thread_group_z);
+	if (DebugFullBarriers()) {
+		DebugFullBarrier(vk_buffer);
+	}
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
 	const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
@@ -551,6 +555,9 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	const auto vk_buffer = buffer.Handle();
 	if (HasStorageWrites(input_info, bindings)) {
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	}
+	if (DebugFullBarriers()) {
+		DebugFullBarrier(vk_buffer);
 	}
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	m_context.GetCommandScheduler().TraceGpuWork("dispatch-indirect", program.shader_hash, mode,

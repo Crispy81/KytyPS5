@@ -45,6 +45,7 @@
 #include <span>
 #include <unordered_map>
 #include <vector>
+#include "graphics/host_gpu/renderer/debugBarrier.h"
 
 namespace Libs::Graphics {
 
@@ -1204,6 +1205,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		// As for dispatches, buffer writes wait for earlier accesses to the memory.
 		buffer.EndRendering();
 		ShaderWriteHazardBarrier(vk_buffer, shader_write_stages);
+	}
+	if (DebugFullBarriers()) {
+		buffer.EndRendering();
+		DebugFullBarrier(vk_buffer);
 	}
 	buffer.BeginRendering(rendering);
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
