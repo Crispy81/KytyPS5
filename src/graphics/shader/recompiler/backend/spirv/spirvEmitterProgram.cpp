@@ -737,6 +737,10 @@ void EmitProgram(EmitterState& state) {
 			                          lane.scratch_u32_variable, spv::StorageClassFunction);
 		}
 	}
+	// The mesh entry point starts the trace before it calls this function.
+	if (state.nan_trace && state.program.stage == ShaderType::Pixel) {
+		EmitNanTraceBegin(state);
+	}
 	if (state.gds_variable != 0) {
 		state.gds_length = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpArrayLength, TypeU32(state), state.gds_length,

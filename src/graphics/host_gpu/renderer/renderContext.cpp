@@ -29,24 +29,45 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 	if (graphics.ray_query_enabled) {
 		m_ray_tracing = std::make_unique<RayTracing>(*this);
 	}
-	// KYTY_NAN_TRACE_SHADER=<hex hash> instruments that mesh shader to find its first NaN.
-	if (const char* hash_text = std::getenv("KYTY_NAN_TRACE_SHADER"); hash_text != nullptr) {
-		const auto hash = std::strtoull(hash_text, nullptr, 16);
-		if (hash != 0) {
+	// KYTY_NAN_TRACE_SHADER=<hex hash>[,<hex hash>...] instruments those mesh and pixel shaders
+	// to find the instruction that first creates a NaN.
+	if (const char* text = std::getenv("KYTY_NAN_TRACE_SHADER"); text != nullptr) {
+		ShaderRecompiler::Spirv::NanTraceTarget target {};
+		uint32_t                                count = 0;
+		for (const char* cursor = text; *cursor != '\0' && count < target.shader_hashes.size();) {
+			char*      end  = nullptr;
+			const auto hash = std::strtoull(cursor, &end, 16);
+			if (end == cursor) {
+				break;
+			}
+			if (hash != 0) {
+				target.shader_hashes[count++] = hash;
+			}
+			cursor = *end == ',' ? end + 1 : end;
+		}
+		if (count != 0) {
 			constexpr uint32_t capacity = 32768;
-			const auto         words    = ShaderRecompiler::Spirv::NanTraceHeaderWords + capacity + 1;
-			m_nan_trace_buffer          = std::make_unique<Buffer>(
+			const auto region_words = ShaderRecompiler::Spirv::NanTraceRegionWords(capacity);
+			const auto words        = region_words * count;
+			m_nan_trace_buffer      = std::make_unique<Buffer>(
 			    graphics, m_command_scheduler, MemoryUsage::Download, 0,
 			    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress,
 			    uint64_t {words} * 4u);
 			auto* data = reinterpret_cast<uint32_t*>(m_nan_trace_buffer->Mapped().data());
 			std::fill_n(data, words, 0u);
-			data[0] = UINT32_MAX;
+			for (uint32_t region = 0; region < count; region++) {
+				data[region * region_words] = UINT32_MAX;
+			}
 			m_nan_trace_buffer->Flush(0, uint64_t {words} * 4u);
-			ShaderRecompiler::Spirv::SetNanTraceTarget(
-			    {hash, m_nan_trace_buffer->BufferDeviceAddress(), capacity});
-			LOGF("NanTrace: tracing mesh shader %016" PRIx64 " through 0x%016" PRIx64 "\n", hash,
-			     m_nan_trace_buffer->BufferDeviceAddress());
+			target.buffer_address = m_nan_trace_buffer->BufferDeviceAddress();
+			target.capacity       = capacity;
+			m_nan_trace_targets   = target.shader_hashes;
+			m_nan_trace_count     = count;
+			ShaderRecompiler::Spirv::SetNanTraceTarget(target);
+			for (uint32_t region = 0; region < count; region++) {
+				LOGF("NanTrace: region %u traces shader %016" PRIx64 "\n", region,
+				     target.shader_hashes[region]);
+			}
 		}
 	}
 }
@@ -55,31 +76,39 @@ void RenderContext::ReportNanTrace() {
 	if (m_nan_trace_buffer == nullptr) {
 		return;
 	}
-	constexpr uint32_t header = ShaderRecompiler::Spirv::NanTraceHeaderWords;
-	const auto         words  = static_cast<uint32_t>(m_nan_trace_buffer->Size() / 4u);
+	constexpr uint32_t header       = ShaderRecompiler::Spirv::NanTraceHeaderWords;
+	constexpr uint32_t capacity     = 32768;
+	const auto         region_words = ShaderRecompiler::Spirv::NanTraceRegionWords(capacity);
 	m_nan_trace_buffer->Invalidate(0, m_nan_trace_buffer->Size());
-	const auto* data  = reinterpret_cast<const uint32_t*>(m_nan_trace_buffer->Mapped().data());
-	const auto  lanes = data[1];
-	if (lanes == m_nan_trace_reported) {
-		return;
-	}
-	m_nan_trace_reported = lanes;
-	std::vector<std::pair<uint32_t, uint32_t>> histogram;
-	for (uint32_t word = header; word + 1u < words; word++) {
-		if (data[word] != 0) {
-			histogram.emplace_back(data[word], word - header);
+	const auto* base = reinterpret_cast<const uint32_t*>(m_nan_trace_buffer->Mapped().data());
+	for (uint32_t region = 0; region < m_nan_trace_count; region++) {
+		const auto* data      = base + region * region_words;
+		const auto  lanes     = data[1];
+		const auto  heartbeat = data[8];
+		auto&       reported  = m_nan_trace_reported[region];
+		// Log new origins, and the first time a traced shader reports at all.
+		if (lanes == reported.first && (heartbeat == 0 || reported.second != 0)) {
+			continue;
 		}
+		reported = {lanes, heartbeat};
+		std::vector<std::pair<uint32_t, uint32_t>> histogram;
+		for (uint32_t word = header; word < region_words; word++) {
+			if (data[word] != 0) {
+				histogram.emplace_back(data[word], word - header);
+			}
+		}
+		std::sort(histogram.rbegin(), histogram.rend());
+		std::string top;
+		for (size_t i = 0; i < std::min<size_t>(histogram.size(), 10); i++) {
+			top += fmt::format(" {}x{}", histogram[i].second, histogram[i].first);
+		}
+		const auto as_float = [](uint32_t bits) { return std::bit_cast<float>(bits); };
+		LOGF("NanTrace: shader %016" PRIx64 " reports=%u with_origin=%u first_index=%u origins:%s | "
+		     "sample index=%u inputs=%g,%g,%g (0x%08x,0x%08x,0x%08x) result=0x%08x\n",
+		     m_nan_trace_targets[region], heartbeat, lanes, data[0], top.c_str(), data[3],
+		     as_float(data[4]), as_float(data[5]), as_float(data[6]), data[4], data[5], data[6],
+		     data[7]);
 	}
-	std::sort(histogram.rbegin(), histogram.rend());
-	std::string top;
-	for (size_t i = 0; i < std::min<size_t>(histogram.size(), 10); i++) {
-		top += fmt::format(" {}x{}", histogram[i].second, histogram[i].first);
-	}
-	const auto as_float = [](uint32_t bits) { return std::bit_cast<float>(bits); };
-	LOGF("NanTrace: lanes=%u first_index=%u origins:%s | sample index=%u inputs=%g,%g,%g "
-	     "(0x%08x,0x%08x,0x%08x) result=0x%08x\n",
-	     lanes, data[0], top.c_str(), data[3], as_float(data[4]), as_float(data[5]),
-	     as_float(data[6]), data[4], data[5], data[6], data[7]);
 }
 
 RenderContext::~RenderContext() {

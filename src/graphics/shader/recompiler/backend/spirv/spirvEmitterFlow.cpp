@@ -528,6 +528,10 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 	    exp.index != 0 && state.input_info.pixel->alpha_blend_source != ShaderAlphaBlendSource::None) {
 		return;
 	}
+	if (state.nan_trace && state.program.stage == ShaderType::Pixel &&
+	    exp.kind == IR::ExportTargetKind::Mrt) {
+		EmitNanTraceReport(state);
+	}
 	EmitIfCondition(state, exec, [&]() {
 		const auto data = ctx.Arg(inst, 0);
 		if (exp.kind == IR::ExportTargetKind::Primitive) {

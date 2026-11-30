@@ -19,8 +19,10 @@
 #include "graphics/host_gpu/renderer/resolveCache.h"
 #include "kernel/eventQueue.h"
 
+#include <array>
 #include <memory>
 #include <shared_mutex>
+#include <utility>
 #include <vector>
 
 namespace Libs::VideoOut {
@@ -99,12 +101,11 @@ private:
 	bool                      m_fault_process_pending = false;
 
 	std::unique_ptr<RayTracing> m_ray_tracing;
-
-	// NaN trace (diagnostics): device-address buffer the instrumented shader writes.
-
-	std::unique_ptr<Buffer> m_nan_trace_buffer;
-
-	uint32_t                m_nan_trace_reported = 0;
+	// NaN trace (diagnostics): device-address buffer the instrumented shaders write, per target.
+	std::unique_ptr<Buffer>                      m_nan_trace_buffer;
+	std::array<uint64_t, 8>                      m_nan_trace_targets {};
+	std::array<std::pair<uint32_t, uint32_t>, 8> m_nan_trace_reported {};
+	uint32_t                                     m_nan_trace_count = 0;
 
 	Common::Mutex                        m_interrupt_mutex;
 	std::vector<InterruptEqRegistration> m_interrupt_eqs;

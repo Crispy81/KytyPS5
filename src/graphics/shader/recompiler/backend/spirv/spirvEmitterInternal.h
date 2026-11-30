@@ -262,8 +262,14 @@ inline uint32_t Select(EmitterState& state, uint32_t type, uint32_t condition, u
 }
 
 struct ValueEmitContext;
-// NaN trace (diagnostics): records whether this float instruction created a NaN.
-void EmitNanTrace(ValueEmitContext& ctx, const IR::Inst& inst);
+// NaN trace (diagnostics). Selected: the shader is a trace target (it needs device addresses).
+[[nodiscard]] bool NanTraceSelected(const EmitterState& state);
+void               DefineNanTrace(EmitterState& state);
+void               EmitNanTraceBegin(EmitterState& state);
+// Branch-free, so it is valid anywhere: reports each lane's first NaN-creating instruction.
+void               EmitNanTraceReport(EmitterState& state);
+// Records whether this float instruction created a NaN.
+void               EmitNanTrace(ValueEmitContext& ctx, const IR::Inst& inst);
 
 struct ValueEmitContext {
 	explicit ValueEmitContext(EmitterState& state_): state(state_) {}
