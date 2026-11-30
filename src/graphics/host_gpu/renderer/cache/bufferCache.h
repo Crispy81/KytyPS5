@@ -117,6 +117,8 @@ public:
 	[[nodiscard]] bool EndPreciseAccess();
 	[[nodiscard]] static bool PreciseFaultsEnabled();
 	void               RunGarbageCollector();
+	// Work recording now carries the writes of the buffers bound for writing since the last call.
+	void CommitWriteTicks(uint64_t tick);
 
 private:
 	friend struct BufferCacheTestAccess;
@@ -190,6 +192,7 @@ private:
 	std::mutex                                        m_cpu_patch_mutex;
 	RangeSet                                          m_cpu_patches;
 	std::atomic_bool                                  m_cpu_patches_pending {false};
+	std::vector<BufferId>                             m_pending_write_buffers;
 	std::mutex                                        m_precise_budget_mutex;
 	std::unordered_map<uint64_t, uint32_t>            m_precise_budget;
 	uint64_t                                          m_precise_budget_epoch = 0;

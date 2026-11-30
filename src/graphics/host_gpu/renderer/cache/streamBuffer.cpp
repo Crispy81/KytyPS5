@@ -1,3 +1,4 @@
+#include "common/logging/log.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 
 #include "common/alignment.h"
@@ -6,6 +7,9 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
+#include <cinttypes>
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <vk_mem_alloc.h>
@@ -58,6 +62,14 @@ constexpr vk::AccessFlags MEMORY_ACCESS =
 
 } // namespace
 
+bool BarReadbackEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_BAR_READBACK");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+
 Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
                uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size)
     : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(usage), m_cpu_address(cpu_address),
@@ -80,9 +92,35 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 
 	VmaAllocationInfo allocation_result {};
 	VkBuffer          native_buffer = VK_NULL_HANDLE;
-	const auto        result        = static_cast<vk::Result>(vmaCreateBuffer(
-	    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
-	    &native_buffer, &m_allocation, &allocation_result));
+	auto              result        = vk::Result::eErrorOutOfDeviceMemory;
+	if (usage == MemoryUsage::DeviceLocal && cpu_address != 0 && BarReadbackEnabled()) {
+		// Guest buffers try mappable VRAM first and fall back to plain VRAM.
+		auto mapped_info = allocation_info;
+		mapped_info.flags |=
+		    VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
+		mapped_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+		                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+		                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+		mapped_info.preferredFlags = 0;
+		result = static_cast<vk::Result>(vmaCreateBuffer(
+		    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &mapped_info,
+		    &native_buffer, &m_allocation, &allocation_result));
+		static std::atomic<uint32_t> mapped_count {0};
+		static std::atomic<uint32_t> failed_count {0};
+		const auto count = (result == vk::Result::eSuccess ? mapped_count : failed_count)
+		                       .fetch_add(1, std::memory_order_relaxed);
+		if (count < 4 || (count & (count - 1)) == 0) {
+			LOGF("BarReadback: guest buffer 0x%016" PRIx64 " size=0x%" PRIx64 " %s (#%u)\n",
+			     cpu_address, size, result == vk::Result::eSuccess ? "in mapped VRAM" : "not mappable",
+			     count + 1);
+		}
+	}
+	if (result != vk::Result::eSuccess) {
+		native_buffer = VK_NULL_HANDLE;
+		result        = static_cast<vk::Result>(vmaCreateBuffer(
+            graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
+            &allocation_info, &native_buffer, &m_allocation, &allocation_result));
+	}
 	if (result != vk::Result::eSuccess) {
 		graphics.LogMemoryBudget();
 	}

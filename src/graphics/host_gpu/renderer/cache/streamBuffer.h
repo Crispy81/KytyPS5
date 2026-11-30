@@ -29,6 +29,11 @@ enum class MemoryUsage : uint8_t {
 	Stream,
 };
 
+// KYTY_BAR_READBACK=1 (experimental): guest buffers live in CPU-mappable VRAM where the device
+// offers it (resizable BAR), so a readback of GPU-written bytes waits only for the work that wrote
+// them and reads the mapping, rather than draining the queue behind a copy.
+[[nodiscard]] bool BarReadbackEnabled();
+
 inline constexpr vk::BufferUsageFlags ReadFlags =
     vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eUniformBuffer |
     vk::BufferUsageFlagBits::eIndexBuffer | vk::BufferUsageFlagBits::eVertexBuffer |
@@ -73,6 +78,9 @@ public:
 	bool   is_deleted   = false;
 	int    stream_score = 0;
 	size_t lru_id       = 0;
+	// The last tick whose commands may write the buffer; write_pending until that work records.
+	uint64_t gpu_write_tick = 0;
+	bool     write_pending  = false;
 
 protected:
 	[[nodiscard]] GraphicContext&   Graphics() const noexcept { return *m_graphics; }

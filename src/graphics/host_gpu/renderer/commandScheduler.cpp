@@ -3,6 +3,7 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
@@ -539,6 +540,7 @@ void CommandScheduler::TraceGpuWork(const char* kind, uint64_t shader, uint64_t 
 		TextureCacheTraceWork(kind, shader, secondary);
 	}
 	ProfileMark(kind, shader, secondary);
+	Context().GetBufferCache().CommitWriteTicks(CurrentTick());
 	m_gpu_trace[m_gpu_trace_count % GpuTraceCapacity] =
 	    {CurrentTick(), shader, secondary, a, b, c, kind};
 	++m_gpu_trace_count;
@@ -586,6 +588,14 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		m_command.Handle().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
 		                                  m_gpu_time_pool,
 		                                  (m_gpu_time_slot % GpuTimeSlots) * 2u + 1u);
+	}
+	if (BarReadbackEnabled()) {
+		// Device writes reach mapped VRAM reads only through a host-domain dependency.
+		const vk::MemoryBarrier host_barrier {.srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+		                                      .dstAccessMask = vk::AccessFlagBits::eHostRead};
+		m_command.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+		                                   vk::PipelineStageFlagBits::eHost, {}, 1, &host_barrier,
+		                                   0, nullptr, 0, nullptr);
 	}
 	ProfileEnd();
 	m_command.End();

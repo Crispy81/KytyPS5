@@ -192,6 +192,22 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		return false;
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total_size);
+	if constexpr (!async) {
+		if (BarReadbackEnabled() && !buffer.Mapped().empty() && buffer.IsCoherent()) {
+			// Wait only for the work that wrote the buffer, then read its mapped VRAM.
+			const auto tick = buffer.write_pending || buffer.gpu_write_tick == 0
+			                      ? m_scheduler.CurrentTick()
+			                      : buffer.gpu_write_tick;
+			m_scheduler.Wait(tick);
+			m_scheduler.WaitPriorityOperations(tick);
+			for (const auto& copy: copies) {
+				Libs::LibKernel::Memory::WriteBacking(buffer_address + copy.srcOffset,
+				                                      buffer.Mapped().data() + copy.srcOffset,
+				                                      copy.size);
+			}
+			return true;
+		}
+	}
 
 	auto download = m_download_buffer.MapDownload(total_size, 64);
 	for (auto& copy: copies) {
@@ -604,7 +620,9 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	const auto id = m_slot_buffers.insert(
 	    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, overlap.begin,
 	    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, overlap.end - overlap.begin);
-	const auto& buffer = m_slot_buffers[id];
+	auto& buffer = m_slot_buffers[id];
+	// Joining copies the old buffers' GPU-written bytes in this tick.
+	buffer.gpu_write_tick = m_scheduler.CurrentTick();
 	SetVulkanObjectNameF(m_graphics.device, buffer.Handle(),
 	                     "Kyty.GameBuffer[guest=0x{:016x} size=0x{:x}]", overlap.begin,
 	                     overlap.end - overlap.begin);
@@ -748,6 +766,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		{
 			std::unique_lock modified_lock(m_gpu_modified_mutex);
 			m_gpu_modified_ranges.Add(vaddr, size);
+		}
+		if (!buffer.write_pending) {
+			buffer.write_pending = true;
+			m_pending_write_buffers.push_back(id);
 		}
 		ForgetColorMetadataChecks(vaddr, size);
 	}
@@ -1230,6 +1252,18 @@ void BufferCache::ApplyCpuPatches() {
 		g_precise_stats.uploads.fetch_add(copies.size(), std::memory_order_relaxed);
 		UploadCopies(uploads, copies, total_size);
 	}
+}
+
+void BufferCache::CommitWriteTicks(uint64_t tick) {
+	for (const auto id: m_pending_write_buffers) {
+		if (IsBufferInvalid(id)) {
+			continue;
+		}
+		auto& buffer          = m_slot_buffers[id];
+		buffer.gpu_write_tick = tick;
+		buffer.write_pending  = false;
+	}
+	m_pending_write_buffers.clear();
 }
 
 void BufferCache::ReportPreciseStats() {
