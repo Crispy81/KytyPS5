@@ -1201,6 +1201,22 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 	RefreshCopySource(source_id);
 	const auto expanded_id = InsertImage(info);
 	auto&      source      = m_slot_images[source_id];
+	if (source.info.IsBlock() != info.IsBlock()) {
+		// Block-compressed images trade contents with their integer storage stand-ins here.
+		static std::unordered_map<uint64_t, uint32_t> logged;
+		if (++logged[info.data.address] <= 6u && logged.size() <= 2048u) {
+			LOGF("BcAlias: frame=%" PRIu64 " %s addr=0x%016" PRIx64 " %s %ux%u mips=%u layers=%u "
+			     "<- id=%u %s %ux%u mips=%u layers=%u gpu=%d buf=%d cpu=%d subresource=%d\n",
+			     m_gc_tick, info.IsBlock() ? "to-block" : "to-integer", info.data.address,
+			     vk::to_string(info.pixel_format).c_str(), info.extent.width, info.extent.height,
+			     info.resources.levels, info.resources.layers, source_id.index,
+			     vk::to_string(source.info.pixel_format).c_str(), source.info.extent.width,
+			     source.info.extent.height, source.info.resources.levels,
+			     source.info.resources.layers, source.IsGpuModified() ? 1 : 0,
+			     source.IsBufferModified() ? 1 : 0, source.IsCpuDirty() ? 1 : 0,
+			     source.info.SubresourceOf(info).mip);
+		}
+	}
 	if (source.binding.is_bound || source.binding.is_target) {
 		source.binding.needs_rebind = true;
 	}
@@ -1306,6 +1322,19 @@ void TextureCache::InitializeImage(ImageId id) {
 		return;
 	}
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
+	if (upload && image.info.IsBlock()) {
+		// Uploads into block-compressed images: guest memory or GPU buffer writes replace them.
+		static std::unordered_map<uint64_t, uint32_t> logged;
+		if (++logged[image.info.data.address] <= 4u && logged.size() <= 2048u) {
+			LOGF("BcUpload: frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " %s %ux%u mips=%u layers=%u "
+			     "gpu=%d buf=%d cpu=%d\n",
+			     m_gc_tick, id.index, image.info.data.address,
+			     vk::to_string(image.info.pixel_format).c_str(), image.info.extent.width,
+			     image.info.extent.height, image.info.resources.levels, image.info.resources.layers,
+			     image.IsGpuModified() ? 1 : 0, image.IsBufferModified() ? 1 : 0,
+			     image.IsCpuDirty() ? 1 : 0);
+		}
+	}
 	if (upload && image.IsGpuModified()) {
 		// An upload replaces GPU-written contents with guest memory; log the first few per
 		// address to find images whose GPU results are lost.
