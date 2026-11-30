@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/guestSync.h"
+#include "common/hostProfile.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 
@@ -489,6 +490,7 @@ void GuestGpu::ThreadRun(void* data) {
 		}
 
 		const bool complete = [&] {
+			KYTY_HOST_SCOPE("gpu.process");
 			Common::DebugCounters::ScopedTimer busy(
 			    Common::DebugCounters::Counter::GpuThreadBusyNs);
 			return gpu->Process(submission);

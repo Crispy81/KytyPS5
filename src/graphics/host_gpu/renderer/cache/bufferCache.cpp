@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "common/hostProfile.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -569,6 +570,9 @@ void BufferCache::LogDirtyOriginAlways(const char* reason, uint64_t vaddr) {
 }
 
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, const char* reason) {
+	static auto* const gpu_thread_slot = ::Common::HostProfile::Register("readback.on-gpu-thread");
+	const ::Common::HostProfile::Scope gpu_thread_scope(
+	    Libs::Graphics::GuestGpu::IsGpuThread() ? gpu_thread_slot : nullptr);
 	const auto profile_start = std::chrono::steady_clock::now();
 	bool       profile_dirty = false;
 	struct ProfileScope {

@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/guestSync.h"
+#include "common/hostProfile.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
@@ -375,6 +376,11 @@ void PerfLog() {
 		previous[i]      = value;
 	}
 	const auto at = [&](Counter counter) { return rate[static_cast<size_t>(counter)]; };
+	if (::Common::HostProfile::Enabled()) {
+		::Common::HostProfile::Report(seconds, [](const char* name, double ms, double count) {
+			LOGF("HostProfile: %-28s %8.1f ms/s %9.0f/s\n", name, ms, count);
+		});
+	}
 	LOGF("PerfLog: flips %.1f/s, GPU thread busy %.0f ms/s, GPU waits %.0f ms/s (%.0f/s), "
 	     "present %.0f ms/s, submits %.0f/s, draws %.0f/s, dispatches %.0f/s, faults %.0f/s, "
 	     "compile %.0f ms/s\n",

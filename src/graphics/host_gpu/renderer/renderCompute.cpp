@@ -1,6 +1,7 @@
 #include <string>
 #include <cstdlib>
 #include "graphics/host_gpu/renderer/guestSync.h"
+#include "common/hostProfile.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
@@ -387,6 +388,7 @@ static bool HasStorageWrites(const ShaderComputeInputInfo& input_info,
 void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x,
                                     uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode,
                                     bool async_compute) {
+	KYTY_HOST_SCOPE("dispatch");
 	m_context.GetCommandScheduler().PopPendingOperations();
 	auto& sh_ctx = buffer.GetShaders();
 
@@ -446,7 +448,12 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		}
 	}
 	m_context.GetImageHeap().BeginDraw();
-	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	bool program_found = false;
+	{
+		KYTY_HOST_SCOPE("dispatch.program");
+		program_found = m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info);
+	}
+	if (!program_found) return;
 	ProbeComputeData(m_context, cs_regs.cs_regs, cs_regs.cs_user_sgpr,
 	                 input_info.stage.module->info.shader_hash);
 	if (use_thread_dimensions) {
@@ -472,6 +479,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 
 	buffer.EndRendering();
+	KYTY_HOST_SCOPE("dispatch.bind");
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
@@ -625,7 +633,12 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	input_info.async_compute = async_compute;
 	input_info.indirect_args_address = args_addr;
 	m_context.GetImageHeap().BeginDraw();
-	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	bool program_found = false;
+	{
+		KYTY_HOST_SCOPE("dispatch.program");
+		program_found = m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info);
+	}
+	if (!program_found) return;
 	ProbeComputeData(m_context, cs_regs.cs_regs, cs_regs.cs_user_sgpr,
 	                 input_info.stage.module->info.shader_hash);
 	buffer.EndRendering();
