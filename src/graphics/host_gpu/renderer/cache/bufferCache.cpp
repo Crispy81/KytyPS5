@@ -15,6 +15,9 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <unordered_map>
+#include <mutex>
+#include <chrono>
 #include <atomic>
 #include <cinttypes>
 #include <cstring>
@@ -283,18 +286,88 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	QueueBdaSync(vaddr, size);
 }
 
+namespace {
+// Synchronous readbacks stall the guest CPU on the GPU. Tally them per 64 KiB window and log the
+// costliest windows every five seconds.
+struct ReadbackProfile {
+	struct Entry {
+		uint64_t count     = 0;
+		uint64_t ns        = 0;
+		uint64_t writes    = 0;
+		uint64_t gpu_dirty = 0;
+		uint64_t max_size  = 0;
+	};
+	std::mutex                             mutex;
+	std::unordered_map<uint64_t, Entry>    windows;
+	std::chrono::steady_clock::time_point  start = std::chrono::steady_clock::now();
+	uint64_t                               total_ns = 0;
+	uint64_t                               total    = 0;
+
+	void Add(uint64_t vaddr, uint64_t size, bool is_write, bool gpu_dirty, uint64_t ns) {
+		std::scoped_lock lock {mutex};
+		auto&            entry = windows[vaddr & ~uint64_t {0xffff}];
+		entry.count++;
+		entry.ns += ns;
+		entry.writes += is_write ? 1 : 0;
+		entry.gpu_dirty += gpu_dirty ? 1 : 0;
+		entry.max_size = std::max(entry.max_size, size);
+		total_ns += ns;
+		total++;
+		const auto now = std::chrono::steady_clock::now();
+		if (now - start < std::chrono::seconds(5)) {
+			return;
+		}
+		const double seconds = std::chrono::duration<double>(now - start).count();
+		std::vector<std::pair<uint64_t, Entry>> sorted(windows.begin(), windows.end());
+		std::sort(sorted.begin(), sorted.end(),
+		          [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
+		LOGF("ReadbackProfile: %.1f ms/s over %" PRIu64 " readbacks/s in %zu windows\n",
+		     static_cast<double>(total_ns) / 1e6 / seconds,
+		     static_cast<uint64_t>(static_cast<double>(total) / seconds), windows.size());
+		for (size_t i = 0; i < std::min<size_t>(sorted.size(), 12); i++) {
+			const auto& [window, e] = sorted[i];
+			LOGF("ReadbackProfile:   0x%016" PRIx64 " %.1f ms/s %.0f/s writes=%" PRIu64
+			     " gpu_dirty=%" PRIu64 " max_size=0x%" PRIx64 "\n",
+			     window, static_cast<double>(e.ns) / 1e6 / seconds,
+			     static_cast<double>(e.count) / seconds, e.writes, e.gpu_dirty, e.max_size);
+		}
+		windows.clear();
+		total_ns = 0;
+		total    = 0;
+		start    = now;
+	}
+};
+ReadbackProfile g_readback_profile;
+} // namespace
+
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
+	const auto profile_start = std::chrono::steady_clock::now();
+	bool       profile_dirty = false;
+	struct ProfileScope {
+		uint64_t                               vaddr, size;
+		bool                                   is_write;
+		bool&                                  dirty;
+		std::chrono::steady_clock::time_point start;
+		~ProfileScope() {
+			g_readback_profile.Add(
+			    vaddr, size, is_write, dirty,
+			    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+			                              std::chrono::steady_clock::now() - start)
+			                              .count()));
+		}
+	} profile_scope {vaddr, size, is_write, profile_dirty, profile_start};
 	if (!GuestGpu::IsGpuThread() && CommandScheduler::InDeferredOperation()) {
 		EXIT("unsupported buffer readback from an asynchronous GPU completion, "
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
 	}
-	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write] {
+	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write, &profile_dirty] {
 		if (is_write && !IsRegionRegistered(vaddr, size)) {
 			return;
 		}
 		auto& buffer = m_slot_buffers[FindBuffer(vaddr, size)];
 		if (IsRegionGpuModified(vaddr, size)) {
+			profile_dirty = true;
 			const auto start =
 			    std::max(Common::AlignDown(vaddr, DownloadWindowSize), buffer.CpuAddress());
 			const auto end = std::min(std::max(start + DownloadWindowSize, vaddr + size),
