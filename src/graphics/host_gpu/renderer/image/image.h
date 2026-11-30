@@ -135,8 +135,19 @@ public:
 		}
 	}
 
+	// KYTY_HELD_FILTER=1: registrations and unregistrations, so heaps retry only the held
+	// elements whose address one of them overlaps.
+	void HeapExtentChanged() const {
+		if (heap_extent_log) {
+			std::scoped_lock lock {heap_mutex};
+			heap_extents.push_back(info.data);
+		}
+	}
+
 	static inline std::mutex              heap_mutex; // After TextureCache::m_lock.
 	static inline std::vector<HeapChange> heap_changes;
+	static inline std::vector<GuestRange> heap_extents;
+	static inline bool                    heap_extent_log = false; // Set once at heap creation.
 	static inline std::atomic<uint64_t>   serials {0};
 
 	// Unique per image, unlike ImageId: freed slots are reused.

@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <iterator>
 #include <xxhash.h>
 
@@ -82,6 +83,11 @@ size_t ImageHeap::KeyHash::operator()(const Key& key) const noexcept {
 
 ImageHeap::ImageHeap(RenderContext& context, PageManager& page_manager)
     : m_context(context), m_page_manager(page_manager) {
+	if (const char* text = std::getenv("KYTY_HELD_FILTER");
+	    text != nullptr && *text != '\0' && *text != '0') {
+		m_held_filter          = true;
+		Image::heap_extent_log = true;
+	}
 	auto& graphics = context.GetGraphics();
 	vk::PhysicalDeviceVulkan12Properties limits {};
 	vk::PhysicalDeviceProperties2        properties {};
@@ -361,6 +367,8 @@ void ImageHeap::Release(uint32_t entry) {
 	    image != nullptr && image->serial == element.serial) {
 		image->heap_refs.fetch_sub(1u, std::memory_order_relaxed);
 		image->tick_accessed_last = textures.m_gc_tick;
+		// An image that heaps stop selecting may stop holding its address for another extent.
+		if (m_held_filter) m_held_extents.push_back(image->info.data);
 	}
 	m_released.push_back(index);
 }
@@ -370,7 +378,7 @@ void ImageHeap::Release(uint32_t entry) {
 void ImageHeap::Retire() {
 	if (m_released.empty()) return;
 	const auto released = [&](uint32_t index) { return m_elements[index].refs == 0u; };
-	std::erase_if(m_held, released);
+	std::erase_if(m_held, [&](const Held& held) { return released(held.index); });
 	std::erase_if(m_dcc, released);
 	const auto tick = m_context.GetCommandScheduler().CurrentTick();
 	for (const auto index: m_released) m_retired.emplace_back(tick, index);
@@ -541,10 +549,31 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 	// Discovery applies the color metadata clears written since the last draw.
 	std::erase_if(m_dcc, retry);
 	// Held elements retry once an image is created, such as a render target of their extent.
-	if (const auto serial = Image::serials.load(std::memory_order_relaxed);
-	    m_held_serial != serial) {
+	// With KYTY_HELD_FILTER, only those whose data an image registration, unregistration or heap
+	// release overlapped retry, and all of them once per suspend point.
+	if (m_held_filter) {
+		{
+			std::scoped_lock lock {Image::heap_mutex};
+			m_held_extents.insert(m_held_extents.end(), Image::heap_extents.begin(),
+			                      Image::heap_extents.end());
+			Image::heap_extents.clear();
+		}
+		if (!m_held.empty() && (m_held_full || !m_held_extents.empty())) {
+			const auto overlaps = [&](const GuestRange& data) {
+				return std::ranges::any_of(m_held_extents, [&](const GuestRange& extent) {
+					return extent.address < data.End() && data.address < extent.End();
+				});
+			};
+			std::erase_if(m_held, [&](const Held& held) {
+				return (m_held_full || overlaps(held.data)) && retry(held.index);
+			});
+		}
+		m_held_full = false;
+		m_held_extents.clear();
+	} else if (const auto serial = Image::serials.load(std::memory_order_relaxed);
+	           m_held_serial != serial) {
 		m_held_serial = serial;
-		std::erase_if(m_held, retry);
+		std::erase_if(m_held, [&](const Held& held) { return retry(held.index); });
 	}
 	if (stale) Repoint();
 	for (const auto index: m_pending) {
@@ -562,7 +591,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) m_dcc.push_back(index);
 			m_away.emplace_back(image.serial, binding.image_id);
 		} else if (!binding.desc.info.data.Empty()) {
-			m_held.push_back(index);
+			m_held.push_back({index, binding.desc.info.data});
 		}
 		m_writes.push_back({index, {nullptr, binding.image_view, binding.layout}});
 	}
@@ -672,6 +701,7 @@ void ImageHeap::RunGarbageCollector() {
 		return true;
 	});
 	m_suspend_draw = m_draw;
+	m_held_full    = true;
 }
 
 void ImageHeap::Drop(Memory& memory) {
