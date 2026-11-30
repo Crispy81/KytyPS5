@@ -1306,6 +1306,25 @@ void TextureCache::InitializeImage(ImageId id) {
 		return;
 	}
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
+	if (upload && image.IsGpuModified()) {
+		// An upload replaces GPU-written contents with guest memory; log the first few per
+		// address to find images whose GPU results are lost.
+		static std::unordered_map<uint64_t, uint32_t> clobbered;
+		static uint64_t                               total = 0;
+		total++;
+		auto& count = clobbered[image.info.data.address];
+		if (++count <= 3u && clobbered.size() <= 4096u) {
+			LOGF("ImageClobber: frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " size=0x%" PRIx64
+			     " %s %ux%u mips=%u layers=%u rt=%d buf=%d cpu=%d maybe=%d count=%u total=%" PRIu64
+			     "\n",
+			     m_gc_tick, id.index, image.info.data.address, image.info.data.size,
+			     vk::to_string(image.info.pixel_format).c_str(), image.info.extent.width,
+			     image.info.extent.height, image.info.resources.levels, image.info.resources.layers,
+			     image.usage.render_target ? 1 : 0, image.IsBufferModified() ? 1 : 0,
+			     image.IsDefinitelyCpuDirty() ? 1 : 0, image.IsMaybeCpuDirty() ? 1 : 0, count,
+			     total);
+		}
+	}
 	if (upload) {
 		const auto [source, source_offset] =
 		    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
