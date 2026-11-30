@@ -29,6 +29,21 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 	if (graphics.ray_query_enabled) {
 		m_ray_tracing = std::make_unique<RayTracing>(*this);
 	}
+	if (const char* text = std::getenv("KYTY_EXPORT_WATCH"); text != nullptr && *text != '\0' &&
+	    *text != '0') {
+		constexpr uint32_t words = ShaderRecompiler::Spirv::ExportWatchWords *
+		                           ShaderRecompiler::Spirv::ExportWatchMaxSlots;
+		m_export_watch_buffer = std::make_unique<Buffer>(
+		    graphics, m_command_scheduler, MemoryUsage::Download, 0,
+		    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress,
+		    uint64_t {words} * 4u);
+		auto* data = reinterpret_cast<uint32_t*>(m_export_watch_buffer->Mapped().data());
+		std::fill_n(data, words, 0u);
+		m_export_watch_buffer->Flush(0, uint64_t {words} * 4u);
+		m_export_watch_reported.assign(ShaderRecompiler::Spirv::ExportWatchMaxSlots, 0u);
+		ShaderRecompiler::Spirv::SetExportWatchAddress(m_export_watch_buffer->BufferDeviceAddress());
+		LOGF("ExportWatch: enabled\n");
+	}
 	// KYTY_NAN_TRACE_SHADER=<hex hash>[,<hex hash>...] instruments those mesh and pixel shaders
 	// to find the instruction that first creates a NaN.
 	if (const char* text = std::getenv("KYTY_NAN_TRACE_SHADER"); text != nullptr) {
@@ -69,6 +84,27 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 				     target.shader_hashes[region]);
 			}
 		}
+	}
+}
+
+void RenderContext::ReportExportWatch() {
+	if (m_export_watch_buffer == nullptr || (++m_export_watch_tick % 120u) != 0u) {
+		return;
+	}
+	using ShaderRecompiler::Spirv::ExportWatchWords;
+	m_export_watch_buffer->Invalidate(0, m_export_watch_buffer->Size());
+	const auto* base = reinterpret_cast<const uint32_t*>(m_export_watch_buffer->Mapped().data());
+	for (uint32_t slot = 0; slot < ShaderRecompiler::Spirv::ExportWatchMaxSlots; slot++) {
+		const auto* data = base + slot * ExportWatchWords;
+		const auto  bad  = data[1] + data[2] + data[3];
+		if (bad == 0 || bad == m_export_watch_reported[slot]) {
+			continue;
+		}
+		m_export_watch_reported[slot] = bad;
+		LOGF("ExportWatch: shader %016" PRIx64 " exports=%u inf=%u nan=%u over_64512=%u "
+		     "bad_mrt_mask=0x%x\n",
+		     ShaderRecompiler::Spirv::ExportWatchShader(slot), data[0], data[1], data[2], data[3],
+		     data[4]);
 	}
 }
 
@@ -260,6 +296,7 @@ void RenderContext::PrepareBda() {
 
 void RenderContext::RunGarbageCollector() {
 	ReportNanTrace();
+	ReportExportWatch();
 	if (m_fault_process_pending) {
 		m_fault_process_pending = false;
 		m_buffer_cache.ProcessFaultBuffer();

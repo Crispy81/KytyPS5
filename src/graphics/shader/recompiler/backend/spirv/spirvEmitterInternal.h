@@ -271,6 +271,8 @@ void               EmitNanTraceBegin(EmitterState& state);
 // Branch-free, so it is valid anywhere: reports each lane's first NaN-creating instruction.
 void               EmitNanTraceReport(EmitterState& state);
 // Branch-free: counts a NaN in an exported colour against the lane's origins.
+[[nodiscard]] bool ExportWatchSelected(const EmitterState& state);
+void               EmitExportWatch(EmitterState& state, uint32_t value, uint32_t target);
 void               EmitNanTraceExport(EmitterState& state, uint32_t half, uint32_t value,
                                       uint32_t target);
 // Records whether this float instruction created a NaN.

@@ -1,7 +1,11 @@
 #include "common/logging/log.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
+#include <array>
+#include <atomic>
 #include <cinttypes>
+#include <mutex>
+#include <unordered_map>
 #include <string>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv {
@@ -12,6 +16,22 @@ NanTraceTarget g_nan_trace_target;
 
 void SetNanTraceTarget(const NanTraceTarget& target) {
 	g_nan_trace_target = target;
+}
+
+namespace {
+std::atomic<uint64_t>                     g_export_watch_address {0};
+std::mutex                                g_export_watch_mutex;
+std::unordered_map<uint64_t, uint32_t>    g_export_watch_slots;
+std::array<uint64_t, ExportWatchMaxSlots> g_export_watch_shaders {};
+} // namespace
+
+void SetExportWatchAddress(uint64_t address) {
+	g_export_watch_address = address;
+}
+
+uint64_t ExportWatchShader(uint32_t slot) {
+	std::lock_guard lock(g_export_watch_mutex);
+	return slot < ExportWatchMaxSlots ? g_export_watch_shaders[slot] : 0;
 }
 
 namespace {
@@ -159,6 +179,73 @@ uint32_t NanTraceAtomic(EmitterState& state, spv::Op op, uint32_t word, uint32_t
 }
 
 } // namespace
+
+bool ExportWatchSelected(const EmitterState& state) {
+	return state.program.stage == ShaderType::Pixel && g_export_watch_address.load() != 0 &&
+	       state.input_info.pixel != nullptr && state.input_info.pixel->target_ufloat_clamp_mask != 0;
+}
+
+void EmitExportWatch(EmitterState& state, uint32_t value, uint32_t target) {
+	if (!ExportWatchSelected(state)) {
+		return;
+	}
+	uint32_t slot = 0;
+	{
+		std::lock_guard lock(g_export_watch_mutex);
+		auto [it, inserted] = g_export_watch_slots.try_emplace(
+		    state.program.shader_hash, static_cast<uint32_t>(g_export_watch_slots.size()));
+		slot = it->second;
+		if (slot >= ExportWatchMaxSlots) {
+			return;
+		}
+		if (inserted) {
+			g_export_watch_shaders[slot] = state.program.shader_hash;
+			LOGF("ExportWatch: slot %u is pixel shader %016" PRIx64 " (ufloat mask 0x%x)\n", slot,
+			     state.program.shader_hash, state.input_info.pixel->target_ufloat_clamp_mask);
+		}
+	}
+	const auto u32    = TypeU32(state);
+	const auto f32    = TypeF32(state);
+	const auto bool_t = TypeBool(state);
+	const auto any_of = [&](spv::Op test) {
+		const auto lanes = state.builder.AllocateId();
+		state.builder.AddFunction(test, TypeBoolVector(state, 4), lanes, value);
+		return Unary(state, spv::OpAny, bool_t, lanes);
+	};
+	const auto nan = any_of(spv::OpIsNan);
+	const auto inf = any_of(spv::OpIsInf);
+	auto       hi  = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpCompositeExtract, f32, hi, value, 0u);
+	for (uint32_t i = 1; i < 4u; i++) {
+		const auto c = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, f32, c, value, i);
+		const auto m = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpExtInst, f32, m, GlslStd450(state), GLSLstd450NMax, hi, c);
+		hi = m;
+	}
+	const auto over = Binary(
+	    state, spv::OpLogicalAnd, bool_t,
+	    Unary(state, spv::OpLogicalNot, bool_t, Binary(state, spv::OpLogicalOr, bool_t, nan, inf)),
+	    Binary(state, spv::OpFOrdGreaterThan, bool_t, hi, ConstantF32Value(state, 64512.0f)));
+	const auto one  = ConstantU32(state, 1u);
+	const auto zero = ConstantU32(state, 0u);
+	const auto add  = [&](uint32_t word, spv::Op op, uint32_t amount) {
+		const auto address = ConstantU64(
+		    state, g_export_watch_address.load() + (uint64_t {slot} * ExportWatchWords + word) * 4u);
+		const auto pointer =
+		    Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), address);
+		const auto result = state.builder.AllocateId();
+		state.builder.AddFunction(op, u32, result, pointer, ConstantU32(state, spv::ScopeDevice),
+		                          zero, amount);
+	};
+	add(0, spv::OpAtomicIAdd, one);
+	add(1, spv::OpAtomicIAdd, Select(state, u32, inf, one, zero));
+	add(2, spv::OpAtomicIAdd, Select(state, u32, nan, one, zero));
+	add(3, spv::OpAtomicIAdd, Select(state, u32, over, one, zero));
+	add(4, spv::OpAtomicOr,
+	    Select(state, u32, Binary(state, spv::OpLogicalOr, bool_t, inf, nan),
+	           ConstantU32(state, 1u << (target & 31u)), zero));
+}
 
 bool NanTraceSelected(const EmitterState& state) {
 	uint32_t region = 0;

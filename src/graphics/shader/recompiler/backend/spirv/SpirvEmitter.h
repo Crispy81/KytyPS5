@@ -47,6 +47,14 @@ struct NanTraceTarget {
 }
 void SetNanTraceTarget(const NanTraceTarget& target);
 
+// KYTY_EXPORT_WATCH: every pixel shader exporting to an unsigned float target counts its
+// exports, infinite exports, NaN exports and finite exports above 64512 in its own slot of
+// ExportWatchWords words, before the export clamp.
+inline constexpr uint32_t ExportWatchWords    = 5;
+inline constexpr uint32_t ExportWatchMaxSlots = 1024;
+void                      SetExportWatchAddress(uint64_t address);
+[[nodiscard]] uint64_t    ExportWatchShader(uint32_t slot);
+
 // Resets and writes backend IDs and descriptor indices; do not emit the same program concurrently.
 std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo input_info,
                                   IR::PushData::Window push_data       = {},

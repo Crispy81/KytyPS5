@@ -181,7 +181,8 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 std::filesystem::path ShaderStorePath() {
 	// A NaN trace bakes its buffer address into the traced shader, which must not be stored.
 	if (KYTY_BUILD != KYTY_BUILD_RELEASE || !Config::ShaderCacheEnabled() ||
-	    Config::GraphicsDebugDumpEnabled() || std::getenv("KYTY_NAN_TRACE_SHADER") != nullptr) {
+	    Config::GraphicsDebugDumpEnabled() || std::getenv("KYTY_NAN_TRACE_SHADER") != nullptr ||
+	    std::getenv("KYTY_EXPORT_WATCH") != nullptr) {
 		return {};
 	}
 	const auto title_id = PipelineCacheTitleId();

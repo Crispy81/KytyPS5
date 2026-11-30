@@ -67,6 +67,7 @@ public:
 	void               PrepareBda();
 	void               RunGarbageCollector();
 	void               ReportNanTrace();
+	void               ReportExportWatch();
 
 	void AddInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id);
 	void DeleteInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id);
@@ -106,6 +107,9 @@ private:
 	std::array<uint64_t, 8>                      m_nan_trace_targets {};
 	std::array<std::pair<uint32_t, uint32_t>, 8> m_nan_trace_reported {};
 	uint32_t                                     m_nan_trace_count = 0;
+	std::unique_ptr<Buffer>                      m_export_watch_buffer;
+	std::vector<uint32_t>                        m_export_watch_reported;
+	uint32_t                                     m_export_watch_tick = 0;
 
 	Common::Mutex                        m_interrupt_mutex;
 	std::vector<InterruptEqRegistration> m_interrupt_eqs;

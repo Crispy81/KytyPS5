@@ -584,9 +584,21 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 		    vector_type == TypeF32Vector(state, 4) && exp.index < 8u &&
 		    (state.input_info.pixel->target_ufloat_clamp_mask & (1u << exp.index)) != 0u) {
 			// 64512 is the largest finite 10-bit value; larger values round to infinity in the
-			// narrowest channel, and NClamp turns NaN into zero.
+			// narrowest channel. NaN and infinities become zero: a clamped infinity blows up
+			// into a screen-sized bloom.
+			EmitExportWatch(state, value, exp.index);
 			const auto vec4 = TypeF32Vector(state, 4);
 			const auto zero = ConstantF32Value(state, 0.0f);
+			{
+				const auto infinite = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpIsInf, TypeBoolVector(state, 4), infinite, value);
+				const auto zeros = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpCompositeConstruct, vec4, zeros, zero, zero, zero,
+				                          zero);
+				const auto finite = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpSelect, vec4, finite, infinite, zeros, value);
+				value = finite;
+			}
 			const auto top  = ConstantF32Value(state, 64512.0f);
 			const auto lo   = state.builder.AllocateId();
 			const auto hi   = state.builder.AllocateId();
