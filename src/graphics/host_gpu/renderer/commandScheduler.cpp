@@ -7,6 +7,7 @@
 #include "common/debugCounters.h"
 #include "graphics/host_gpu/graphicContext.h"
 
+#include <map>
 #include <atomic>
 #include <cstdlib>
 #include <algorithm>
@@ -303,6 +304,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	m_command.Begin();
 	m_dynamic_state.Invalidate();
 	GpuTimeBegin();
+	ProfileBegin();
 	return m_command;
 }
 
@@ -344,6 +346,7 @@ void CommandScheduler::GpuTimeCollect() {
 		return;
 	}
 	const auto known = m_master.KnownGpuTick();
+	ProfileCollect(known);
 	for (uint32_t slot = 0; slot < GpuTimeSlots; slot++) {
 		const auto tick = m_gpu_time_ticks[slot];
 		if (tick == 0 || tick == UINT64_MAX || tick > known) {
@@ -374,6 +377,152 @@ void CommandScheduler::GpuTimeCollect() {
 	}
 }
 
+namespace {
+bool GpuProfileEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_GPU_PROFILE");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+} // namespace
+
+void CommandScheduler::ProfileBegin() {
+	m_profile_current = -1;
+	if (!GpuProfileEnabled()) {
+		return;
+	}
+	if (m_profile_pool == nullptr) {
+		vk::QueryPoolCreateInfo info {};
+		info.queryType  = vk::QueryType::eTimestamp;
+		info.queryCount = ProfileBlocks * ProfileBlockQueries;
+		if (m_graphics.device.createQueryPool(&info, nullptr, &m_profile_pool) !=
+		    vk::Result::eSuccess) {
+			m_profile_pool = nullptr;
+			return;
+		}
+		m_profile_blocks.resize(ProfileBlocks);
+	}
+	const auto index = m_profile_next % ProfileBlocks;
+	auto&      block = m_profile_blocks[index];
+	if (block.tick != 0) {
+		// Every block still waits for its results; leave this command buffer unprofiled.
+		return;
+	}
+	m_command.Handle().resetQueryPool(m_profile_pool, index * ProfileBlockQueries,
+	                                  ProfileBlockQueries);
+	block.labels.clear();
+	block.used        = 0;
+	block.tick        = UINT64_MAX;
+	m_profile_current = static_cast<int32_t>(index);
+	m_command.Handle().writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, m_profile_pool,
+	                                  index * ProfileBlockQueries);
+	block.labels.push_back({"(command start)", 0, 0});
+	block.used = 1;
+}
+
+void CommandScheduler::ProfileMark(const char* kind, uint64_t shader, uint64_t secondary) {
+	if (m_profile_current < 0 || m_command.IsInvalid()) {
+		return;
+	}
+	auto& block = m_profile_blocks[m_profile_current];
+	if (block.used + 1 >= ProfileBlockQueries) {
+		return;
+	}
+	m_command.Handle().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_profile_pool,
+	                                  m_profile_current * ProfileBlockQueries + block.used);
+	block.labels.push_back({kind, shader, secondary});
+	block.used++;
+}
+
+void CommandScheduler::ProfileEnd() {
+	if (m_profile_current < 0) {
+		return;
+	}
+	auto& block = m_profile_blocks[m_profile_current];
+	m_command.Handle().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_profile_pool,
+	                                  m_profile_current * ProfileBlockQueries + block.used);
+	block.used++;
+}
+
+void CommandScheduler::ProfileSubmitted(uint64_t tick) {
+	if (m_profile_current < 0) {
+		return;
+	}
+	m_profile_blocks[m_profile_current].tick = tick;
+	m_profile_current                        = -1;
+	m_profile_next++;
+}
+
+void CommandScheduler::ProfileCollect(uint64_t known) {
+	if (m_profile_pool == nullptr) {
+		return;
+	}
+	std::vector<uint64_t> stamps;
+	const double          period = m_graphics.physical_device_properties.limits.timestampPeriod;
+	for (uint32_t index = 0; index < ProfileBlocks; index++) {
+		auto& block = m_profile_blocks[index];
+		if (block.tick == 0 || block.tick == UINT64_MAX || block.tick > known) {
+			continue;
+		}
+		stamps.assign(block.used, 0);
+		if (block.used >= 2 &&
+		    m_graphics.device.getQueryPoolResults(
+		        m_profile_pool, index * ProfileBlockQueries, block.used,
+		        stamps.size() * sizeof(uint64_t), stamps.data(), sizeof(uint64_t),
+		        vk::QueryResultFlagBits::e64) == vk::Result::eSuccess) {
+			for (uint32_t i = 0; i + 1 < block.used && i < block.labels.size(); i++) {
+				if (stamps[i + 1] < stamps[i]) {
+					continue;
+				}
+				const auto& label = block.labels[i];
+				auto&       total = m_profile_totals[{std::string_view {label.kind}, label.shader,
+				                                      label.secondary}];
+				total.ns += static_cast<uint64_t>(static_cast<double>(stamps[i + 1] - stamps[i]) *
+				                                  period);
+				total.count++;
+			}
+		}
+		block.tick = 0;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (now - m_profile_start < std::chrono::seconds(5) || m_profile_totals.empty()) {
+		return;
+	}
+	const double seconds = std::chrono::duration<double>(now - m_profile_start).count();
+	m_profile_start      = now;
+	std::map<std::string_view, ProfileTotal> by_kind;
+	std::vector<std::pair<std::tuple<std::string_view, uint64_t, uint64_t>, ProfileTotal>> sorted(
+	    m_profile_totals.begin(), m_profile_totals.end());
+	uint64_t all_ns = 0;
+	for (const auto& [key, total]: sorted) {
+		auto& kind = by_kind[std::get<0>(key)];
+		kind.ns += total.ns;
+		kind.count += total.count;
+		all_ns += total.ns;
+	}
+	LOGF("GpuProfile: %.1f ms/s attributed over %.1f s\n",
+	     static_cast<double>(all_ns) / 1e6 / seconds, seconds);
+	for (const auto& [kind, total]: by_kind) {
+		LOGF("GpuProfile:   kind %-20.*s %8.2f ms/s %8.0f/s\n", static_cast<int>(kind.size()),
+		     kind.data(), static_cast<double>(total.ns) / 1e6 / seconds,
+		     static_cast<double>(total.count) / seconds);
+	}
+	std::sort(sorted.begin(), sorted.end(),
+	          [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
+	for (size_t i = 0; i < std::min<size_t>(sorted.size(), 40); i++) {
+		const auto& [key, total] = sorted[i];
+		const auto& kind         = std::get<0>(key);
+		LOGF("GpuProfile:   %8.2f ms/s %7.0f/s %6.1f us avg %-14.*s shader=0x%016" PRIx64
+		     " ps=0x%016" PRIx64 "\n",
+		     static_cast<double>(total.ns) / 1e6 / seconds,
+		     static_cast<double>(total.count) / seconds,
+		     static_cast<double>(total.ns) / 1e3 / static_cast<double>(total.count),
+		     static_cast<int>(kind.size()), kind.data(), std::get<1>(key), std::get<2>(key));
+	}
+	m_profile_totals.clear();
+}
+
 void CommandScheduler::TraceGpuWork(const char* kind, uint64_t shader, uint64_t secondary,
                                     uint64_t a, uint64_t b, uint64_t c) {
 	if (WatchAddressTakePending()) {
@@ -387,6 +536,7 @@ void CommandScheduler::TraceGpuWork(const char* kind, uint64_t shader, uint64_t 
 		     kind, shader, secondary, a, b, c);
 		TextureCacheTraceWork(kind, shader, secondary);
 	}
+	ProfileMark(kind, shader, secondary);
 	m_gpu_trace[m_gpu_trace_count % GpuTraceCapacity] =
 	    {CurrentTick(), shader, secondary, a, b, c, kind};
 	++m_gpu_trace_count;
@@ -435,6 +585,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		                                  m_gpu_time_pool,
 		                                  (m_gpu_time_slot % GpuTimeSlots) * 2u + 1u);
 	}
+	ProfileEnd();
 	m_command.End();
 	const auto buffer   = m_command.m_buffer;
 	auto&      graphics = m_graphics;
@@ -467,6 +618,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
 	GpuTimeEnd(tick);
+	ProfileSubmitted(tick);
 	GpuTimeCollect();
 
 	if (result != vk::Result::eSuccess) {
