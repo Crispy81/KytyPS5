@@ -15,6 +15,7 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <immintrin.h>
 #include <array>
 #include <shared_mutex>
 #include <string>
@@ -33,6 +34,41 @@
 
 namespace Libs::Graphics {
 namespace {
+// Reads write-combined or uncached VRAM through its BAR mapping. Plain loads cost a bus round trip
+// each; streaming loads fetch whole lines.
+void CopyFromMappedVram(uint8_t* destination, const uint8_t* source, uint64_t size) {
+	while (size != 0 && (reinterpret_cast<uintptr_t>(source) & 15u) != 0) {
+		*destination++ = *source++;
+		size--;
+	}
+	while (size >= 64) {
+		auto* line = const_cast<__m128i*>(reinterpret_cast<const __m128i*>(source));
+		const __m128i a = _mm_stream_load_si128(line + 0);
+		const __m128i b = _mm_stream_load_si128(line + 1);
+		const __m128i c = _mm_stream_load_si128(line + 2);
+		const __m128i d = _mm_stream_load_si128(line + 3);
+		_mm_storeu_si128(reinterpret_cast<__m128i*>(destination) + 0, a);
+		_mm_storeu_si128(reinterpret_cast<__m128i*>(destination) + 1, b);
+		_mm_storeu_si128(reinterpret_cast<__m128i*>(destination) + 2, c);
+		_mm_storeu_si128(reinterpret_cast<__m128i*>(destination) + 3, d);
+		source += 64;
+		destination += 64;
+		size -= 64;
+	}
+	while (size >= 16) {
+		const __m128i v =
+		    _mm_stream_load_si128(const_cast<__m128i*>(reinterpret_cast<const __m128i*>(source)));
+		_mm_storeu_si128(reinterpret_cast<__m128i*>(destination), v);
+		source += 16;
+		destination += 16;
+		size -= 16;
+	}
+	while (size != 0) {
+		*destination++ = *source++;
+		size--;
+	}
+}
+
 // Counts download publishes, so a precise access can tell a download's bytes from its own.
 std::atomic<uint64_t> g_download_publish_generation {0};
 } // namespace
@@ -200,10 +236,13 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			                      : buffer.gpu_write_tick;
 			m_scheduler.Wait(tick);
 			m_scheduler.WaitPriorityOperations(tick);
+			std::vector<uint8_t> staging;
 			for (const auto& copy: copies) {
+				staging.resize(copy.size);
+				CopyFromMappedVram(staging.data(), buffer.Mapped().data() + copy.srcOffset,
+				                   copy.size);
 				Libs::LibKernel::Memory::WriteBacking(buffer_address + copy.srcOffset,
-				                                      buffer.Mapped().data() + copy.srcOffset,
-				                                      copy.size);
+				                                      staging.data(), copy.size);
 			}
 			return true;
 		}
@@ -492,10 +531,14 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, const
 		if (IsRegionGpuModified(vaddr, size)) {
 			profile_dirty = true;
 			LogDirtyOrigin(reason, vaddr);
-			const auto start =
-			    std::max(Common::AlignDown(vaddr, DownloadWindowSize), buffer.CpuAddress());
-			const auto end = std::min(std::max(start + DownloadWindowSize, vaddr + size),
-			                          buffer.CpuAddress() + buffer.Size());
+			// Mapped VRAM reads cost per byte, so they take only the pages asked for.
+			const bool mapped = BarReadbackEnabled() && !buffer.Mapped().empty() &&
+			                    buffer.IsCoherent();
+			const auto window = mapped ? TRACKER_PAGE_SIZE : DownloadWindowSize;
+			const auto start  = std::max(Common::AlignDown(vaddr, window), buffer.CpuAddress());
+			const auto end    = std::min(mapped ? Common::AlignUp(vaddr + size, window)
+			                                    : std::max(start + DownloadWindowSize, vaddr + size),
+			                             buffer.CpuAddress() + buffer.Size());
 			if (DownloadBufferMemory<false>(buffer, start, end - start)) {
 				m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
 			}
