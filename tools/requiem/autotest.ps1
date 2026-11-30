@@ -184,20 +184,20 @@ foreach ($config in $selected) {
 	if (Test-Path $log) {
 		# Full logs can reach gigabytes; keep only ones small enough to upload.
 		if ((Get-Item $log).Length -lt 100MB) { Copy-Item $log (Join-Path $out "_kyty.txt") }
-		$lines = Get-Content $log
-		$perf = @($lines | Where-Object { $_ -match "^(PerfLog|HostProfile|ReadbackProfile|GpuTime|GpuProfile):" })
-		$perfLines = @($lines | Where-Object { $_ -match "^PerfLog:" })
+		# Logs can be gigabytes, so they stream through Select-String instead of loading whole.
+		$perf = @(Select-String -Path $log -Pattern "^(PerfLog|HostProfile|ReadbackProfile|GpuTime|GpuProfile):" |
+			ForEach-Object { $_.Line })
+		$perfLines = @($perf | Where-Object { $_ -match "^PerfLog:" })
 		$count = $perfLines.Count
 		# The last measure/5 PerfLog lines fall in the measurement window.
 		$window = [math]::Min($count, [math]::Max(1, [int]($measure / 5)))
 		$perfLines | Select-Object -Last $window | ForEach-Object {
 			if ($_ -match "flips ([0-9.]+)/s") { $fps += [double]$Matches[1] }
 		}
-		$lines | Select-Object -Last 300 | Set-Content (Join-Path $out "tail.txt")
-		$errors = @($lines | Where-Object { $_ -match "--- Error ---|Unhandled host exception|[Dd]evice lost|DeviceLost" } | Select-Object -First 20)
-		# The line after "--- Error ---" holds the message.
-		$index = [array]::FindIndex([string[]]$lines, [Predicate[string]]{ param($l) $l -match "--- Error ---" })
-		if ($index -ge 0) { $errors = @($lines[$index..([math]::Min($lines.Count - 1, $index + 6))]) + $errors }
+		Get-Content $log -Tail 300 | Set-Content (Join-Path $out "tail.txt")
+		# The lines after "--- Error ---" hold the message.
+		$errors = @(Select-String -Path $log -Pattern "--- Error ---|Unhandled host exception|[Dd]evice lost|DeviceLost" -Context 0, 6 |
+			Select-Object -First 5 | ForEach-Object { $_.Line; $_.Context.PostContext })
 		$errors | Set-Content (Join-Path $out "errors.txt")
 	} else {
 		$errors = @("no log written")
