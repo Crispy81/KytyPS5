@@ -22,6 +22,9 @@
 #include "kernel/memory.h"
 #include "loader/systemContent.h"
 
+#include <cinttypes>
+#include <mutex>
+#include <set>
 #include <cstdlib>
 #include <algorithm>
 #include <array>
@@ -714,16 +717,27 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 			const auto format = Prospero::ResolveRenderTargetFormat(rt.info.format, rt.info.channel_type);
 			if (format.buffer_format == Prospero::BufferFormat::k11_11_10Float ||
 			    format.buffer_format == Prospero::BufferFormat::k10_11_11Float) {
-				const bool blended = context.GetBlendControl(slot).enable && !rt.info.blend_bypass;
-				if (!blended || rt.info.blend_clamp) {
-					pixel_info.target_ufloat_clamp_mask |= 1u << export_index;
-				} else {
-					static bool logged = false;
-					if (!logged) {
-						logged = true;
-						printf("PixelExport: unclamped blending into unsigned float target slot=%u\n",
-						       slot);
-					}
+				// The target cannot hold NaN, infinity or negatives, and the CB clamps every blend
+				// result to its range; the blend source is clamped here too, since Vulkan leaves
+				// the conversion of those values undefined.
+				pixel_info.target_ufloat_clamp_mask |= 1u << export_index;
+				const auto& bc = context.GetBlendControl(slot);
+				static std::mutex                      logged_mutex;
+				static std::set<std::pair<uint64_t, uint32_t>> logged;
+				std::scoped_lock                       lock {logged_mutex};
+				if (logged.emplace(pixel_params.hash, slot).second) {
+					LOGF("PixelExport: ps %016" PRIx64 " slot=%u export=%u addr=0x%" PRIx64
+					     " format=%u channel_type=%u mode=%u mapping=0x%02x target_mask=0x%x "
+					     "blend=%u bypass=%u clamp=%u color=%u/%u/%u alpha=%u/%u/%u separate=%u\n",
+					     pixel_params.hash, slot, export_index, rt.base.addr,
+					     static_cast<uint32_t>(rt.info.format),
+					     static_cast<uint32_t>(rt.info.channel_type),
+					     pixel_info.target_output_mode[export_index],
+					     pixel_info.target_export_mapping[export_index].packed, target_mask,
+					     static_cast<uint32_t>(bc.enable), static_cast<uint32_t>(rt.info.blend_bypass),
+					     static_cast<uint32_t>(rt.info.blend_clamp), bc.color_srcblend,
+					     bc.color_comb_fcn, bc.color_destblend, bc.alpha_srcblend, bc.alpha_comb_fcn,
+					     bc.alpha_destblend, static_cast<uint32_t>(bc.separate_alpha_blend));
 				}
 			}
 			if (format.buffer_format != Prospero::BufferFormat::k11_11_10UNorm) continue;
