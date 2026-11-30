@@ -47,7 +47,11 @@ the test PC through a self-hosted runner (`tools/requiem/autotest.ps1`).
   - The screen unlocked during runs.
   - `KYTY_TEST_DIR` and `KYTY_REQUIEM_GAME` set if the folder or the game path differ from the
     defaults.
-- **One-time setup on GitHub:**
+- **One-time setup:** paste into PowerShell on the test PC:
+  `irm https://raw.githubusercontent.com/Crispy81/KytyPS5/fix/requiem-tiles/tools/requiem/setup_autotest.ps1 | iex`
+  It installs and signs in the GitHub CLI, registers the runner, starts it at every sign-in and
+  sets the fork-approval rule below. The manual steps it replaces:
+- **Manual setup on GitHub:**
   - Settings → Actions → Runners → New self-hosted runner (Windows x64): follow its commands in
     e.g. `C:\actions-runner`, add the label `requiem` when `config.cmd` asks, decline running as a
     service, then start `run.cmd`.
