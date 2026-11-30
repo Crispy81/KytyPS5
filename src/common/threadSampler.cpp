@@ -1,0 +1,185 @@
+#include "common/threadSampler.h"
+
+#include "common/common.h"
+#include "common/logging/log.h"
+
+#include <cstdlib>
+#include <cstring>
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#include <windows.h> // IWYU pragma: keep
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cinttypes>
+#include <map>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+#endif
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS && !defined(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+namespace Common::ThreadSampler {
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+
+namespace {
+
+constexpr uint32_t MaxFrames = 32;
+
+struct Sample {
+	std::array<uint64_t, MaxFrames> frames {};
+	uint32_t                        count = 0;
+};
+
+// Walks the suspended thread's stack. Allocates nothing: the target may hold the heap lock.
+void Walk(CONTEXT context, Sample& sample) {
+	sample.count = 0;
+	for (uint32_t depth = 0; depth < MaxFrames; depth++) {
+		const auto rip = context.Rip;
+		if (rip == 0) {
+			return;
+		}
+		sample.frames[sample.count++] = rip;
+		DWORD64    image_base = 0;
+		const auto entry      = RtlLookupFunctionEntry(rip, &image_base, nullptr);
+		if (entry == nullptr) {
+			// A leaf function, or JIT code without unwind data: the return address is on top
+			// only for a leaf; stop rather than guess for JIT code.
+			if (depth > 0) {
+				return;
+			}
+			context.Rip = *reinterpret_cast<const DWORD64*>(context.Rsp);
+			context.Rsp += 8;
+			continue;
+		}
+		void*   handler_data     = nullptr;
+		DWORD64 establisher      = 0;
+		(void)RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, rip, entry, &context, &handler_data,
+		                       &establisher, nullptr);
+	}
+}
+
+std::string ModuleName(uint64_t address) {
+	HMODULE module = nullptr;
+	if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+	                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+	                       reinterpret_cast<LPCSTR>(address), &module) == 0) {
+		return "(no module)";
+	}
+	char path[MAX_PATH] {};
+	GetModuleFileNameA(module, path, MAX_PATH);
+	const char* slash = std::strrchr(path, '\\');
+	return slash != nullptr ? slash + 1 : path;
+}
+
+void Run(HANDLE thread, std::string name) {
+	const auto base = reinterpret_cast<uint64_t>(GetModuleHandleA(nullptr));
+	const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+	const auto* nt  = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+	const auto  end = base + nt->OptionalHeader.SizeOfImage;
+
+	HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+	                                      TIMER_ALL_ACCESS);
+	std::unordered_map<uint64_t, uint64_t> self;
+	std::unordered_map<uint64_t, uint64_t> inclusive;
+	std::map<uint64_t, uint64_t>           foreign; // leaf address page -> samples
+	uint64_t                               total = 0;
+	auto                                   last  = std::chrono::steady_clock::now();
+	Sample                                 sample;
+	for (;;) {
+		if (timer != nullptr) {
+			LARGE_INTEGER due {};
+			due.QuadPart = -10000; // 1 ms
+			SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+			WaitForSingleObject(timer, INFINITE);
+		} else {
+			Sleep(1);
+		}
+		if (SuspendThread(thread) == static_cast<DWORD>(-1)) {
+			return;
+		}
+		CONTEXT context {};
+		context.ContextFlags = CONTEXT_FULL;
+		const bool ok        = GetThreadContext(thread, &context) != 0;
+		if (ok) {
+			Walk(context, sample);
+		}
+		ResumeThread(thread);
+		if (!ok || sample.count == 0) {
+			continue;
+		}
+		total++;
+		const auto leaf = sample.frames[0];
+		if (leaf >= base && leaf < end) {
+			self[leaf - base]++;
+		} else {
+			foreign[leaf >> 16u]++;
+		}
+		for (uint32_t i = 0; i < sample.count; i++) {
+			const auto address = sample.frames[i];
+			if (address >= base && address < end) {
+				inclusive[address - base]++;
+			}
+		}
+		const auto now = std::chrono::steady_clock::now();
+		if (now - last < std::chrono::seconds(10)) {
+			continue;
+		}
+		last = now;
+		LOGF("Sampler[%s]: %" PRIu64 " samples\n", name.c_str(), total);
+		std::map<std::string, uint64_t> modules;
+		for (const auto& [page, count]: foreign) {
+			modules[ModuleName(page << 16u)] += count;
+		}
+		for (const auto& [module, count]: modules) {
+			LOGF("SamplerModule[%s]: %-32s %" PRIu64 "\n", name.c_str(), module.c_str(), count);
+		}
+		const auto dump = [&](const char* kind, const std::unordered_map<uint64_t, uint64_t>& map,
+		                      size_t limit) {
+			std::vector<std::pair<uint64_t, uint64_t>> sorted(map.begin(), map.end());
+			std::sort(sorted.begin(), sorted.end(),
+			          [](const auto& a, const auto& b) { return a.second > b.second; });
+			for (size_t i = 0; i < (std::min)(limit, sorted.size()); i++) {
+				LOGF("Sampler%s[%s]: 0x%" PRIx64 " %" PRIu64 "\n", kind, name.c_str(),
+				     sorted[i].first, sorted[i].second);
+			}
+		};
+		dump("Self", self, 400);
+		dump("Incl", inclusive, 1500);
+		self.clear();
+		inclusive.clear();
+		foreign.clear();
+		total = 0;
+	}
+}
+
+} // namespace
+
+void StartForCurrentThread(const char* name) {
+	const char* wanted = std::getenv("KYTY_SAMPLE_THREAD");
+	if (wanted == nullptr || std::strcmp(wanted, name) != 0) {
+		return;
+	}
+	HANDLE thread = nullptr;
+	if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &thread,
+	                    THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+	                    FALSE, 0) == 0) {
+		return;
+	}
+	LOGF("Sampler: sampling thread %s\n", name);
+	std::thread(Run, thread, std::string {name}).detach();
+}
+
+#else
+
+void StartForCurrentThread(const char* /*name*/) {}
+
+#endif
+
+} // namespace Common::ThreadSampler

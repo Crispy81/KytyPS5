@@ -162,4 +162,11 @@ jobs:
             gh release create requiem-test --prerelease --title "Requiem test build" --notes $notes --target $env:BUILD_SHA
           }
           gh release upload requiem-test kyty-test.zip --clobber
+          # The linker map turns sampled addresses into function names.
+          $map = Get-ChildItem _Build/windows -Recurse -Filter "kyty_emulator_*.map" | Select-Object -First 1
+          if ($map) {
+            Copy-Item $map.FullName kyty_emulator.map
+            Compress-Archive -Path kyty_emulator.map -DestinationPath kyty-map.zip -Force
+            gh release upload requiem-test kyty-map.zip --clobber
+          }
           gh release edit requiem-test --notes $notes
