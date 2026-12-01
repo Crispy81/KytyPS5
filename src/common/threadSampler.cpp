@@ -5,6 +5,7 @@
 #include "common/logging/log.h"
 
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -109,6 +110,7 @@ void Run(HANDLE thread, StackBounds stack, std::string name) {
 	std::unordered_map<uint64_t, uint64_t> self;
 	std::unordered_map<uint64_t, uint64_t> inclusive;
 	std::map<uint64_t, uint64_t>           foreign; // leaf address page -> samples
+	std::unordered_map<std::string, uint64_t> stacks; // up to 20 frames, executable offsets
 	uint64_t                               total = 0;
 	auto                                   last  = std::chrono::steady_clock::now();
 	Sample                                 sample;
@@ -141,12 +143,23 @@ void Run(HANDLE thread, StackBounds stack, std::string name) {
 		} else {
 			foreign[leaf >> 16u]++;
 		}
+		std::string path;
 		for (uint32_t i = 0; i < sample.count; i++) {
 			const auto address = sample.frames[i];
 			if (address >= base && address < end) {
 				inclusive[address - base]++;
 			}
+			if (i < 20) {
+				char text[24];
+				if (address >= base && address < end) {
+					std::snprintf(text, sizeof(text), "%" PRIx64 ",", address - base);
+				} else {
+					std::snprintf(text, sizeof(text), "x,");
+				}
+				path += text;
+			}
 		}
+		stacks[path]++;
 		const auto now = std::chrono::steady_clock::now();
 		if (now - last < std::chrono::seconds(10)) {
 			continue;
@@ -172,6 +185,16 @@ void Run(HANDLE thread, StackBounds stack, std::string name) {
 		};
 		dump("Self", self, 400);
 		dump("Incl", inclusive, 1500);
+		{
+			std::vector<std::pair<std::string, uint64_t>> sorted(stacks.begin(), stacks.end());
+			std::sort(sorted.begin(), sorted.end(),
+			          [](const auto& a, const auto& b) { return a.second > b.second; });
+			for (size_t i = 0; i < (std::min)(size_t {60}, sorted.size()); i++) {
+				LOGF("SamplerStack[%s]: %" PRIu64 " %s\n", name.c_str(), sorted[i].second,
+				     sorted[i].first.c_str());
+			}
+			stacks.clear();
+		}
 		self.clear();
 		inclusive.clear();
 		foreign.clear();

@@ -15,6 +15,7 @@
 #include <map>
 #include <atomic>
 #include <unordered_map>
+#include <future>
 #include <shared_mutex>
 #include <mutex>
 #include <span>
@@ -123,6 +124,8 @@ public:
 	// Ends this thread's precise access, if one is open. False when none is.
 	[[nodiscard]] bool EndPreciseAccess();
 	[[nodiscard]] static bool PreciseFaultsEnabled();
+	// Waits until off-thread readbacks over the range have written their bytes to guest memory.
+	void WaitReadbacksPublished(uint64_t vaddr, uint64_t size) { WaitInflightPublished(vaddr, size); }
 	void               RunGarbageCollector();
 	// Work recording now carries the writes of the buffers bound for writing since the last call.
 	void CommitWriteTicks(uint64_t tick);
@@ -182,6 +185,23 @@ private:
 	// Uploads the CPU bytes precise accesses changed. GPU thread.
 	void ApplyCpuPatches();
 	void MigrateHotBuffers();
+	[[nodiscard]] static bool OffThreadReadbacks();
+	bool ReadMemoryOffThread(uint64_t vaddr, uint64_t size, bool is_write, const char* reason,
+	                         bool& profile_dirty);
+	void WaitInflightPublished(uint64_t vaddr, uint64_t size);
+
+	// KYTY_OFFTHREAD_READBACK: pages a game thread is reading back. Others wait for it to finish;
+	// the GPU thread waits only until its bytes are published.
+	struct Inflight {
+		uint64_t                 start = 0;
+		uint64_t                 end   = 0;
+		std::shared_future<void> published;
+		std::shared_future<void> finished;
+	};
+	std::mutex            m_inflight_mutex;
+	std::vector<Inflight> m_inflight;
+	// Held shared while a game thread copies out of a buffer's mapping; erasing a buffer takes it.
+	std::shared_mutex m_readback_lifetime_mutex;
 	void ReportPreciseStats();
 
 	GraphicContext&                                   m_graphics;

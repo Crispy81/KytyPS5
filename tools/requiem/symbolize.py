@@ -30,3 +30,16 @@ print('total samples', total)
 print('--- foreign leaf modules'); [print(f'{c*100/total:6.1f}% {m}') for m,c in mods.most_common(15)]
 print('--- self'); [print(f'{c*100/total:6.1f}% {n[:150]}') for n,c in selfc.most_common(45)]
 print('--- inclusive'); [print(f'{c*100/total:6.1f}% {n[:150]}') for n,c in incl.most_common(90)]
+# Call stacks (leaf first) from the last report block, merged across blocks.
+stacks=collections.Counter()
+for b in blocks:
+    for l in lines[b+1:b+4000]:
+        if l.startswith(f'Sampler[{thr}]:'): break
+        m=re.match(r'SamplerStack\['+re.escape(thr)+r'\]: (\d+) (.*)$',l)
+        if m: stacks[m.group(2)]+=int(m.group(1))
+if stacks:
+    print('--- top stacks (leaf first)')
+    for path,c in stacks.most_common(25):
+        frames=[f for f in path.split(',') if f]
+        names=[('?' if f=='x' else name(int(f,16)).split('(')[0][-70:]) for f in frames]
+        print(f'{c*100/total:6.1f}%  ' + '  <-  '.join(names))

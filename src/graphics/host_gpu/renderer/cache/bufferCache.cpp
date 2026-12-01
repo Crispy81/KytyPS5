@@ -28,6 +28,7 @@
 #include <chrono>
 #include <atomic>
 #include <cinttypes>
+#include <future>
 #include <cstring>
 #include <memory>
 #include <utility>
@@ -245,8 +246,12 @@ void BufferCache::TouchBuffer(const Buffer& buffer) {
 void BufferCache::DeleteBuffer(BufferId id) {
 	Unregister(id);
 	if (m_scheduler.Active()) {
-		m_scheduler.DeferOperation([this, id] { m_slot_buffers.erase(id); });
+		m_scheduler.DeferOperation([this, id] {
+			std::unique_lock lifetime(m_readback_lifetime_mutex);
+			m_slot_buffers.erase(id);
+		});
 	} else {
+		std::unique_lock lifetime(m_readback_lifetime_mutex);
 		m_slot_buffers.erase(id);
 	}
 }
@@ -626,10 +631,16 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, const
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
 	}
+	if (!GuestGpu::IsGpuThread() && OffThreadReadbacks() &&
+	    ReadMemoryOffThread(vaddr, size, is_write, reason, profile_dirty)) {
+		return;
+	}
 	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write, &profile_dirty, reason] {
 		if (is_write && !IsRegionRegistered(vaddr, size)) {
 			return;
 		}
+		// An off-thread readback over these pages publishes its bytes first.
+		WaitInflightPublished(vaddr, size);
 		const auto buffer_id = FindBuffer(vaddr, size);
 		auto&      buffer    = m_slot_buffers[buffer_id];
 		if (IsRegionGpuModified(vaddr, size)) {
@@ -656,6 +667,190 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, const
 			QueueBdaSync(vaddr, size);
 		}
 	});
+}
+
+bool BufferCache::OffThreadReadbacks() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_OFFTHREAD_READBACK");
+		return BarReadbackEnabled() && text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+
+void BufferCache::WaitInflightPublished(uint64_t vaddr, uint64_t size) {
+	if (!OffThreadReadbacks()) {
+		return;
+	}
+	for (;;) {
+		std::shared_future<void> published;
+		{
+			std::scoped_lock lock(m_inflight_mutex);
+			for (const auto& entry: m_inflight) {
+				if (entry.start < vaddr + size && vaddr < entry.end &&
+				    published.valid() == false) {
+					published = entry.published;
+				}
+			}
+		}
+		if (!published.valid()) {
+			return;
+		}
+		published.wait();
+		// Its entry stays until the GPU thread finishes it; a published one no longer blocks.
+		std::scoped_lock lock(m_inflight_mutex);
+		bool unpublished = false;
+		for (const auto& entry: m_inflight) {
+			if (entry.start < vaddr + size && vaddr < entry.end &&
+			    entry.published.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+				unpublished = true;
+			}
+		}
+		if (!unpublished) {
+			return;
+		}
+	}
+}
+
+// KYTY_OFFTHREAD_READBACK: a readback asked for by a game thread of a buffer in mapped VRAM.
+// The GPU thread only plans it (which bytes, which tick) and later releases its pages; the game
+// thread waits for the GPU and copies the bytes itself, so the GPU thread neither waits nor
+// copies. False when the readback needs the usual path.
+bool BufferCache::ReadMemoryOffThread(uint64_t vaddr, uint64_t size, bool is_write,
+                                      const char* reason, bool& profile_dirty) {
+	struct Plan {
+		bool                         done     = false;
+		bool                         fallback = false;
+		std::shared_future<void>     wait;
+		std::vector<vk::BufferCopy>  copies; // srcOffset = offset in the buffer
+		const uint8_t*               mapped         = nullptr;
+		uint64_t                     buffer_address = 0;
+		uint64_t                     tick           = 0;
+		uint64_t                     start          = 0;
+		uint64_t                     end            = 0;
+		bool                         host_cached    = false;
+		std::shared_ptr<std::promise<void>> published;
+		std::shared_ptr<std::promise<void>> finished;
+	};
+	auto& gpu = m_scheduler.Context().GetGpu();
+	for (;;) {
+		Plan plan;
+		gpu.SendCommandSync([&] {
+			if (is_write && !IsRegionRegistered(vaddr, size)) {
+				plan.done = true;
+				return;
+			}
+			if (!IsRegionGpuModified(vaddr, size)) {
+				if (is_write) {
+					m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
+					QueueBdaSync(vaddr, size);
+				}
+				plan.done = true;
+				return;
+			}
+			const auto start = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+			const auto end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
+			{
+				std::scoped_lock lock(m_inflight_mutex);
+				for (const auto& entry: m_inflight) {
+					if (entry.start < end && start < entry.end) {
+						plan.wait = entry.finished;
+						return;
+					}
+				}
+			}
+			const auto buffer_id = FindBuffer(vaddr, size);
+			auto&      buffer    = m_slot_buffers[buffer_id];
+			if (buffer.Mapped().empty() || !buffer.IsCoherent()) {
+				plan.fallback = true;
+				return;
+			}
+			profile_dirty = true;
+			LogDirtyOrigin(reason, vaddr);
+			plan.start          = std::max(start, buffer.CpuAddress());
+			plan.end            = std::min(end, buffer.CpuAddress() + buffer.Size());
+			plan.mapped         = buffer.Mapped().data();
+			plan.buffer_address = buffer.CpuAddress();
+			plan.host_cached    = buffer.IsHostCached();
+			ApplyCpuPatches();
+			m_memory_tracker.ForEachDownloadRange<false>(
+			    plan.start, plan.end - plan.start, [&](uint64_t address, uint64_t bytes) noexcept {
+				    m_gpu_modified_ranges.ForEachInRange(address, bytes, [&](uint64_t first, uint64_t last) {
+					    plan.copies.emplace_back(first - plan.buffer_address, 0, last - first);
+				    });
+				    {
+					    std::unique_lock modified_lock(m_gpu_modified_mutex);
+					    m_gpu_modified_ranges.Subtract(address, bytes);
+				    }
+				    ForgetColorMetadataChecks(address, bytes);
+			    });
+			plan.tick = buffer.write_pending || buffer.gpu_write_tick == 0 ? m_scheduler.CurrentTick()
+			                                                               : buffer.gpu_write_tick;
+			if (plan.tick >= m_scheduler.CurrentTick()) {
+				// The writer is still recording: submit it so the game thread can wait for it.
+				m_scheduler.Flush();
+			}
+			plan.published = std::make_shared<std::promise<void>>();
+			plan.finished  = std::make_shared<std::promise<void>>();
+			std::scoped_lock lock(m_inflight_mutex);
+			m_inflight.push_back({plan.start, plan.end, plan.published->get_future().share(),
+			                      plan.finished->get_future().share()});
+		});
+		if (plan.done) {
+			return true;
+		}
+		if (plan.fallback) {
+			return false;
+		}
+		if (plan.wait.valid()) {
+			plan.wait.wait();
+			continue;
+		}
+		// The bytes: wait for the writer, then copy them out of mapped memory.
+		{
+			m_scheduler.GetMasterSemaphore().Wait(plan.tick);
+			m_scheduler.WaitPriorityOperations(plan.tick);
+			std::shared_lock lifetime(m_readback_lifetime_mutex);
+			std::vector<uint8_t> staging;
+			for (const auto& copy: plan.copies) {
+				staging.resize(copy.size);
+				if (plan.host_cached) {
+					std::memcpy(staging.data(), plan.mapped + copy.srcOffset, copy.size);
+				} else {
+					CopyFromMappedVram(staging.data(), plan.mapped + copy.srcOffset, copy.size);
+				}
+				PublishBacking(plan.buffer_address + copy.srcOffset, staging.data(), copy.size);
+			}
+		}
+		plan.published->set_value();
+		// The pages: the GPU thread releases them unless it recorded new writes to them since.
+		const auto start = plan.start;
+		const auto end   = plan.end;
+		gpu.SendCommandSync([&] {
+			for (auto page = start; page < end; page += TRACKER_PAGE_SIZE) {
+				bool written = false;
+				{
+					std::shared_lock modified_lock(m_gpu_modified_mutex);
+					written = m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE);
+				}
+				if (written) {
+					continue;
+				}
+				m_memory_tracker.UnmarkRegionAsGpuModified(page, TRACKER_PAGE_SIZE);
+				if (is_write && page < vaddr + size && vaddr < page + TRACKER_PAGE_SIZE) {
+					const auto first = std::max(page, vaddr);
+					const auto last  = std::min(page + TRACKER_PAGE_SIZE, vaddr + size);
+					m_memory_tracker.MarkRegionAsCpuModified(first, last - first);
+					QueueBdaSync(first, last - first);
+				}
+			}
+			std::scoped_lock lock(m_inflight_mutex);
+			std::erase_if(m_inflight, [&](const Inflight& entry) {
+				return entry.start == start && entry.end == end;
+			});
+		});
+		plan.finished->set_value();
+		return true;
+	}
 }
 
 void BufferCache::ReadMemoryAsync(uint64_t vaddr, uint64_t size) {
@@ -1160,6 +1355,7 @@ void BufferCache::RunGarbageCollector() {
 		m_memory_tracker.UnmarkRegionAsGpuModified(buffer.CpuAddress(), buffer.Size());
 		m_memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddress(), buffer.Size());
 		Unregister(id);
+		std::unique_lock lifetime(m_readback_lifetime_mutex);
 		m_slot_buffers.erase(id);
 	}
 }

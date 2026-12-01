@@ -813,6 +813,8 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size, const char*
 			return false;
 		}
 		auto& buffers = GetGpuResources().GetBufferCache();
+		// A game thread may still be copying these bytes in (KYTY_OFFTHREAD_READBACK).
+		buffers.WaitReadbacksPublished(vaddr, size);
 		if (buffers.HasGpuDirtyBytes(vaddr, size)) {
 			// KYTY_RELAXED_SYNC=1: SRT walker loads take the bytes already in memory and start
 			// the download, rather than waiting for the GPU to go idle.
