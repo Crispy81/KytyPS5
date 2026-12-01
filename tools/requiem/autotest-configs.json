@@ -17,33 +17,32 @@
       }
     },
     {
-      "name": "stores-16",
+      "name": "hot",
       "env": {
         "KYTY_PRECISE_FAULTS": "1",
         "KYTY_GUEST_BARRIERS": "1",
         "KYTY_BAR_READBACK": "1",
         "KYTY_HOST_PROFILE": "1",
-        "KYTY_PRECISE_STORES": "16"
+        "KYTY_HOT_SYSMEM": "1"
       }
     },
     {
-      "name": "stores-64",
+      "name": "best-2",
       "env": {
         "KYTY_PRECISE_FAULTS": "1",
         "KYTY_GUEST_BARRIERS": "1",
         "KYTY_BAR_READBACK": "1",
-        "KYTY_HOST_PROFILE": "1",
-        "KYTY_PRECISE_STORES": "64"
+        "KYTY_HOST_PROFILE": "1"
       }
     },
     {
-      "name": "stores-256",
+      "name": "hot-2",
       "env": {
         "KYTY_PRECISE_FAULTS": "1",
         "KYTY_GUEST_BARRIERS": "1",
         "KYTY_BAR_READBACK": "1",
         "KYTY_HOST_PROFILE": "1",
-        "KYTY_PRECISE_STORES": "256"
+        "KYTY_HOT_SYSMEM": "1"
       }
     }
   ]

@@ -70,8 +70,16 @@ bool BarReadbackEnabled() {
 	return enabled;
 }
 
+bool HotSysmemEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_HOT_SYSMEM");
+		return BarReadbackEnabled() && text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+
 Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
-               uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size)
+               uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size, bool host_cached)
     : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(usage), m_cpu_address(cpu_address),
       m_size(size) {
 	KYTY_PROFILER_FUNCTION();
@@ -93,7 +101,24 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	VmaAllocationInfo allocation_result {};
 	VkBuffer          native_buffer = VK_NULL_HANDLE;
 	auto              result        = vk::Result::eErrorOutOfDeviceMemory;
-	if (usage == MemoryUsage::DeviceLocal && cpu_address != 0 && BarReadbackEnabled()) {
+	if (host_cached && usage == MemoryUsage::DeviceLocal && cpu_address != 0) {
+		auto host_info = allocation_info;
+		host_info.flags |=
+		    VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
+		host_info.usage         = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+		host_info.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+		                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+		                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+		host_info.preferredFlags = 0;
+		result = static_cast<vk::Result>(vmaCreateBuffer(
+		    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &host_info,
+		    &native_buffer, &m_allocation, &allocation_result));
+		m_host_cached = result == vk::Result::eSuccess;
+		LOGF("HotSysmem: guest buffer 0x%016" PRIx64 " size=0x%" PRIx64 " %s\n", cpu_address, size,
+		     m_host_cached ? "in cached system memory" : "could not use system memory");
+	}
+	if (result != vk::Result::eSuccess && usage == MemoryUsage::DeviceLocal && cpu_address != 0 &&
+	    BarReadbackEnabled()) {
 		// Guest buffers try mappable VRAM first and fall back to plain VRAM.
 		auto mapped_info = allocation_info;
 		mapped_info.flags |=

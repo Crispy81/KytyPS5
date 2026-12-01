@@ -92,6 +92,11 @@ void ReportBarVerify() {
 	     g_bar_verify_reads.load(), g_bar_verify_mismatches.load());
 }
 
+// KYTY_HOT_SYSMEM: a buffer read back this often between garbage collections (about a frame)
+// moves to cached system memory, if no larger than HotSysmemMaxSize.
+constexpr uint32_t HotSysmemReadbacks = 8;
+constexpr uint64_t HotSysmemMaxSize   = 16ull * 1024 * 1024;
+
 // Download publishes per page (hashed), so a precise access can tell a download's bytes from its
 // own. Each slot is odd while a publish writes one of its pages.
 std::array<std::atomic<uint32_t>, 4096> g_publish_seq {};
@@ -287,8 +292,13 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			std::vector<std::vector<uint8_t>> staging(copies.size());
 			for (size_t i = 0; i < copies.size(); i++) {
 				staging[i].resize(copies[i].size);
-				CopyFromMappedVram(staging[i].data(), buffer.Mapped().data() + copies[i].srcOffset,
-				                   copies[i].size);
+				if (buffer.IsHostCached()) {
+					std::memcpy(staging[i].data(), buffer.Mapped().data() + copies[i].srcOffset,
+					            copies[i].size);
+				} else {
+					CopyFromMappedVram(staging[i].data(),
+					                   buffer.Mapped().data() + copies[i].srcOffset, copies[i].size);
+				}
 			}
 			if (BarVerifyEnabled()) {
 				// Compare with the copy path below, which reads through the GPU caches.
@@ -620,9 +630,13 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, const
 		if (is_write && !IsRegionRegistered(vaddr, size)) {
 			return;
 		}
-		auto& buffer = m_slot_buffers[FindBuffer(vaddr, size)];
+		const auto buffer_id = FindBuffer(vaddr, size);
+		auto&      buffer    = m_slot_buffers[buffer_id];
 		if (IsRegionGpuModified(vaddr, size)) {
 			profile_dirty = true;
+			if (HotSysmemEnabled() && !buffer.IsHostCached() && buffer.readbacks++ == 0) {
+				m_readback_buffers.push_back(buffer_id);
+			}
 			LogDirtyOrigin(reason, vaddr);
 			// Mapped VRAM reads cost per byte, so they take only the pages asked for.
 			const bool mapped = BarReadbackEnabled() && !buffer.Mapped().empty() &&
@@ -754,9 +768,16 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	size               = end - vaddr;
 	const auto overlap = ResolveOverlaps(vaddr, size);
 
+	// A buffer joining one in cached system memory stays there while small enough.
+	bool host_cached = m_create_host_cached;
+	for (auto it = overlap.first; !host_cached && it != overlap.last; ++it) {
+		host_cached = m_slot_buffers[it->second].IsHostCached();
+	}
+	host_cached = host_cached && overlap.end - overlap.begin <= HotSysmemMaxSize;
 	const auto id = m_slot_buffers.insert(
 	    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, overlap.begin,
-	    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, overlap.end - overlap.begin);
+	    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, overlap.end - overlap.begin,
+	    host_cached);
 	auto& buffer = m_slot_buffers[id];
 	// Joining copies the old buffers' GPU-written bytes in this tick.
 	buffer.gpu_write_tick = m_scheduler.CurrentTick();
@@ -1060,8 +1081,37 @@ bool BufferCache::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 	return m_memory_tracker.IsRegionCpuModified(vaddr, size);
 }
 
+// Rebuilds hot buffers in cached system memory, joining each into a new buffer over its range.
+void BufferCache::MigrateHotBuffers() {
+	auto candidates = std::exchange(m_readback_buffers, {});
+	for (const auto id: candidates) {
+		auto* buffer = m_slot_buffers.try_get(id);
+		if (buffer == nullptr || buffer->is_deleted) {
+			continue;
+		}
+		const auto readbacks = std::exchange(buffer->readbacks, 0u);
+		if (readbacks < HotSysmemReadbacks || buffer->IsHostCached() ||
+		    buffer->Size() > HotSysmemMaxSize) {
+			continue;
+		}
+		const auto address = buffer->CpuAddress();
+		const auto size    = buffer->Size();
+		m_create_host_cached = true;
+		(void)CreateBuffer(address, size);
+		m_create_host_cached = false;
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+			LOGF("HotSysmem: moved 0x%016" PRIx64 " size=0x%" PRIx64 " after %u readbacks\n",
+			     address, size, readbacks);
+		}
+	}
+}
+
 void BufferCache::RunGarbageCollector() {
 	ReportPreciseStats();
+	if (HotSysmemEnabled()) {
+		MigrateHotBuffers();
+	}
 	const auto tick = m_gc_tick++;
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();

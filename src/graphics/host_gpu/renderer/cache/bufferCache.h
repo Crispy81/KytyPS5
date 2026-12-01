@@ -181,6 +181,7 @@ private:
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
 	// Uploads the CPU bytes precise accesses changed. GPU thread.
 	void ApplyCpuPatches();
+	void MigrateHotBuffers();
 	void ReportPreciseStats();
 
 	GraphicContext&                                   m_graphics;
@@ -203,6 +204,10 @@ private:
 	std::mutex                                        m_precise_budget_mutex;
 	std::unordered_map<uint64_t, uint32_t>            m_precise_budget;
 	uint64_t                                          m_precise_budget_epoch = 0;
+	// KYTY_HOT_SYSMEM: buffers read back since the last garbage collection, and whether
+	// CreateBuffer places the next buffer in cached system memory.
+	std::vector<BufferId>                             m_readback_buffers;
+	bool                                              m_create_host_cached = false;
 	std::unordered_map<uint64_t, uint32_t>            m_precise_store_budget; // Under the mutex.
 	uint64_t                                          m_precise_store_epoch = 0;
 	// Diagnostics: GPU write bindings by start address (end, count, last shader-bound tick).
