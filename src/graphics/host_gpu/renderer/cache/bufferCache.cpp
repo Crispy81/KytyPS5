@@ -92,8 +92,29 @@ void ReportBarVerify() {
 	     g_bar_verify_reads.load(), g_bar_verify_mismatches.load());
 }
 
-// Counts download publishes, so a precise access can tell a download's bytes from its own.
-std::atomic<uint64_t> g_download_publish_generation {0};
+// Download publishes per page (hashed), so a precise access can tell a download's bytes from its
+// own. Each slot is odd while a publish writes one of its pages.
+std::array<std::atomic<uint32_t>, 4096> g_publish_seq {};
+
+std::atomic<uint32_t>& PublishSeq(uint64_t page) {
+	return g_publish_seq[(page / TRACKER_PAGE_SIZE) % g_publish_seq.size()];
+}
+
+template <typename Fn>
+void ForEachPublishSlot(uint64_t vaddr, uint64_t size, Fn&& fn) {
+	const auto first = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	const auto pages = std::min<uint64_t>(
+	    (Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - first) / TRACKER_PAGE_SIZE,
+	    g_publish_seq.size()); // Consecutive pages take distinct slots, each once.
+	for (uint64_t i = 0; i < pages; i++) fn(PublishSeq(first + i * TRACKER_PAGE_SIZE));
+}
+
+// Writes bytes into guest memory where a precise access may have a page open.
+void PublishBacking(uint64_t vaddr, const void* data, uint64_t size) {
+	ForEachPublishSlot(vaddr, size, [](auto& seq) { seq.fetch_add(1, std::memory_order_acq_rel); });
+	Libs::LibKernel::Memory::WriteBacking(vaddr, data, size);
+	ForEachPublishSlot(vaddr, size, [](auto& seq) { seq.fetch_add(1, std::memory_order_release); });
+}
 } // namespace
 
 
@@ -276,10 +297,9 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 				bar_pending = buffer.write_pending;
 				bar_buffer_tick = buffer.gpu_write_tick;
 			} else {
-			g_download_publish_generation.fetch_add(1, std::memory_order_acq_rel);
 			for (size_t i = 0; i < copies.size(); i++) {
-				Libs::LibKernel::Memory::WriteBacking(buffer_address + copies[i].srcOffset,
-				                                      staging[i].data(), copies[i].size);
+				PublishBacking(buffer_address + copies[i].srcOffset, staging[i].data(),
+				               copies[i].size);
 			}
 			return true;
 			}
@@ -325,12 +345,10 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	const uint64_t publish_offset = download.offset;
 	auto publish = [total_size, buffer_address, copies = std::move(copies),
 	                download = std::move(download)] {
-		g_download_publish_generation.fetch_add(1, std::memory_order_acq_rel);
 		download.buffer->Invalidate(download.offset, total_size);
 		for (const auto& copy: copies) {
-			Libs::LibKernel::Memory::WriteBacking(
-			    buffer_address + copy.srcOffset,
-			    download.mapped + (copy.dstOffset - download.offset), copy.size);
+			PublishBacking(buffer_address + copy.srcOffset,
+			               download.mapped + (copy.dstOffset - download.offset), copy.size);
 		}
 	};
 	if constexpr (async) {
@@ -1252,7 +1270,10 @@ bool BufferCache::BeginPreciseAccess(uint64_t fault_vaddr, bool is_write, uint32
 			return false;
 		}
 	}
-	state.generation = g_download_publish_generation.load(std::memory_order_acquire);
+	state.generation = PublishSeq(page).load(std::memory_order_acquire);
+	if ((state.generation & 1u) != 0u) {
+		return false; // A download is writing the page.
+	}
 	if (!LibKernel::Memory::TryReadBacking(page, state.before.data(), TRACKER_PAGE_SIZE)) {
 		return false;
 	}
@@ -1283,7 +1304,7 @@ bool BufferCache::EndPreciseAccess() {
 	}
 	// A download that published while the page was open changed bytes the CPU did not write.
 	const bool raced =
-	    g_download_publish_generation.load(std::memory_order_acquire) != state.generation;
+	    PublishSeq(state.page).load(std::memory_order_acquire) != state.generation;
 	if (raced) {
 		g_precise_stats.raced.fetch_add(1, std::memory_order_relaxed);
 	}
@@ -1349,7 +1370,7 @@ bool BufferCache::EndPreciseAccess() {
 			g_precise_stats.fallbacks.fetch_add(1, std::memory_order_relaxed);
 			m_memory_tracker.InvalidateRegion(
 			    vaddr, size, [this, vaddr, size] { ReadMemory(vaddr, size, true, "precise-overlap"); });
-			LibKernel::Memory::WriteBacking(vaddr, state.after.data() + first, size);
+			PublishBacking(vaddr, state.after.data() + first, size);
 			QueueBdaSync(vaddr, size);
 			continue;
 		}
