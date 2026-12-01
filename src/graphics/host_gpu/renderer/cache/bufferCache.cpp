@@ -115,8 +115,66 @@ void ForEachPublishSlot(uint64_t vaddr, uint64_t size, Fn&& fn) {
 	for (uint64_t i = 0; i < pages; i++) fn(PublishSeq(first + i * TRACKER_PAGE_SIZE));
 }
 
+// KYTY_READBACK_CHANGE=1: how many downloaded bytes differ from what guest memory already held,
+// by readback reason. Unchanged bytes were marked GPU-written but kept their CPU value: the
+// write tracking was wider than the GPU's real writes.
+thread_local const char* t_readback_reason = "async";
+
+bool ReadbackChangeEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_READBACK_CHANGE");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+
+struct ReadbackChange {
+	struct Stat {
+		uint64_t publishes = 0, unchanged_publishes = 0, bytes = 0, changed_bytes = 0;
+	};
+	std::mutex                                     mutex;
+	std::unordered_map<std::string_view, Stat>     reasons;
+	std::chrono::steady_clock::time_point          start = std::chrono::steady_clock::now();
+
+	void Add(const char* reason, const uint8_t* old_bytes, const uint8_t* new_bytes, uint64_t size) {
+		uint64_t changed = 0;
+		for (uint64_t i = 0; i < size; i++) {
+			changed += old_bytes[i] != new_bytes[i] ? 1 : 0;
+		}
+		std::scoped_lock lock {mutex};
+		auto& stat = reasons[reason];
+		stat.publishes++;
+		stat.unchanged_publishes += changed == 0 ? 1 : 0;
+		stat.bytes += size;
+		stat.changed_bytes += changed;
+		const auto now = std::chrono::steady_clock::now();
+		if (now - start < std::chrono::seconds(5)) {
+			return;
+		}
+		const double seconds = std::chrono::duration<double>(now - start).count();
+		for (const auto& [name, st]: reasons) {
+			LOGF("ReadbackChange: %-24.*s %7.0f publishes/s, %5.1f%% unchanged, %9.0f bytes/s, %5.1f%% "
+			     "bytes changed\n",
+			     static_cast<int>(name.size()), name.data(), static_cast<double>(st.publishes) / seconds,
+			     st.publishes ? 100.0 * static_cast<double>(st.unchanged_publishes) / static_cast<double>(st.publishes) : 0.0,
+			     static_cast<double>(st.bytes) / seconds,
+			     st.bytes ? 100.0 * static_cast<double>(st.changed_bytes) / static_cast<double>(st.bytes) : 0.0);
+		}
+		reasons.clear();
+		start = now;
+	}
+};
+ReadbackChange g_readback_change;
+
 // Writes bytes into guest memory where a precise access may have a page open.
 void PublishBacking(uint64_t vaddr, const void* data, uint64_t size) {
+	if (ReadbackChangeEnabled()) {
+		std::vector<uint8_t> old_bytes(size);
+		if (Libs::LibKernel::Memory::TryReadBacking(vaddr, old_bytes.data(), size)) {
+			g_readback_change.Add(t_readback_reason, old_bytes.data(),
+			                      static_cast<const uint8_t*>(data), size);
+		}
+	}
 	ForEachPublishSlot(vaddr, size, [](auto& seq) { seq.fetch_add(1, std::memory_order_acq_rel); });
 	Libs::LibKernel::Memory::WriteBacking(vaddr, data, size);
 	ForEachPublishSlot(vaddr, size, [](auto& seq) { seq.fetch_add(1, std::memory_order_release); });
@@ -631,11 +689,26 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, const
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
 	}
+	const auto* previous_reason = t_readback_reason;
+	t_readback_reason = GuestGpu::IsGpuThread() && std::string_view {reason} == "fault"
+	                        ? "gpu-thread-fault"
+	                        : reason;
+	struct RestoreReason {
+		const char* previous;
+		~RestoreReason() { t_readback_reason = previous; }
+	} restore_reason {previous_reason};
 	if (!GuestGpu::IsGpuThread() && OffThreadReadbacks() &&
 	    ReadMemoryOffThread(vaddr, size, is_write, reason, profile_dirty)) {
 		return;
 	}
-	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write, &profile_dirty, reason] {
+	const char* tagged_reason = t_readback_reason;
+	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write, &profile_dirty, reason,
+	                                                tagged_reason] {
+		struct Tag {
+			const char* previous;
+			~Tag() { t_readback_reason = previous; }
+		} tag {t_readback_reason};
+		t_readback_reason = tagged_reason;
 		if (is_write && !IsRegionRegistered(vaddr, size)) {
 			return;
 		}

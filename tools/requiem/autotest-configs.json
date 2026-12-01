@@ -8,47 +8,15 @@
   },
   "configs": [
     {
-      "name": "final-best",
-      "env": {
-        "KYTY_PRECISE_FAULTS": "1",
-        "KYTY_GUEST_BARRIERS": "1",
-        "KYTY_BAR_READBACK": "1",
-        "KYTY_IMAGE_POOL": "1",
-        "KYTY_OFFTHREAD_READBACK": "1"
-      }
-    },
-    {
-      "name": "final-combo",
+      "name": "change",
       "env": {
         "KYTY_PRECISE_FAULTS": "1",
         "KYTY_GUEST_BARRIERS": "1",
         "KYTY_BAR_READBACK": "1",
         "KYTY_IMAGE_POOL": "1",
         "KYTY_OFFTHREAD_READBACK": "1",
-        "KYTY_HELD_FILTER": "1",
-        "KYTY_RESOLVE_MEMO": "1"
-      }
-    },
-    {
-      "name": "final-best-2",
-      "env": {
-        "KYTY_PRECISE_FAULTS": "1",
-        "KYTY_GUEST_BARRIERS": "1",
-        "KYTY_BAR_READBACK": "1",
-        "KYTY_IMAGE_POOL": "1",
-        "KYTY_OFFTHREAD_READBACK": "1"
-      }
-    },
-    {
-      "name": "final-combo-2",
-      "env": {
-        "KYTY_PRECISE_FAULTS": "1",
-        "KYTY_GUEST_BARRIERS": "1",
-        "KYTY_BAR_READBACK": "1",
-        "KYTY_IMAGE_POOL": "1",
-        "KYTY_OFFTHREAD_READBACK": "1",
-        "KYTY_HELD_FILTER": "1",
-        "KYTY_RESOLVE_MEMO": "1"
+        "KYTY_READBACK_CHANGE": "1",
+        "KYTY_HOST_PROFILE": "1"
       }
     }
   ]
