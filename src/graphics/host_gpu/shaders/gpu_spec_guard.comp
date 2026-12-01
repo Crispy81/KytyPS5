@@ -35,7 +35,9 @@ void main() {
         return;
     }
     const Entry entry = entries[index];
+    // Every mismatch stores the same zero, so no atomic is needed; the predicates live in host
+    // memory, where PCIe atomics may not be supported.
     if (GuestWord(entry.address).value != entry.expected) {
-        atomicAnd(predicates[entry.slot], 0u);
+        predicates[entry.slot] = 0u;
     }
 }
