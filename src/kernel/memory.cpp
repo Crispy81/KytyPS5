@@ -820,6 +820,10 @@ uint64_t BackingAliasSize() {
 	return g_guest_address_space->GetBackingSize();
 }
 
+namespace {
+void NoteSpeculatedWalkerWord(Graphics::BufferCache& buffers, uint64_t vaddr);
+} // namespace
+
 bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size, const char* reason) {
 	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
 		if (!Graphics::GuestGpu::IsGpuThread()) {
