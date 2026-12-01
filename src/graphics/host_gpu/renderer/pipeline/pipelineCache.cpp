@@ -121,6 +121,18 @@ bool ReadShaderGuestMemory(void*, uint64_t address, std::span<uint32_t> values) 
 	                                                     "shader-scalar-read");
 }
 
+bool ReadShaderCodeMemory(void*, uint64_t address, std::span<uint32_t> values) {
+	// Callee code is CPU-written. A GPU-dirty mark on its pages comes from a writable binding that
+	// covers the code, so the backing holds the code without a GPU sync (KYTY_SHADER_CODE_SYNC=1
+	// restores the synchronized read).
+	static const bool sync = [] {
+		const char* value = std::getenv("KYTY_SHADER_CODE_SYNC");
+		return value != nullptr && value[0] == '1';
+	}();
+	return !sync && !values.empty() &&
+	       Libs::LibKernel::Memory::TryReadBacking(address, values.data(), values.size_bytes());
+}
+
 void DumpShader(std::span<const uint32_t> words, const std::string& name) {
 	if (!Config::GraphicsDebugDumpEnabled()) {
 		return;
@@ -300,6 +312,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	    .user_data                  = user_data,
 	    .shader_base                = params.Base(),
 	    .read_specialization_memory = ReadShaderGuestMemory,
+	    .read_code_memory           = ReadShaderCodeMemory,
 	    .image_heap                 = m_image_heap,
 	};
 	ShaderRecompiler::CompileOptions options {.wave_size = input_info.wave_size};

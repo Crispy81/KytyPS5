@@ -42,6 +42,8 @@ struct SrtRuntime {
 	uint64_t                  shader_base                = 0;
 	void*                     userdata                   = nullptr;
 	SrtMemoryReader           read_specialization_memory = nullptr;
+	// Reads callee shader code. Code is written by the CPU, so this may skip GPU synchronization.
+	SrtMemoryReader           read_code_memory = nullptr;
 	std::span<const uint32_t> workgroup_counts;
 	uint64_t                  indirect_args_address = 0;
 	ImageHeapSource*          image_heap            = nullptr;
