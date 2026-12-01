@@ -1,0 +1,41 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Speculative SRT reads: the CPU prepared a draw from guest words it read before the GPU wrote
+// them. Each entry compares one such word, now that the writers ran, with the value the CPU used;
+// any mismatch clears the draw's predicate, and conditional rendering skips the draw.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer GuestWord {
+    uint value;
+};
+
+struct Entry {
+    uint64_t address; // Device address of the guest word.
+    uint expected;
+    uint slot; // Predicate slot of the draw.
+};
+
+layout(std430, binding = 0) readonly buffer Entries {
+    Entry entries[];
+};
+
+layout(std430, binding = 1) buffer Predicates {
+    uint predicates[];
+};
+
+layout(push_constant) uniform Push {
+    uint count;
+};
+
+void main() {
+    const uint index = gl_GlobalInvocationID.x;
+    if (index >= count) {
+        return;
+    }
+    const Entry entry = entries[index];
+    if (GuestWord(entry.address).value != entry.expected) {
+        atomicAnd(predicates[entry.slot], 0u);
+    }
+}

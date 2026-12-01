@@ -22,6 +22,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/cache/specGuard.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
@@ -1235,10 +1236,17 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		buffer.EndRendering();
 		DebugFullBarrier(vk_buffer);
 	}
+	auto* spec_guard = m_context.GetBufferCache().GetSpecGuard();
+	if (spec_guard != nullptr && spec_guard->HasGuard()) {
+		spec_guard->EmitGuard(buffer, m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream));
+	}
 	buffer.BeginRendering(rendering);
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
 	auto&         occlusion_queries = m_context.GetOcclusionQueries();
 	const int32_t occlusion_query   = occlusion_queries.Begin(vk_buffer);
+	if (spec_guard != nullptr) {
+		spec_guard->BeginCondition(vk_buffer);
+	}
 	m_context.GetCommandScheduler().TraceGpuWork(
 	    mesh_task ? "mesh-task" : mesh_active ? "mesh" : draw.Name(),
 	    state.vertex_info[0].stage.module->info.shader_hash,
@@ -1256,6 +1264,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	} else {
 		vk_buffer.drawIndirect(args_buffer.first->Handle(), args_buffer.second,
 		                       emit.indirect.count, emit.indirect.stride);
+	}
+	if (spec_guard != nullptr) {
+		spec_guard->EndCondition(vk_buffer);
 	}
 	occlusion_queries.End(vk_buffer, occlusion_query);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
@@ -1302,6 +1313,9 @@ static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig&        
 }
 
 bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args) {
+	if (auto* spec_guard = m_context.GetBufferCache().GetSpecGuard(); spec_guard != nullptr) {
+		spec_guard->BeginWork();
+	}
 	KYTY_PROFILER_FUNCTION();
 	KYTY_HOST_SCOPE("draw");
 
@@ -1394,6 +1408,9 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
+	if (auto* spec_guard = m_context.GetBufferCache().GetSpecGuard(); spec_guard != nullptr) {
+		spec_guard->BeginWork();
+	}
 	KYTY_HOST_SCOPE("draw");
 	KYTY_PROFILER_FUNCTION();
 

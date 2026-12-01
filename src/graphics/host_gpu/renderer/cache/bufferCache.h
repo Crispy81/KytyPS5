@@ -16,6 +16,7 @@
 #include <atomic>
 #include <unordered_map>
 #include <future>
+#include <memory>
 #include <shared_mutex>
 #include <mutex>
 #include <span>
@@ -23,6 +24,8 @@
 #include <vector>
 
 namespace Libs::Graphics {
+
+class SpecGuard;
 
 // KYTY_WATCH_ADDR=<hex address>[,<hex size>]: log GPU writes, fills, copies and CP writes that
 // touch the range, with the guest frame, to see who writes it and in what order.
@@ -129,6 +132,10 @@ public:
 	void               UnmapZeroCopy(uint64_t vaddr, uint64_t size);
 	// GPU thread, often: opens the pages of zero-copy writes that completed.
 	void ReleaseZeroCopyWrites();
+	// KYTY_SPEC_SRT: guarded speculation of SRT walker reads (null when off).
+	[[nodiscard]] SpecGuard* GetSpecGuard() noexcept { return m_spec_guard.get(); }
+	// Reads a GPU-pending zero-copy word without waiting, when speculation allows it.
+	[[nodiscard]] bool TrySpeculateRead(uint64_t vaddr, uint32_t* value);
 	// Whether a GPU-thread read of the range must wait for the GPU (zero copy has no GPU-dirty bytes
 	// to download, only pending pages).
 	[[nodiscard]] bool NeedsGpuSync(uint64_t vaddr, uint64_t size) {
@@ -209,6 +216,7 @@ private:
 		std::shared_future<void> published;
 		std::shared_future<void> finished;
 	};
+	std::unique_ptr<SpecGuard> m_spec_guard;
 	void ReleaseZeroCopyBuffer(BufferId id);
 	void WaitZeroCopyBuffer(BufferId id);
 	std::unordered_map<uint32_t, RangeSet> m_zc_written; // Buffer slot index -> pending writes.

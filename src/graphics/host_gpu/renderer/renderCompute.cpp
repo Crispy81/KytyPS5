@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/cache/specGuard.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
@@ -388,6 +389,9 @@ static bool HasStorageWrites(const ShaderComputeInputInfo& input_info,
 void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x,
                                     uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode,
                                     bool async_compute) {
+	if (auto* spec_guard = m_context.GetBufferCache().GetSpecGuard(); spec_guard != nullptr) {
+		spec_guard->BeginWork();
+	}
 	KYTY_HOST_SCOPE("dispatch");
 	m_context.GetCommandScheduler().PopPendingOperations();
 	auto& sh_ctx = buffer.GetShaders();
@@ -501,6 +505,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	BindSharedMemory(m_context, input_info, bindings);
 	RebindBuffers(bindings);
 
+	auto* spec_guard = m_context.GetBufferCache().GetSpecGuard();
+	if (spec_guard != nullptr && spec_guard->HasGuard()) {
+		spec_guard->EmitGuard(buffer, m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream));
+	}
 	const auto vk_buffer = buffer.Handle();
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
@@ -602,7 +610,13 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			}
 		}
 	} else {
+		if (spec_guard != nullptr) {
+			spec_guard->BeginCondition(vk_buffer);
+		}
 		vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
+	}
+	if (spec_guard != nullptr) {
+		spec_guard->EndCondition(vk_buffer);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 
@@ -615,6 +629,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
                                       bool async_compute) {
+	if (auto* spec_guard = m_context.GetBufferCache().GetSpecGuard(); spec_guard != nullptr) {
+		spec_guard->BeginWork();
+	}
 	EXIT_IF(args_addr == 0 || (args_addr & 3u) != 0 ||
 	        (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0);
 	m_context.GetCommandScheduler().PopPendingOperations();
@@ -663,6 +680,10 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	    args_addr, sizeof(vk::DispatchIndirectCommand), false);
 	EXIT_IF((args_offset & 3u) != 0);
 	RebindBuffers(bindings);
+	auto* spec_guard = m_context.GetBufferCache().GetSpecGuard();
+	if (spec_guard != nullptr && spec_guard->HasGuard()) {
+		spec_guard->EmitGuard(buffer, m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream));
+	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
 	const auto vk_buffer  = buffer.Handle();
@@ -681,7 +702,13 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	m_context.GetCommandScheduler().TraceGpuWork("dispatch-indirect", program.shader_hash, mode,
 	                                             args_addr, 0, 0);
+	if (spec_guard != nullptr) {
+		spec_guard->BeginCondition(vk_buffer);
+	}
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
+	if (spec_guard != nullptr) {
+		spec_guard->EndCondition(vk_buffer);
+	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	if (!guest_sync) {
 		ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);

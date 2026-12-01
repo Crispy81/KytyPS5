@@ -1,4 +1,5 @@
 #include "kernel/memory.h"
+#include "graphics/host_gpu/renderer/cache/specGuard.h"
 
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -828,6 +829,26 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size, const char*
 		// A game thread may still be copying these bytes in (KYTY_OFFTHREAD_READBACK).
 		buffers.WaitReadbacksPublished(vaddr, size);
 		if (buffers.NeedsGpuSync(vaddr, size)) {
+			// KYTY_SPEC_SRT: an SRT walker word that held its value may be read now, guarded.
+			const bool walker = std::string_view {reason} == "gpu-thread-backing-read" &&
+			                    size == sizeof(uint32_t) && buffers.GetSpecGuard() != nullptr;
+			if (walker && buffers.TrySpeculateRead(vaddr, static_cast<uint32_t*>(data))) {
+				return true;
+			}
+			uint32_t before = 0;
+			const bool learn = walker && TryReadBacking(vaddr, &before, sizeof(before));
+			struct Learn {
+				Graphics::BufferCache& buffers;
+				uint64_t               vaddr;
+				uint32_t               before;
+				bool                   active;
+				~Learn() {
+					uint32_t after = 0;
+					if (active && TryReadBacking(vaddr, &after, sizeof(after))) {
+						buffers.GetSpecGuard()->Learn(vaddr, after == before);
+					}
+				}
+			} learn_after {buffers, vaddr, before, learn};
 			// KYTY_RELAXED_SYNC=1: SRT walker loads take the bytes already in memory and start
 			// the download, rather than waiting for the GPU to go idle.
 			static const bool relaxed = [] {

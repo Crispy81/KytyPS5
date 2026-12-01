@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/specGuard.h"
 #include "common/hostProfile.h"
 
 #include "common/alignment.h"
@@ -489,6 +490,9 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	    m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 16);
 	EXIT_IF(null_id != NULL_BUFFER_ID);
 	SetVulkanObjectNameF(m_graphics.device, GetBuffer(null_id).Handle(), "Kyty.NullBuffer");
+	if (SpecGuard::Requested() && m_graphics.external_memory_host_enabled) {
+		m_spec_guard = std::make_unique<SpecGuard>(m_graphics, m_scheduler);
+	}
 	if (!m_graphics.CanReportMemoryUsage()) {
 		return;
 	}
@@ -775,7 +779,27 @@ void BufferCache::ReleaseZeroCopyBuffer(BufferId id) {
 	m_zc_written.erase(it);
 }
 
+bool BufferCache::TrySpeculateRead(uint64_t vaddr, uint32_t* value) {
+	if (m_spec_guard == nullptr) {
+		return false;
+	}
+	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+	if (owner == nullptr || !*owner) {
+		return false;
+	}
+	const auto& buffer = m_slot_buffers[*owner];
+	if (!buffer.IsZeroCopy() || !buffer.IsInBounds(vaddr, sizeof(uint32_t)) ||
+	    !LibKernel::Memory::TryReadBacking(vaddr, value, sizeof(uint32_t))) {
+		return false;
+	}
+	return m_spec_guard->TrySpeculate(vaddr, buffer.BufferDeviceAddress() + buffer.Offset(vaddr),
+	                                  *value);
+}
+
 void BufferCache::ReleaseZeroCopyWrites() {
+	if (m_spec_guard != nullptr) {
+		m_spec_guard->Poll();
+	}
 	if (m_zc_written.empty()) {
 		return;
 	}
