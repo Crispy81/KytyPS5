@@ -935,24 +935,26 @@ bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value) {
 	auto&      entry          = memo[page % memo.size()];
 	const auto generation     = buffers.DirtyGeneration();
 	const auto map_generation = g_guest_address_space->MapGeneration();
-	if (const auto& word = SpeculatedSlot(vaddr); word.address == vaddr &&
-	    word.generation == generation && word.map_generation == map_generation) {
-		*value = *reinterpret_cast<const volatile uint32_t*>(word.host);
-		return true;
-	}
 	if (entry.page != page || entry.generation != generation ||
 	    entry.map_generation != map_generation) {
 		const auto base = page << PageBits;
 		constexpr uint64_t PageBytes = uint64_t {1} << PageBits;
-		if (!IsGpuAddressRange(base, PageBytes) || buffers.HasReadbackInflight(base, PageBytes) ||
-		    buffers.NeedsGpuSync(base, PageBytes)) {
-			return false;
+		// A page that needs the buffer path is remembered too (host zero), so its next words
+		// skip these checks.
+		const bool clean = IsGpuAddressRange(base, PageBytes) &&
+		                   !buffers.HasReadbackInflight(base, PageBytes) &&
+		                   !buffers.NeedsGpuSync(base, PageBytes);
+		entry = {page, generation, map_generation,
+		         clean ? g_guest_address_space->ContiguousAlias(base, PageBytes) : 0};
+	}
+	if (entry.host == 0) {
+		// The speculated-word table is large; look there only off the clean-page fast path.
+		if (const auto& word = SpeculatedSlot(vaddr); word.address == vaddr &&
+		    word.generation == generation && word.map_generation == map_generation) {
+			*value = *reinterpret_cast<const volatile uint32_t*>(word.host);
+			return true;
 		}
-		const auto host = g_guest_address_space->ContiguousAlias(base, PageBytes);
-		if (host == 0) {
-			return false;
-		}
-		entry = {page, generation, map_generation, host};
+		return false;
 	}
 	*value = *reinterpret_cast<const volatile uint32_t*>(entry.host + (vaddr & ((uint64_t {1} << PageBits) - 1u)));
 	return true;
