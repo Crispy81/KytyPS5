@@ -31,6 +31,14 @@ bool SpecGuard::DryRun() {
 	return dry;
 }
 
+bool SpecGuard::Unguarded() {
+	static const bool unguarded = [] {
+		const char* text = std::getenv("KYTY_SPEC_SRT");
+		return text != nullptr && std::strcmp(text, "3") == 0;
+	}();
+	return unguarded;
+}
+
 SpecGuard::SpecGuard(GraphicContext& graphics, CommandScheduler& scheduler)
     : m_graphics(graphics), m_scheduler(scheduler) {
 	m_predicates = std::make_unique<Buffer>(
@@ -80,7 +88,7 @@ bool SpecGuard::TrySpeculate(uint64_t vaddr, uint64_t device_address, uint32_t v
 		return false;
 	}
 	m_speculated++;
-	if (DryRun()) {
+	if (DryRun() || Unguarded()) {
 		return true;
 	}
 	m_entries.push_back({device_address, value, 0});

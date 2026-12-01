@@ -37,6 +37,8 @@ public:
 	// KYTY_SPEC_SRT=2: decides as usual but still waits, and counts how often a speculated value
 	// would have been wrong. No guards are recorded.
 	[[nodiscard]] static bool DryRun();
+	// KYTY_SPEC_SRT=3 (diagnostic): uses speculated values without guards.
+	[[nodiscard]] static bool Unguarded();
 	void RecordDry(bool matched) { (matched ? m_dry_hits : m_dry_misses)++; }
 
 	// The draw or dispatch about to be prepared: forgets the last one's speculation.
