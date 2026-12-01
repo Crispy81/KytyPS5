@@ -84,20 +84,7 @@ private:
 	vk::DescriptorSetLayout          m_layout          = nullptr;
 	vk::PipelineLayout               m_pipeline_layout = nullptr;
 	vk::Pipeline                     m_pipeline        = nullptr;
-	// Direct-mapped by word address: a colliding word restarts the other's stability count.
-	struct StatSlot {
-		uint64_t address = UINT64_MAX;
-		Stat     stat;
-	};
-	static constexpr size_t StatSlots = size_t {1} << 18u;
-	std::vector<StatSlot> m_stats = std::vector<StatSlot>(StatSlots);
-	Stat& StatFor(uint64_t vaddr) {
-		auto& slot = m_stats[((vaddr >> 2u) * 0x9E3779B97F4A7C15ull) >> (64u - 18u)];
-		if (slot.address != vaddr) {
-			slot = {vaddr, {}};
-		}
-		return slot.stat;
-	}
+	std::unordered_map<uint64_t, Stat> m_stats;
 	std::vector<Entry>               m_entries;
 	std::vector<uint64_t>            m_addresses;
 	std::deque<Pending>              m_pending;
