@@ -19,6 +19,17 @@
       }
     },
     {
+      "name": "dry",
+      "env": {
+        "KYTY_PRECISE_FAULTS": "1",
+        "KYTY_GUEST_BARRIERS": "1",
+        "KYTY_BAR_READBACK": "1",
+        "KYTY_IMAGE_POOL": "1",
+        "KYTY_OFFTHREAD_READBACK": "1",
+        "KYTY_SPEC_SRT": "2"
+      }
+    },
+    {
       "name": "best",
       "env": {
         "KYTY_PRECISE_FAULTS": "1",
@@ -26,17 +37,6 @@
         "KYTY_BAR_READBACK": "1",
         "KYTY_IMAGE_POOL": "1",
         "KYTY_OFFTHREAD_READBACK": "1"
-      }
-    },
-    {
-      "name": "spec-2",
-      "env": {
-        "KYTY_PRECISE_FAULTS": "1",
-        "KYTY_GUEST_BARRIERS": "1",
-        "KYTY_BAR_READBACK": "1",
-        "KYTY_IMAGE_POOL": "1",
-        "KYTY_OFFTHREAD_READBACK": "1",
-        "KYTY_SPEC_SRT": "1"
       }
     }
   ]
