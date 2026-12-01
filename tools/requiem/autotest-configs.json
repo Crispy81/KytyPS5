@@ -27,22 +27,25 @@
       }
     },
     {
-      "name": "best-2",
-      "env": {
-        "KYTY_PRECISE_FAULTS": "1",
-        "KYTY_GUEST_BARRIERS": "1",
-        "KYTY_BAR_READBACK": "1",
-        "KYTY_HOST_PROFILE": "1"
-      }
-    },
-    {
-      "name": "hot-2",
+      "name": "hot-sampler",
       "env": {
         "KYTY_PRECISE_FAULTS": "1",
         "KYTY_GUEST_BARRIERS": "1",
         "KYTY_BAR_READBACK": "1",
         "KYTY_HOST_PROFILE": "1",
-        "KYTY_HOT_SYSMEM": "1"
+        "KYTY_HOT_SYSMEM": "1",
+        "KYTY_SAMPLE_THREAD": "gpu"
+      }
+    },
+    {
+      "name": "hot-gpuprofile",
+      "env": {
+        "KYTY_PRECISE_FAULTS": "1",
+        "KYTY_GUEST_BARRIERS": "1",
+        "KYTY_BAR_READBACK": "1",
+        "KYTY_HOST_PROFILE": "1",
+        "KYTY_HOT_SYSMEM": "1",
+        "KYTY_GPU_PROFILE": "1"
       }
     }
   ]
