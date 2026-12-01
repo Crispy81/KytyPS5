@@ -19,7 +19,7 @@
       }
     },
     {
-      "name": "busy-sampler",
+      "name": "gpu-sampler",
       "env": {
         "KYTY_PRECISE_FAULTS": "1",
         "KYTY_GUEST_BARRIERS": "1",
@@ -28,7 +28,7 @@
         "KYTY_OFFTHREAD_READBACK": "1",
         "KYTY_SPEC_SRT": "3",
         "KYTY_HOST_PROFILE": "1",
-        "KYTY_SAMPLE_THREAD": "busiest"
+        "KYTY_SAMPLE_THREAD": "gpu"
       }
     }
   ]
