@@ -641,8 +641,9 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		                                  m_gpu_time_pool,
 		                                  (m_gpu_time_slot % GpuTimeSlots) * 2u + 1u);
 	}
-	if (BarReadbackEnabled()) {
-		// Device writes reach mapped VRAM reads only through a host-domain dependency.
+	if (BarReadbackEnabled() || ZeroCopyRequested()) {
+		// Device writes reach mapped VRAM and imported guest memory only through a host-domain
+		// dependency.
 		const vk::MemoryBarrier host_barrier {.srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
 		                                      .dstAccessMask = vk::AccessFlagBits::eHostRead};
 		m_command.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,

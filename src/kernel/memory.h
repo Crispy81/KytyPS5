@@ -137,6 +137,12 @@ int RemapIntoPrtMemory(uint64_t prt_vaddr, uint64_t old_vaddr, size_t size, int 
 int UnmapAmmMemory(uint64_t vaddr, size_t size);
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
+// The host address of the writable alias of a guest span backed by one contiguous run of direct
+// memory, or zero. Stays valid while the span stays mapped.
+[[nodiscard]] uint64_t ContiguousBackingAlias(uint64_t vaddr, uint64_t size);
+// The whole backing store's writable alias.
+[[nodiscard]] uint64_t BackingAliasBase();
+[[nodiscard]] uint64_t BackingAliasSize();
 bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size,
                           const char* reason = "gpu-thread-backing-read");
 // The GPU thread reads through the backing on GPU-dirty pages when no image write-back is pending.

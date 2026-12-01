@@ -36,6 +36,8 @@ enum class MemoryUsage : uint8_t {
 // KYTY_HOT_SYSMEM=1 (with KYTY_BAR_READBACK): guest buffers read back often move to CPU-cached
 // system memory, where the CPU reads them fast.
 [[nodiscard]] bool HotSysmemEnabled();
+// KYTY_ZERO_COPY=1 (needs VK_EXT_external_memory_host): guest buffers import guest memory.
+[[nodiscard]] bool ZeroCopyRequested();
 
 inline constexpr vk::BufferUsageFlags ReadFlags =
     vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eUniformBuffer |
@@ -48,9 +50,12 @@ inline constexpr vk::BufferUsageFlags AllFlags =
 class Buffer {
 public:
 	// host_cached: a guest buffer the CPU reads back often lives in CPU-cached system memory.
+	// zero_copy_alias: the host alias of the guest bytes; the buffer imports that memory, so the
+	// GPU reads and writes the guest's bytes in place (KYTY_ZERO_COPY). Falls back to a copy when
+	// the import fails.
 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
 	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size,
-	       bool host_cached = false);
+	       bool host_cached = false, uint64_t zero_copy_alias = 0);
 	~Buffer();
 	KYTY_CLASS_NO_COPY(Buffer);
 
@@ -59,6 +64,7 @@ public:
 	[[nodiscard]] std::span<uint8_t> Mapped() const noexcept { return m_mapped; }
 	[[nodiscard]] bool               IsCoherent() const noexcept { return m_coherent; }
 	[[nodiscard]] bool               IsHostCached() const noexcept { return m_host_cached; }
+	[[nodiscard]] bool               IsZeroCopy() const noexcept { return m_import_memory != nullptr; }
 	[[nodiscard]] MemoryUsage        Usage() const noexcept { return m_usage; }
 	[[nodiscard]] uint64_t           CpuAddress() const noexcept { return m_cpu_address; }
 	[[nodiscard]] vk::DeviceAddress  BufferDeviceAddress() const noexcept {
@@ -107,6 +113,9 @@ private:
 	vk::Buffer                    m_buffer     = nullptr;
 	VmaAllocation                 m_allocation = nullptr;
 	bool                          m_host_cached = false;
+	vk::DeviceMemory              m_import_memory = nullptr; // Imported guest memory (zero copy).
+
+	bool ImportGuestMemory(const vk::BufferCreateInfo& buffer_info, uint64_t alias);
 	uint64_t                      m_size;
 	bool                          m_coherent = false;
 	std::span<uint8_t>            m_mapped;

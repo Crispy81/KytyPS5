@@ -146,6 +146,26 @@ public:
 		return true;
 	}
 
+	// The writable alias of a span whose pages are all backed by one contiguous backing run, or
+	// zero. The GPU can import such a span and read and write the guest's bytes in place.
+	[[nodiscard]] uint64_t ContiguousAlias(uint64_t vaddr, uint64_t size) const {
+		if (size == 0 || UINT64_MAX - vaddr < size) {
+			return 0;
+		}
+		uint64_t alias = 0;
+		uint32_t runs  = 0;
+		bool     gap   = false;
+		ForEachRun(
+		    vaddr, size,
+		    [&](uint64_t offset, uint64_t, uint64_t) {
+			    if (runs++ == 0) {
+				    alias = reinterpret_cast<uint64_t>(m_backing_base) + offset;
+			    }
+		    },
+		    [&](uint64_t, uint64_t) { gap = true; });
+		return runs == 1 && !gap ? alias : 0;
+	}
+
 	// Needs no lock either, as the alias stays mapped. A read racing an unmap copies the backing's
 	// current bytes, or zeros for a page unmapped between the check and the copy.
 	bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) const {
@@ -541,6 +561,10 @@ public:
 
 	[[nodiscard]] bool IsBacked(uint64_t vaddr, uint64_t size) const {
 		return m_backing->IsBacked(vaddr, size);
+	}
+
+	[[nodiscard]] uint64_t ContiguousAlias(uint64_t vaddr, uint64_t size) const {
+		return m_backing->ContiguousAlias(vaddr, size);
 	}
 
 	template <bool copy_private>

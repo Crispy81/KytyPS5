@@ -87,6 +87,22 @@ void MemoryTracker::MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size) {
 	});
 }
 
+void MemoryTracker::MarkRegionGpuWritten(uint64_t vaddr, uint64_t size) {
+	Iterate<true>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+		std::scoped_lock lock(manager->lock);
+		manager->ChangeState<DirtySource::Cpu, false>(offset, bytes);
+		manager->ChangeState<DirtySource::Gpu, true>(offset, bytes);
+	});
+}
+
+void MemoryTracker::ReleaseGpuWritten(uint64_t vaddr, uint64_t size) {
+	Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+		std::scoped_lock lock(manager->lock);
+		manager->ChangeState<DirtySource::Gpu, false>(offset, bytes);
+		manager->ChangeState<DirtySource::Cpu, true>(offset, bytes);
+	});
+}
+
 void MemoryTracker::UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size) {
 	Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 		std::scoped_lock lock(manager->lock);

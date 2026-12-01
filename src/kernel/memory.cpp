@@ -807,6 +807,18 @@ bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return g_guest_address_space->TryReadBacking(vaddr, data, size);
 }
 
+uint64_t ContiguousBackingAlias(uint64_t vaddr, uint64_t size) {
+	return g_guest_address_space->ContiguousAlias(vaddr, size);
+}
+
+uint64_t BackingAliasBase() {
+	return g_guest_address_space->GetBackingBase();
+}
+
+uint64_t BackingAliasSize() {
+	return g_guest_address_space->GetBackingSize();
+}
+
 bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size, const char* reason) {
 	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
 		if (!Graphics::GuestGpu::IsGpuThread()) {
@@ -815,7 +827,7 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size, const char*
 		auto& buffers = GetGpuResources().GetBufferCache();
 		// A game thread may still be copying these bytes in (KYTY_OFFTHREAD_READBACK).
 		buffers.WaitReadbacksPublished(vaddr, size);
-		if (buffers.HasGpuDirtyBytes(vaddr, size)) {
+		if (buffers.NeedsGpuSync(vaddr, size)) {
 			// KYTY_RELAXED_SYNC=1: SRT walker loads take the bytes already in memory and start
 			// the download, rather than waiting for the GPU to go idle.
 			static const bool relaxed = [] {

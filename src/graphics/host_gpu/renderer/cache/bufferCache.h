@@ -124,6 +124,17 @@ public:
 	// Ends this thread's precise access, if one is open. False when none is.
 	[[nodiscard]] bool EndPreciseAccess();
 	[[nodiscard]] static bool PreciseFaultsEnabled();
+	// KYTY_ZERO_COPY: buffers import guest memory, so the GPU reads and writes guest bytes in place.
+	[[nodiscard]] bool ZeroCopyEnabled() const;
+	void               UnmapZeroCopy(uint64_t vaddr, uint64_t size);
+	// GPU thread, often: opens the pages of zero-copy writes that completed.
+	void ReleaseZeroCopyWrites();
+	// Whether a GPU-thread read of the range must wait for the GPU (zero copy has no GPU-dirty bytes
+	// to download, only pending pages).
+	[[nodiscard]] bool NeedsGpuSync(uint64_t vaddr, uint64_t size) {
+		return HasGpuDirtyBytes(vaddr, size) ||
+		       (ZeroCopyEnabled() && m_memory_tracker.IsRegionGpuModified(vaddr, size));
+	}
 	// Waits until off-thread readbacks over the range have written their bytes to guest memory.
 	void WaitReadbacksPublished(uint64_t vaddr, uint64_t size) { WaitInflightPublished(vaddr, size); }
 	void               RunGarbageCollector();
@@ -198,6 +209,10 @@ private:
 		std::shared_future<void> published;
 		std::shared_future<void> finished;
 	};
+	void ReleaseZeroCopyBuffer(BufferId id);
+	void WaitZeroCopyBuffer(BufferId id);
+	std::unordered_map<uint32_t, RangeSet> m_zc_written; // Buffer slot index -> pending writes.
+	uint64_t                               m_zc_known_tick = 0;
 	std::mutex            m_inflight_mutex;
 	std::vector<Inflight> m_inflight;
 	// Held shared while a game thread copies out of a buffer's mapping; erasing a buffer takes it.

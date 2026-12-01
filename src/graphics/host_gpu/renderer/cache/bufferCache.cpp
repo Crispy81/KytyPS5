@@ -302,6 +302,10 @@ void BufferCache::TouchBuffer(const Buffer& buffer) {
 }
 
 void BufferCache::DeleteBuffer(BufferId id) {
+	if (m_zc_written.contains(id.index)) {
+		// Its pending pages open once its writes complete.
+		WaitZeroCopyBuffer(id);
+	}
 	Unregister(id);
 	if (m_scheduler.Active()) {
 		m_scheduler.DeferOperation([this, id] {
@@ -716,6 +720,17 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, const
 		WaitInflightPublished(vaddr, size);
 		const auto buffer_id = FindBuffer(vaddr, size);
 		auto&      buffer    = m_slot_buffers[buffer_id];
+		if (buffer.IsZeroCopy()) {
+			if (IsRegionGpuModified(vaddr, size)) {
+				profile_dirty = true;
+				WaitZeroCopyBuffer(buffer_id);
+			}
+			if (is_write) {
+				m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
+				QueueBdaSync(vaddr, size);
+			}
+			return;
+		}
 		if (IsRegionGpuModified(vaddr, size)) {
 			profile_dirty = true;
 			if (HotSysmemEnabled() && !buffer.IsHostCached() && buffer.readbacks++ == 0) {
@@ -740,6 +755,80 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, const
 			QueueBdaSync(vaddr, size);
 		}
 	});
+}
+
+bool BufferCache::ZeroCopyEnabled() const {
+	return ZeroCopyRequested() && m_graphics.external_memory_host_enabled;
+}
+
+// Zero copy: written ranges per buffer, released (opened to the CPU) once the buffer's writes
+// complete. Nothing is copied either way: the GPU wrote the guest's bytes.
+void BufferCache::ReleaseZeroCopyBuffer(BufferId id) {
+	const auto it = m_zc_written.find(id.index);
+	if (it == m_zc_written.end()) {
+		return;
+	}
+	it->second.ForEach([&](uint64_t begin, uint64_t end) {
+		m_memory_tracker.ReleaseGpuWritten(begin, end - begin);
+		QueueBdaSync(begin, end - begin);
+	});
+	m_zc_written.erase(it);
+}
+
+void BufferCache::ReleaseZeroCopyWrites() {
+	if (m_zc_written.empty()) {
+		return;
+	}
+	const auto known = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+	if (known == m_zc_known_tick) {
+		return;
+	}
+	m_zc_known_tick = known;
+	KYTY_HOST_SCOPE("zc.release");
+	std::vector<uint32_t> done;
+	for (const auto& [index, ranges]: m_zc_written) {
+		(void)ranges;
+		const auto* buffer = m_slot_buffers.try_get(BufferId {index});
+		if (buffer == nullptr || buffer->is_deleted ||
+		    (!buffer->write_pending && buffer->gpu_write_tick <= known)) {
+			done.push_back(index);
+		}
+	}
+	for (const auto index: done) {
+		ReleaseZeroCopyBuffer(BufferId {index});
+	}
+}
+
+// A guest access to a zero-copy buffer's pending write: waits for the GPU, then opens the pages.
+void BufferCache::WaitZeroCopyBuffer(BufferId id) {
+	const auto& buffer = m_slot_buffers[id];
+	const auto  tick   = buffer.write_pending ? m_scheduler.CurrentTick() : buffer.gpu_write_tick;
+	if (tick != 0 && !m_scheduler.IsFree(tick)) {
+		KYTY_HOST_SCOPE("zc.wait");
+		m_scheduler.Wait(tick);
+	}
+	ReleaseZeroCopyBuffer(id);
+}
+
+// Unmapped guest memory takes its zero-copy buffers with it: they would keep the old pages.
+void BufferCache::UnmapZeroCopy(uint64_t vaddr, uint64_t size) {
+	if (!ZeroCopyEnabled()) {
+		return;
+	}
+	std::vector<BufferId> doomed;
+	auto it = m_buffers.upper_bound(vaddr);
+	if (it != m_buffers.begin()) {
+		--it;
+	}
+	for (; it != m_buffers.end() && it->first < vaddr + size; ++it) {
+		const auto& buffer = m_slot_buffers[it->second];
+		if (buffer.IsZeroCopy() && buffer.CpuAddress() + buffer.Size() > vaddr) {
+			doomed.push_back(it->second);
+		}
+	}
+	for (const auto id: doomed) {
+		DeleteBuffer(id);
+	}
 }
 
 bool BufferCache::OffThreadReadbacks() {
@@ -833,7 +922,7 @@ bool BufferCache::ReadMemoryOffThread(uint64_t vaddr, uint64_t size, bool is_wri
 			}
 			const auto buffer_id = FindBuffer(vaddr, size);
 			auto&      buffer    = m_slot_buffers[buffer_id];
-			if (buffer.Mapped().empty() || !buffer.IsCoherent()) {
+			if (buffer.IsZeroCopy() || buffer.Mapped().empty() || !buffer.IsCoherent()) {
 				plan.fallback = true;
 				return;
 			}
@@ -1025,8 +1114,21 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 	if (accumulate_stream_score) {
 		new_buffer.IncreaseStreamScore(overlap.StreamScore() + 1);
 	}
-	new_buffer.CopyFrom(m_scheduler.Current(), overlap, 0,
-	                    overlap.CpuAddress() - new_buffer.CpuAddress(), overlap.Size());
+	if (!new_buffer.IsZeroCopy() || !overlap.IsZeroCopy()) {
+		new_buffer.CopyFrom(m_scheduler.Current(), overlap, 0,
+		                    overlap.CpuAddress() - new_buffer.CpuAddress(), overlap.Size());
+	} else {
+		// The old buffer's pending writes land in the same guest bytes.
+		new_buffer.gpu_write_tick = std::max(new_buffer.gpu_write_tick, overlap.gpu_write_tick);
+		if (overlap.write_pending) {
+			new_buffer.gpu_write_tick = m_scheduler.CurrentTick();
+		}
+		if (const auto it = m_zc_written.find(overlap_id.index); it != m_zc_written.end()) {
+			auto& target = m_zc_written[new_id.index];
+			it->second.ForEach([&](uint64_t begin, uint64_t end) { target.Add(begin, end - begin); });
+			m_zc_written.erase(overlap_id.index);
+		}
+	}
 	DeleteBuffer(overlap_id);
 }
 
@@ -1043,10 +1145,21 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 		host_cached = m_slot_buffers[it->second].IsHostCached();
 	}
 	host_cached = host_cached && overlap.end - overlap.begin <= HotSysmemMaxSize;
+	uint64_t zero_copy_alias = 0;
+	if (ZeroCopyEnabled()) {
+		bool joins_copies = false;
+		for (auto it = overlap.first; it != overlap.last; ++it) {
+			joins_copies |= !m_slot_buffers[it->second].IsZeroCopy();
+		}
+		if (!joins_copies) {
+			zero_copy_alias = LibKernel::Memory::ContiguousBackingAlias(overlap.begin,
+			                                                            overlap.end - overlap.begin);
+		}
+	}
 	const auto id = m_slot_buffers.insert(
 	    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, overlap.begin,
 	    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, overlap.end - overlap.begin,
-	    host_cached);
+	    host_cached && zero_copy_alias == 0, zero_copy_alias);
 	auto& buffer = m_slot_buffers[id];
 	// Joining copies the old buffers' GPU-written bytes in this tick.
 	buffer.gpu_write_tick = m_scheduler.CurrentTick();
@@ -1063,6 +1176,9 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                     bool is_texel_buffer) {
+	if (buffer.IsZeroCopy()) {
+		return false;
+	}
 	KYTY_HOST_SCOPE("buf.synchronize");
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size = 0;
@@ -1145,7 +1261,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
 	ApplyCpuPatches();
 
-	if (!is_written && size <= CACHING_PAGESIZE &&
+	if (!ZeroCopyEnabled() && !is_written && size <= CACHING_PAGESIZE &&
 	    !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
 	    m_memory_tracker.IsRegionCpuModified(vaddr, size) &&
 	    // A CPU-dirty buffer page does not rule out a newer GPU image alias.
@@ -1192,7 +1308,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			entry.count++;
 			entry.tick = m_scheduler.CurrentTick();
 		}
-		{
+		if (buffer.IsZeroCopy()) {
+			m_memory_tracker.MarkRegionGpuWritten(vaddr, size);
+			m_zc_written[id.index].Add(vaddr, size);
+		} else {
 			std::unique_lock modified_lock(m_gpu_modified_mutex);
 			m_gpu_modified_ranges.Add(vaddr, size);
 		}
@@ -1405,6 +1524,9 @@ void BufferCache::RunGarbageCollector() {
 		if (dirty && !aggressive) {
 			return false;
 		}
+		if (dirty && buffer.IsZeroCopy()) {
+			return false;
+		}
 		if (dirty) {
 			EXIT_NOT_IMPLEMENTED(!DownloadBufferMemory<true>(buffer, buffer.CpuAddress(), buffer.Size()));
 			dirty_buffers.push_back(id);
@@ -1475,7 +1597,7 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 				auto&      buffer = m_slot_buffers[it->second];
 				const auto first  = std::max(buffer.CpuAddress(), start);
 				const auto last   = std::min(buffer.CpuAddress() + buffer.Size(), finish);
-				if (first < last) {
+				if (first < last && !buffer.IsZeroCopy()) {
 					// Reads follow every range's protection; a write in between re-queues its page.
 					m_memory_tracker.ForEachUploadRange(
 					    first, last - first, false,
@@ -1564,7 +1686,8 @@ bool BufferCache::PreciseFaultsEnabled() {
 
 bool BufferCache::BeginPreciseAccess(uint64_t fault_vaddr, bool is_write, uint32_t store_width) {
 	auto& state = t_precise_access;
-	if (state.active || !PreciseFaultsEnabled()) {
+	// Zero-copy pages have no GPU-written bytes on record, only pending pages: every access waits.
+	if (state.active || !PreciseFaultsEnabled() || ZeroCopyEnabled()) {
 		return false;
 	}
 	const auto page = Common::AlignDown(fault_vaddr, TRACKER_PAGE_SIZE);
