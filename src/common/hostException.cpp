@@ -92,10 +92,19 @@ bool SetGuestSignalDispatchBlocked(bool blocked) {
 
 #endif
 
+static thread_local bool t_bypass_handler = false;
+
+void BypassHandlerOnThisThread() {
+	t_bypass_handler = true;
+}
+
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 
 static LONG WINAPI ExceptionFilter(PEXCEPTION_POINTERS exception) noexcept {
 	auto* exception_record = exception->ExceptionRecord;
+	if (t_bypass_handler) {
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
 
 	if (exception_record->ExceptionCode == 0x406D1388) {
 		// 0x406D1388 only names the thread for an attached debugger.

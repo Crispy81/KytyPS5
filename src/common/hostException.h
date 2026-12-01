@@ -44,6 +44,10 @@ bool InstallHandler(Handler handler);
 // unsupported.
 bool RequestSingleStep(void* native_context);
 
+// The calling thread's faults skip the emulator's handler (a profiler thread that guards its own
+// reads must never trigger guest-memory handling).
+void BypassHandlerOnThisThread();
+
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 bool InitializeThreadSignalStack();
 // The host signal that delivers guest signals. Fault handling blocks it, so a guest handler runs

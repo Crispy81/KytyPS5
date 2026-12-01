@@ -1,6 +1,7 @@
 #include "common/threadSampler.h"
 
 #include "common/common.h"
+#include "common/hostException.h"
 #include "common/logging/log.h"
 
 #include <cstdlib>
@@ -71,6 +72,16 @@ void Walk(CONTEXT context, const StackBounds& stack, Sample& sample) {
 	}
 }
 
+// A frame without valid unwind data can send the walk through bad memory; that sample ends
+// there instead of taking the process down.
+void SafeWalk(const CONTEXT& context, const StackBounds& stack, Sample& sample) {
+	__try {
+		Walk(context, stack, sample);
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		// Keep the frames gathered so far.
+	}
+}
+
 std::string ModuleName(uint64_t address) {
 	HMODULE module = nullptr;
 	if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
@@ -85,6 +96,7 @@ std::string ModuleName(uint64_t address) {
 }
 
 void Run(HANDLE thread, StackBounds stack, std::string name) {
+	::Common::HostException::BypassHandlerOnThisThread();
 	const auto base = reinterpret_cast<uint64_t>(GetModuleHandleA(nullptr));
 	const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
 	const auto* nt  = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
@@ -114,7 +126,7 @@ void Run(HANDLE thread, StackBounds stack, std::string name) {
 		context.ContextFlags = CONTEXT_FULL;
 		const bool ok        = GetThreadContext(thread, &context) != 0;
 		if (ok) {
-			Walk(context, stack, sample);
+			SafeWalk(context, stack, sample);
 		}
 		ResumeThread(thread);
 		if (!ok || sample.count == 0) {
