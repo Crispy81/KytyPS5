@@ -2,6 +2,7 @@
 
 #include "graphics/host_gpu/renderer/renderContext.h"
 
+#include <algorithm>
 #include <cstring>
 #include <type_traits>
 
@@ -22,13 +23,48 @@ ResolveStamp ResolveCache::Stamp(const ImageInfo& info, size_t candidates, Image
 		return {};
 	}
 	const auto kind = info.metadata.kind;
-	return {m_epoch, m_context.GetBufferCache().DrawWindow(),
+	return {m_epoch,
+	        m_context.GetBufferCache().DrawWindow(),
 	        m_context.GetCommandScheduler().CurrentTick(),
-	        kind == ImageMetadataKind::Dcc || kind == ImageMetadataKind::Cmask};
+	        kind == ImageMetadataKind::Dcc || kind == ImageMetadataKind::Cmask,
+	        info.data.address,
+	        info.data.size,
+	        RangeGen(info.data.address, info.data.size)};
+}
+
+namespace {
+constexpr uint64_t RangeBlockBits = 20; // 1 MiB
+} // namespace
+
+uint32_t ResolveCache::RangeGen(uint64_t address, uint64_t size) const noexcept {
+	if (size == 0) {
+		return 0;
+	}
+	const auto first  = address >> RangeBlockBits;
+	const auto blocks = std::min<uint64_t>(((address + size - 1) >> RangeBlockBits) - first + 1,
+	                                       RangeSlots); // Consecutive blocks take distinct slots.
+	uint32_t   sum    = 0;
+	for (uint64_t i = 0; i < blocks; i++) {
+		sum += m_range_gens.at((first + i) % RangeSlots);
+	}
+	return sum;
+}
+
+void ResolveCache::InvalidateBlocks(uint64_t address, uint64_t size) noexcept {
+	if (size == 0) {
+		m_epoch++;
+		return;
+	}
+	const auto first  = address >> RangeBlockBits;
+	const auto blocks = std::min<uint64_t>(((address + size - 1) >> RangeBlockBits) - first + 1,
+	                                       RangeSlots);
+	for (uint64_t i = 0; i < blocks; i++) {
+		m_range_gens.at((first + i) % RangeSlots)++;
+	}
 }
 
 bool ResolveCache::Reuse(ImageId id, const ResolveStamp& stamp) {
-	if (stamp.epoch != m_epoch ||
+	if (stamp.epoch != m_epoch || RangeGen(stamp.range_address, stamp.range_size) != stamp.range_gen ||
 	    (stamp.clear_keys && (stamp.window != m_context.GetBufferCache().DrawWindow() ||
 	                          stamp.tick != m_context.GetCommandScheduler().CurrentTick()))) {
 		return false;

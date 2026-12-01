@@ -23,6 +23,7 @@
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/resolveCache.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
@@ -31,6 +32,7 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <xxhash.h>
 #include <atomic>
 #include <bit>
 #include <fmt/format.h>
@@ -472,8 +474,55 @@ static bool ResolveTextureMipView(ImageInfo& info, uint32_t physical_levels, boo
 	return false;
 }
 
+// The resource fields a resolve reads; where in the shader it is used does not matter.
+static uint64_t TextureMemoKey(const ShaderRecompiler::IR::ImageResource&   resource,
+                               const ShaderRecompiler::IR::DescriptorValue& value) {
+	const uint32_t fields[] = {
+	    static_cast<uint32_t>(resource.resource_class), static_cast<uint32_t>(resource.numeric_class),
+	    static_cast<uint32_t>(resource.dimension),      static_cast<uint32_t>(resource.mip_mode),
+	    resource.mip_count,                             static_cast<uint32_t>(resource.conversion_format),
+	    resource.shader_swizzle,                        static_cast<uint32_t>(resource.srgb_decode),
+	    static_cast<uint32_t>(resource.read) | static_cast<uint32_t>(resource.written) << 1u |
+	        static_cast<uint32_t>(resource.atomic) << 2u | static_cast<uint32_t>(resource.atomic64) << 3u |
+	        static_cast<uint32_t>(resource.unfiltered_access_only) << 4u |
+	        static_cast<uint32_t>(resource.sample_access_only) << 5u |
+	        static_cast<uint32_t>(resource.depth_compare) << 6u |
+	        static_cast<uint32_t>(resource.skip_degamma) << 7u | static_cast<uint32_t>(resource.cube) << 8u |
+	        static_cast<uint32_t>(resource.r128) << 9u,
+	    value.dword_count};
+	return XXH3_64bits_withSeed(value.dwords.data(), sizeof(value.dwords),
+	                            XXH3_64bits(fields, sizeof(fields)));
+}
+
 TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
                                               const ShaderRecompiler::IR::DescriptorValue& value) {
+	const bool memo = ResolveMemoEnabled() && !m_lod_stats && !resource.heap &&
+	                  resource.indirect_root == ShaderRecompiler::IR::ImageResource::NoIndirectImage;
+	if (!memo) {
+		return ResolveTextureUncached(resource, value);
+	}
+	const auto key = TextureMemoKey(resource, value);
+	if (const auto it = m_texture_memo.find(key); it != m_texture_memo.end()) {
+		const auto& entry = it->second;
+		if (entry.value == value && entry.binding.image_id &&
+		    m_context.GetResolveCache().Reuse(entry.binding.image_id, entry.binding.desc.stamp)) {
+			KYTY_HOST_SCOPE("desc.resolve-texture-hit");
+			return {entry.binding.image_id, nullptr, entry.binding.desc, entry.binding.layout, {}};
+		}
+	}
+	auto binding = ResolveTextureUncached(resource, value);
+	if (binding.image_id && binding.desc.stamp.epoch != 0) {
+		if (m_texture_memo.size() >= 16384) {
+			m_texture_memo.clear();
+		}
+		m_texture_memo[key] = {value, {binding.image_id, nullptr, binding.desc, binding.layout, {}}};
+	}
+	return binding;
+}
+
+TextureBinding RenderExecutor::ResolveTextureUncached(
+    const ShaderRecompiler::IR::ImageResource& resource,
+    const ShaderRecompiler::IR::DescriptorValue& value) {
 	KYTY_HOST_SCOPE("desc.resolve-texture");
 	if (resource.atomic64 && !m_context.GetGraphics().shader_image_int64_atomics_enabled) {
 		EXIT("64-bit image atomics require shaderImageInt64Atomics\n");
