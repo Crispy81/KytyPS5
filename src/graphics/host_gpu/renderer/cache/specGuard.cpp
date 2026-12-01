@@ -108,7 +108,7 @@ SpecGuard::~SpecGuard() {
 }
 
 bool SpecGuard::TrySpeculate(uint64_t vaddr, uint64_t device_address, uint32_t value) {
-	auto& stat = m_stats[vaddr];
+	auto& stat = StatFor(vaddr);
 	if (stat.stable < StableNeeded || m_scheduler.CurrentTick() < stat.banned_until ||
 	    m_entries.size() >= 4096) {
 		return false;
@@ -123,10 +123,7 @@ bool SpecGuard::TrySpeculate(uint64_t vaddr, uint64_t device_address, uint32_t v
 }
 
 void SpecGuard::Learn(uint64_t vaddr, bool unchanged) {
-	if (m_stats.size() > (1u << 20u)) {
-		m_stats.clear();
-	}
-	auto& stat  = m_stats[vaddr];
+	auto& stat  = StatFor(vaddr);
 	stat.stable = unchanged ? stat.stable + 1 : 0;
 }
 
@@ -221,7 +218,7 @@ void SpecGuard::Poll() {
 			m_skips++;
 			const auto until = m_scheduler.CurrentTick() + BanTicks;
 			for (const auto address: pending.addresses) {
-				auto& stat        = m_stats[address];
+				auto& stat        = StatFor(address);
 				stat.stable       = 0;
 				stat.banned_until = until;
 			}
