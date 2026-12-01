@@ -15,6 +15,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/presentation/cheatsOverlay.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/renderDoc.h"
 #include "graphics/presentation/systemOverlay.h"
@@ -484,7 +485,20 @@ void WindowContext::ProcessEvent(double time_s) {
 	auto* event = &game.event;
 	if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {
 		const bool pressed = event->type == SDL_EVENT_KEY_DOWN && event->key.repeat == 0;
+		// The cheat panel's keys stay out of the game while it shows.
+		if (CheatsPanelVisible() && event->key.key != SDLK_F3) {
+			if (pressed ? CheatsPanelKey(static_cast<int32_t>(event->key.key))
+			            : (event->key.key >= SDLK_0 && event->key.key <= SDLK_9) ||
+			                  event->key.key == SDLK_PAGEUP || event->key.key == SDLK_PAGEDOWN) {
+				return;
+			}
+		}
 		switch (event->key.key) {
+			case SDLK_F3:
+				if (pressed) {
+					ToggleCheatsPanel();
+				}
+				return;
 			case SDLK_F7:
 				if (pressed) {
 					HostInputToggleMouseToJoystick();

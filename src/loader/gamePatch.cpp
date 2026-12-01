@@ -8,13 +8,25 @@
 #include "loader/runtimeLinker.h"
 #include "loader/systemContent.h"
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h> // IWYU pragma: keep
+#endif
+
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -29,21 +41,41 @@ struct Write {
 	uint64_t             target_address = 0;
 	std::vector<uint8_t> off;
 	std::vector<uint8_t> on;
+
+	bool operator==(const Write& other) const {
+		return source_address == other.source_address && off == other.off && on == other.on;
+	}
+};
+
+// One cheat. Writes inside the matched module switch between their off and on bytes; writes
+// outside it fill code caves, which stay in place while the cheat is off.
+struct Mod {
+	std::string        name;
+	bool               enabled = false;
+	bool               usable  = true; // False when its bytes no longer match the game.
+	std::vector<Write> writes;
 };
 
 struct Plan {
-	std::string              title_id;
-	std::string              version;
-	std::string              process;
-	std::vector<Write>       writes;
-	std::vector<std::string> mod_names;
-	std::vector<uint64_t>    cave_pages;
+	std::string           title_id;
+	std::string           version;
+	std::string           process;
+	std::vector<Mod>      mods;
+	std::vector<uint64_t> cave_pages;
 };
 
 using Json = nlohmann::json;
 
-std::unique_ptr<Plan> g_pending_plan;
-std::vector<uint64_t> g_applied_cave_pages;
+// Guards everything below; the game, the cheat-file watcher and the overlay all reach it.
+std::mutex                      g_mutex;
+std::unique_ptr<Plan>           g_pending_plan;
+std::unique_ptr<Plan>           g_active_plan; // Matched and applied.
+const Program*                  g_program     = nullptr;
+uint64_t                        g_source_base = 0;
+std::filesystem::path           g_plan_path;
+std::filesystem::file_time_type g_plan_time {};
+std::atomic<uint64_t>           g_revision {0};
+std::atomic<bool>               g_watching {false};
 
 bool Fail(std::string* error, std::string message) {
 	*error = std::move(message);
@@ -62,6 +94,7 @@ bool ParseBytes(const std::string& text, std::vector<uint8_t>* bytes) {
 	return true;
 }
 
+// Every cheat in the file, enabled or not, so any of them can be switched on in game.
 bool LoadPlan(const std::filesystem::path& path, Plan* plan, std::string* error) {
 	std::ifstream file(path, std::ios::binary);
 	if (!file) {
@@ -73,26 +106,30 @@ bool LoadPlan(const std::filesystem::path& path, Plan* plan, std::string* error)
 	    !root.contains("process") || !root.contains("mods")) {
 		return Fail(error, "expected a GoldHEN-style mods JSON file");
 	}
-	plan->title_id = root["id"].get<std::string>();
-	plan->version  = root["version"].get<std::string>();
-	plan->process  = root["process"].get<std::string>();
+	try {
+		plan->title_id = root["id"].get<std::string>();
+		plan->version  = root["version"].get<std::string>();
+		plan->process  = root["process"].get<std::string>();
 
-	for (const auto& mod: root["mods"]) {
-		if (!mod.value("enabled", true)) {
-			continue;
-		}
-		const auto name = mod["name"].get<std::string>();
-		plan->mod_names.push_back(name);
-		for (const auto& entry: mod["memory"]) {
-			Write write;
-			write.source_address = std::stoull(entry["offset"].get<std::string>(), nullptr, 16);
-			if (!ParseBytes(entry["off"].get<std::string>(), &write.off) ||
-			    !ParseBytes(entry["on"].get<std::string>(), &write.on) ||
-			    write.off.size() != write.on.size()) {
-				return Fail(error, "invalid mod memory bytes");
+		for (const auto& entry: root["mods"]) {
+			Mod mod;
+			mod.name    = entry["name"].get<std::string>();
+			mod.enabled = entry.value("enabled", true);
+			for (const auto& memory: entry["memory"]) {
+				Write write;
+				write.source_address =
+				    std::stoull(memory["offset"].get<std::string>(), nullptr, 16);
+				if (!ParseBytes(memory["off"].get<std::string>(), &write.off) ||
+				    !ParseBytes(memory["on"].get<std::string>(), &write.on) ||
+				    write.off.size() != write.on.size()) {
+					return Fail(error, "invalid mod memory bytes in " + mod.name);
+				}
+				mod.writes.push_back(std::move(write));
 			}
-			plan->writes.push_back(std::move(write));
+			plan->mods.push_back(std::move(mod));
 		}
+	} catch (const std::exception& e) {
+		return Fail(error, std::string("invalid cheat file: ") + e.what());
 	}
 	return true;
 }
@@ -112,13 +149,11 @@ bool ValidateGame(const Plan& plan, const Program* main_program, std::string* er
 	return true;
 }
 
-void Translate(const Program& program, uint64_t source_base, uint64_t source_address,
-               uint64_t* target_address) {
+uint64_t Translate(const Program& program, uint64_t source_base, uint64_t source_address) {
 	if (source_address >= source_base) {
-		*target_address = program.base_vaddr + source_address - source_base;
-		return;
+		return program.base_vaddr + source_address - source_base;
 	}
-	*target_address = program.base_vaddr - (source_base - source_address);
+	return program.base_vaddr - (source_base - source_address);
 }
 
 bool IsInsideProgram(const Program& program, uint64_t address, size_t size) {
@@ -130,13 +165,27 @@ bool IsZero(const std::vector<uint8_t>& bytes) {
 	return std::all_of(bytes.begin(), bytes.end(), [](uint8_t byte) { return byte == 0; });
 }
 
+bool Equals(uint64_t address, const std::vector<uint8_t>& bytes) {
+	return std::memcmp(reinterpret_cast<const void*>(address), bytes.data(), bytes.size()) == 0;
+}
+
+// Places a cheat's writes; false when one of its in-module writes does not find its off bytes.
+bool TranslateMod(Mod* mod, const Program& program, uint64_t source_base) {
+	for (auto& write: mod->writes) {
+		write.target_address = Translate(program, source_base, write.source_address);
+		if (!IsZero(write.off) && (!IsInsideProgram(program, write.target_address, write.off.size()) ||
+		                           !Equals(write.target_address, write.off))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// Enabled cheats must all match the module; a disabled one that does not is kept unusable.
 bool TranslateAndValidate(Plan* plan, const Program& program, uint64_t source_base) {
-	for (auto& write: plan->writes) {
-		Translate(program, source_base, write.source_address, &write.target_address);
-		if (!IsZero(write.off) &&
-		    (!IsInsideProgram(program, write.target_address, write.off.size()) ||
-		     std::memcmp(reinterpret_cast<const void*>(write.target_address), write.off.data(),
-		                 write.off.size()) != 0)) {
+	for (auto& mod: plan->mods) {
+		mod.usable = TranslateMod(&mod, program, source_base);
+		if (mod.enabled && !mod.usable) {
 			return false;
 		}
 	}
@@ -144,9 +193,21 @@ bool TranslateAndValidate(Plan* plan, const Program& program, uint64_t source_ba
 }
 
 bool Matches(Plan* plan, const Program& program, uint64_t* source_base) {
-	const auto anchor = std::find_if(plan->writes.begin(), plan->writes.end(),
-	                                 [](const Write& write) { return !IsZero(write.off); });
-	if (anchor == plan->writes.end() || program.mapped_size < anchor->off.size()) {
+	// The anchor comes from an enabled cheat when there is one, as only those must match.
+	const Write* anchor = nullptr;
+	for (int pass = 0; pass < 2 && anchor == nullptr; pass++) {
+		for (const auto& mod: plan->mods) {
+			if (pass == 0 && !mod.enabled) {
+				continue;
+			}
+			for (const auto& write: mod.writes) {
+				if (anchor == nullptr && !IsZero(write.off)) {
+					anchor = &write;
+				}
+			}
+		}
+	}
+	if (anchor == nullptr || program.mapped_size < anchor->off.size()) {
 		return false;
 	}
 
@@ -161,7 +222,7 @@ bool Matches(Plan* plan, const Program& program, uint64_t* source_base) {
 
 		const auto* begin = reinterpret_cast<const uint8_t*>(program.base_vaddr + segment.p_vaddr);
 		const auto* end   = begin + segment.p_filesz;
-		for (auto* current = begin; current < end;) {
+		for (const auto* current = begin; current < end;) {
 			const auto* found = std::search(current, end, anchor->off.begin(), anchor->off.end());
 			if (found == end) {
 				break;
@@ -186,61 +247,209 @@ void ReleaseCaves(std::vector<uint64_t>* cave_pages) {
 	cave_pages->clear();
 }
 
-bool AllocateCave(Plan* plan, const Program& program, std::string* error) {
-	std::vector<uint64_t> pages;
-	for (const auto& write: plan->writes) {
+// Allocates the cave pages a cheat writes outside the module, keeping pages already held.
+bool AllocateCaves(const Mod& mod, const Program& program, std::vector<uint64_t>* cave_pages,
+                   std::string* error) {
+	for (const auto& write: mod.writes) {
 		if (IsInsideProgram(program, write.target_address, write.off.size())) {
 			continue;
 		}
 		if (!IsZero(write.off)) {
 			return Fail(error, "non-zero write is outside the matched module");
 		}
-
 		const auto write_end = write.target_address + write.off.size();
 		for (auto page = write.target_address & ~(kPageSize - 1); page < write_end;
 		     page += kPageSize) {
-			if (std::find(pages.begin(), pages.end(), page) == pages.end()) {
-				pages.push_back(page);
+			if (std::find(cave_pages->begin(), cave_pages->end(), page) != cave_pages->end()) {
+				continue;
 			}
-		}
-	}
-
-	for (const auto page: pages) {
-		const auto allocated = Libs::LibKernel::Memory::AllocateRuntimeMemory(
-		    page, kPageSize, Common::VirtualMemory::Mode::ExecuteReadWrite, "game_cheat_code_cave",
-		    true);
-		if (allocated != page) {
-			if (allocated != 0) {
-				Libs::LibKernel::Memory::FreeGuestMemory(allocated, kPageSize);
+			const auto allocated = Libs::LibKernel::Memory::AllocateRuntimeMemory(
+			    page, kPageSize, Common::VirtualMemory::Mode::ExecuteReadWrite,
+			    "game_cheat_code_cave", true);
+			if (allocated != page) {
+				if (allocated != 0) {
+					Libs::LibKernel::Memory::FreeGuestMemory(allocated, kPageSize);
+				}
+				return Fail(error, "could not allocate code-cave page");
 			}
-			ReleaseCaves(&plan->cave_pages);
-			return Fail(error, "could not allocate code-cave page");
+			cave_pages->push_back(page);
 		}
-		plan->cave_pages.push_back(page);
 	}
 	return true;
 }
 
-bool ApplyWrites(Plan* plan, const Program& program, std::string* error) {
-	if (!AllocateCave(plan, program, error)) {
+// Writes into the running game: code pages are read-only, so each write opens its pages for
+// the copy and restores their protection after it.
+bool WriteGuest(uint64_t address, const std::vector<uint8_t>& bytes) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	DWORD old = 0;
+	if (VirtualProtect(reinterpret_cast<void*>(address), bytes.size(), PAGE_EXECUTE_READWRITE,
+	                   &old) == 0) {
 		return false;
 	}
+	std::memcpy(reinterpret_cast<void*>(address), bytes.data(), bytes.size());
+	DWORD ignored = 0;
+	VirtualProtect(reinterpret_cast<void*>(address), bytes.size(), old, &ignored);
+#else
+	if (!Common::VirtualMemory::Protect(address & ~(kPageSize - 1),
+	                                    ((address + bytes.size() + kPageSize - 1) & ~(kPageSize - 1)) -
+	                                        (address & ~(kPageSize - 1)),
+	                                    Common::VirtualMemory::Mode::ExecuteReadWrite)) {
+		return false;
+	}
+	std::memcpy(reinterpret_cast<void*>(address), bytes.data(), bytes.size());
+#endif
+	return Common::VirtualMemory::FlushInstructionCache(address, bytes.size());
+}
 
-	for (int external = 1; external >= 0; external--) {
-		for (const auto& write: plan->writes) {
-			if (static_cast<int>(
-			        !IsInsideProgram(program, write.target_address, write.on.size())) != external) {
-				continue;
-			}
-			std::memcpy(reinterpret_cast<void*>(write.target_address), write.on.data(),
-			            write.on.size());
-			if (!Common::VirtualMemory::FlushInstructionCache(write.target_address,
-			                                                  write.on.size())) {
-				return Fail(error, "could not finalize cheat write");
-			}
+bool WriteCaves(const Mod& mod, const Program& program) {
+	for (const auto& write: mod.writes) {
+		if (!IsInsideProgram(program, write.target_address, write.on.size()) &&
+		    !WriteGuest(write.target_address, write.on)) {
+			return false;
 		}
 	}
 	return true;
+}
+
+// Switches a cheat's in-module bytes; its caves are already written.
+bool SwitchMod(const Mod& mod, const Program& program, bool on) {
+	for (const auto& write: mod.writes) {
+		if (IsInsideProgram(program, write.target_address, write.on.size()) &&
+		    !WriteGuest(write.target_address, on ? write.on : write.off)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool ApplyPlan(Plan* plan, const Program& program, std::string* error) {
+	for (auto& mod: plan->mods) {
+		if (!mod.usable) {
+			continue;
+		}
+		if (!AllocateCaves(mod, program, &plan->cave_pages, error)) {
+			if (mod.enabled) {
+				ReleaseCaves(&plan->cave_pages);
+				return false;
+			}
+			mod.usable = false;
+		}
+	}
+	for (const auto& mod: plan->mods) {
+		if (mod.usable && !WriteCaves(mod, program)) {
+			return Fail(error, "could not write a code cave for " + mod.name);
+		}
+	}
+	for (const auto& mod: plan->mods) {
+		if (mod.usable && mod.enabled && !SwitchMod(mod, program, true)) {
+			return Fail(error, "could not apply " + mod.name);
+		}
+	}
+	return true;
+}
+
+// Reconciles the running game with the cheat file: switches cheats whose state changed, adds
+// new ones and turns off removed ones.
+void ReloadUnlocked() {
+	Plan        plan;
+	std::string error;
+	if (!LoadPlan(g_plan_path, &plan, &error)) {
+		::printf("Game cheat reload error: %s\n", error.c_str());
+		return;
+	}
+	auto&       active  = *g_active_plan;
+	const auto& program = *g_program;
+	std::vector<Mod> mods;
+	for (auto& mod: plan.mods) {
+		auto existing = std::find_if(active.mods.begin(), active.mods.end(),
+		                             [&](const Mod& old) { return old.name == mod.name; });
+		if (existing != active.mods.end() && existing->writes == mod.writes) {
+			if (existing->usable && existing->enabled != mod.enabled) {
+				if (SwitchMod(*existing, program, mod.enabled)) {
+					existing->enabled = mod.enabled;
+					::printf("Game cheat %s: %s\n", mod.enabled ? "on" : "off", mod.name.c_str());
+				}
+			}
+			mods.push_back(std::move(*existing));
+			active.mods.erase(existing);
+			continue;
+		}
+		if (existing != active.mods.end()) {
+			// Same name, new bytes: the old version goes off before the new one is placed.
+			if (existing->usable && existing->enabled) {
+				(void)SwitchMod(*existing, program, false);
+			}
+			active.mods.erase(existing);
+		}
+		mod.usable = TranslateMod(&mod, program, g_source_base) &&
+		             AllocateCaves(mod, program, &active.cave_pages, &error) &&
+		             WriteCaves(mod, program);
+		if (!mod.usable) {
+			::printf("Game cheat %s does not match the running game\n", mod.name.c_str());
+		} else if (mod.enabled && SwitchMod(mod, program, true)) {
+			::printf("Game cheat injected: %s\n", mod.name.c_str());
+		}
+		mods.push_back(std::move(mod));
+	}
+	for (const auto& removed: active.mods) {
+		if (removed.usable && removed.enabled) {
+			(void)SwitchMod(removed, program, false);
+		}
+		::printf("Game cheat removed: %s\n", removed.name.c_str());
+	}
+	active.mods = std::move(mods);
+	g_revision.fetch_add(1, std::memory_order_acq_rel);
+}
+
+std::filesystem::file_time_type PlanTime() {
+	std::error_code error;
+	const auto      time = std::filesystem::last_write_time(g_plan_path, error);
+	return error ? std::filesystem::file_time_type {} : time;
+}
+
+// Applies cheat-file edits (from the launcher, or a text editor) while the game runs.
+void StartWatcher() {
+	if (g_watching.exchange(true)) {
+		return;
+	}
+	std::thread([] {
+		for (;;) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(500));
+			std::scoped_lock lock(g_mutex);
+			if (g_active_plan == nullptr) {
+				continue;
+			}
+			const auto time = PlanTime();
+			if (time == std::filesystem::file_time_type {} || time == g_plan_time) {
+				continue;
+			}
+			g_plan_time = time;
+			ReloadUnlocked();
+		}
+	}).detach();
+}
+
+// Records the in-game switches in the cheat file, so the launcher and the next launch see them.
+void SaveStatesUnlocked() {
+	std::ifstream input(g_plan_path, std::ios::binary);
+	auto          root = Json::parse(input, nullptr, false);
+	input.close();
+	if (!root.is_object() || !root.contains("mods") || !root["mods"].is_array()) {
+		return;
+	}
+	for (auto& entry: root["mods"]) {
+		const auto name = entry.value("name", std::string {});
+		const auto mod  = std::find_if(g_active_plan->mods.begin(), g_active_plan->mods.end(),
+		                               [&](const Mod& m) { return m.name == name; });
+		if (mod != g_active_plan->mods.end()) {
+			entry["enabled"] = mod->enabled;
+		}
+	}
+	std::ofstream output(g_plan_path, std::ios::binary | std::ios::trunc);
+	output << root.dump(4);
+	output.close();
+	g_plan_time = PlanTime();
 }
 
 } // namespace
@@ -253,15 +462,21 @@ bool Apply(const std::filesystem::path& plan_path, Program* main_program,
 		::printf("Game cheat error: %s\n", error.c_str());
 		return false;
 	}
-	if (plan.writes.empty()) {
+	if (plan.mods.empty()) {
 		return true;
 	}
 
-	g_pending_plan = std::make_unique<Plan>(std::move(plan));
+	{
+		std::scoped_lock lock(g_mutex);
+		g_plan_path    = plan_path;
+		g_plan_time    = PlanTime();
+		g_pending_plan = std::make_unique<Plan>(std::move(plan));
+	}
 	for (auto* program: programs) {
 		if (!ApplyPending(program)) {
 			return false;
 		}
+		std::scoped_lock lock(g_mutex);
 		if (g_pending_plan == nullptr) {
 			return true;
 		}
@@ -271,7 +486,8 @@ bool Apply(const std::filesystem::path& plan_path, Program* main_program,
 }
 
 bool ApplyPending(Program* program) {
-	uint64_t source_base = 0;
+	std::scoped_lock lock(g_mutex);
+	uint64_t         source_base = 0;
 	if (g_pending_plan == nullptr || program == nullptr || program->elf == nullptr ||
 	    !Matches(g_pending_plan.get(), *program, &source_base)) {
 		return true;
@@ -281,27 +497,72 @@ bool ApplyPending(Program* program) {
 	         static_cast<unsigned long long>(source_base));
 
 	std::string error;
-	if (!ApplyWrites(g_pending_plan.get(), *program, &error)) {
+	if (!ApplyPlan(g_pending_plan.get(), *program, &error)) {
 		ReleaseCaves(&g_pending_plan->cave_pages);
 		g_pending_plan.reset();
 		::printf("Game cheat error: %s\n", error.c_str());
 		return false;
 	}
 
-	for (const auto& name: g_pending_plan->mod_names) {
-		::printf("Successfully applied cheat: %s\n", name.c_str());
+	for (const auto& mod: g_pending_plan->mods) {
+		if (mod.enabled) {
+			::printf("Successfully applied cheat: %s\n", mod.name.c_str());
+		}
 	}
-	g_applied_cave_pages = std::move(g_pending_plan->cave_pages);
-	g_pending_plan.reset();
+	g_active_plan = std::move(g_pending_plan);
+	g_program     = program;
+	g_source_base = source_base;
+	g_revision.fetch_add(1, std::memory_order_acq_rel);
+	StartWatcher();
 	return true;
 }
 
 void Clear() {
+	std::scoped_lock lock(g_mutex);
 	if (g_pending_plan != nullptr) {
 		ReleaseCaves(&g_pending_plan->cave_pages);
 	}
 	g_pending_plan.reset();
-	ReleaseCaves(&g_applied_cave_pages);
+	if (g_active_plan != nullptr) {
+		ReleaseCaves(&g_active_plan->cave_pages);
+	}
+	g_active_plan.reset();
+	g_program = nullptr;
+	g_revision.fetch_add(1, std::memory_order_acq_rel);
+}
+
+std::vector<CheatInfo> ListCheats() {
+	std::scoped_lock       lock(g_mutex);
+	std::vector<CheatInfo> list;
+	if (g_active_plan != nullptr) {
+		for (const auto& mod: g_active_plan->mods) {
+			list.push_back({mod.name, mod.enabled, mod.usable});
+		}
+	}
+	return list;
+}
+
+bool SetCheatEnabled(size_t index, bool enabled) {
+	std::scoped_lock lock(g_mutex);
+	if (g_active_plan == nullptr || index >= g_active_plan->mods.size()) {
+		return false;
+	}
+	auto& mod = g_active_plan->mods[index];
+	if (!mod.usable || mod.enabled == enabled) {
+		return mod.usable;
+	}
+	if (!SwitchMod(mod, *g_program, enabled)) {
+		return false;
+	}
+	mod.enabled = enabled;
+	::printf("Game cheat %s: %s\n", enabled ? "on" : "off", mod.name.c_str());
+	SaveStatesUnlocked();
+	g_revision.fetch_add(1, std::memory_order_acq_rel);
+	return true;
+}
+
+uint64_t CheatsRevision() {
+	return g_revision.load(std::memory_order_acquire);
 }
 
 } // namespace Loader::GamePatch

@@ -11,6 +11,7 @@
 class Configuration;
 class QLabel;
 class QListWidget;
+class QFileSystemWatcher;
 class QPushButton;
 class QTabWidget;
 class QTreeWidget;
@@ -46,6 +47,7 @@ private:
 	QListWidget*              m_patches        = nullptr;
 	QLabel*                   m_status         = nullptr;
 	QPushButton*              m_apply          = nullptr;
+	QFileSystemWatcher*       m_watcher        = nullptr;
 };
 
 #endif // PATCHES_DIALOG_H

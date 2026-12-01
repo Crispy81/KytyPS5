@@ -41,9 +41,14 @@ struct Frame {
 	uint64_t checksum        = 0; // XXH3 of the compressed bytes.
 };
 
-// Changes with every build, so records never meet code that encodes them differently. Zero when
-// the executable cannot be found.
+// Changes whenever the code that encodes records changes, so records never meet code that
+// encodes them differently. Builds made with CMake take a hash of that code
+// (KYTY_SHADER_STORE_KEY), which keeps the store across unrelated builds; otherwise it is the
+// executable's time, zero when the executable cannot be found.
 uint64_t BuildStamp() {
+#ifdef KYTY_SHADER_STORE_KEY
+	return KYTY_SHADER_STORE_KEY;
+#else
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	std::array<wchar_t, 32768> name {};
 	GetModuleFileNameW(nullptr, name.data(), static_cast<DWORD>(name.size()));
@@ -59,6 +64,7 @@ uint64_t BuildStamp() {
 	std::error_code error;
 	const auto      time = std::filesystem::last_write_time(path, error).time_since_epoch().count();
 	return error ? 0 : static_cast<uint64_t>(time);
+#endif
 }
 
 // What every record depends on besides its own fields; empty when the build is unknown.
