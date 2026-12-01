@@ -526,13 +526,19 @@ bool GuestGpu::Process(Submission& submission) {
 	bool complete = true;
 
 	switch (submission.type) {
-		case SubmissionType::Commands:
+		case SubmissionType::Commands: {
+			// Per-queue split of gpu.process, to size a per-queue command processor thread.
+			static auto* const gfx_slot     = Common::HostProfile::Register("gpu.queue.gfx");
+			static auto* const compute_slot = Common::HostProfile::Register("gpu.queue.compute");
+			const Common::HostProfile::Scope queue_scope(submission.queue_id == 0 ? gfx_slot
+			                                                                      : compute_slot);
 			complete =
 			    cp.Process(submission.execution, submission.commands) == Pm4ProcessResult::Complete;
 			if (submission.execution.MadeProgress()) {
 				cp.BufferFlush();
 			}
 			break;
+		}
 		case SubmissionType::FlipPreparation:
 			cp.PrepareCpuFlip(submission.flip_request_id);
 			break;
