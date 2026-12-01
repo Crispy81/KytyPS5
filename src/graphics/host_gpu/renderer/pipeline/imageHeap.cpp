@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
 
+#include "common/hostProfile.h"
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/profiler.h"
@@ -145,6 +146,7 @@ ImageHeap::~ImageHeap() {
 }
 
 bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& result) {
+	KYTY_HOST_SCOPE("heap.acquire");
 	KYTY_PROFILER_FUNCTION();
 	const auto size = request.size & ~uint64_t {3};
 	if (request.count == 0u || request.step == 0u ||
@@ -509,6 +511,7 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 }
 
 void ImageHeap::Rebind(RenderExecutor& executor) {
+	KYTY_HOST_SCOPE("heap.rebind");
 	KYTY_PROFILER_FUNCTION();
 	auto& textures = m_context.GetTextureCache();
 	// A changed image refreshes; one that changed identity needs new elements.
@@ -616,6 +619,7 @@ void ImageHeap::WriteDescriptors() {
 
 void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
                        vk::PipelineLayout layout) {
+	KYTY_HOST_SCOPE("heap.commit");
 	KYTY_PROFILER_FUNCTION();
 	for (auto* view: m_active) {
 		if (view->dirty_begin == view->dirty_end) continue;

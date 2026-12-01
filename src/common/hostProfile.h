@@ -17,7 +17,7 @@ struct Slot {
 	std::atomic<uint64_t> count {0};
 };
 
-inline constexpr size_t MaxSlots = 64;
+inline constexpr size_t MaxSlots = 128;
 
 namespace Detail {
 inline std::array<Slot, MaxSlots> g_slots {};

@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/guestSync.h"
 #include "common/hostProfile.h"
+#include "common/threadUsage.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
@@ -152,6 +153,7 @@ void CommandScheduler::Flush() {
 }
 
 void CommandScheduler::Flush(SubmitInfo& submit) {
+	KYTY_HOST_SCOPE("sched.submit");
 	Submit(submit);
 	BeginNext();
 }
@@ -167,6 +169,7 @@ void CommandScheduler::Finish() {
 }
 
 void CommandScheduler::Wait(uint64_t tick) {
+	KYTY_HOST_SCOPE("sched.wait");
 	EXIT_IF(tick > CurrentTick());
 	if (tick == CurrentTick()) {
 		CheckActive();
@@ -376,6 +379,7 @@ void PerfLog() {
 		previous[i]      = value;
 	}
 	const auto at = [&](Counter counter) { return rate[static_cast<size_t>(counter)]; };
+	::Common::ThreadUsage::Log(seconds);
 	if (::Common::HostProfile::Enabled()) {
 		::Common::HostProfile::Report(seconds, [](const char* name, double ms, double count) {
 			LOGF("HostProfile: %-28s %8.1f ms/s %9.0f/s\n", name, ms, count);
