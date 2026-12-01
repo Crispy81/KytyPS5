@@ -840,7 +840,7 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size, const char*
 			const bool dry = walker && Graphics::SpecGuard::DryRun();
 			const bool guessed = walker && buffers.TrySpeculateRead(vaddr, dry ? &guess : static_cast<uint32_t*>(data));
 			if (guessed && !dry) {
-				if (Graphics::SpecGuard::Unguarded()) {
+				if (Graphics::SpecGuard::Unguarded() && Graphics::BufferCache::WalkerMemoLevel() >= 2) {
 					NoteSpeculatedWalkerWord(buffers, vaddr);
 				}
 				return true;
@@ -915,10 +915,7 @@ bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value) {
 	// SRT walkers load a few hundred thousand words a second, mostly from pages without GPU
 	// writes. A page seen clean is read straight from the backing until the buffer cache's dirty
 	// generation moves (KYTY_WALKER_MEMO=0 turns this off).
-	static const bool enabled = [] {
-		const char* text = std::getenv("KYTY_WALKER_MEMO");
-		return text == nullptr || *text != '0';
-	}();
+	static const bool enabled = Graphics::BufferCache::WalkerMemoLevel() >= 1;
 	constexpr uint64_t PageBits = 12;
 	if (!enabled || g_gpu_resources == nullptr || (vaddr & 3u) != 0u) {
 		return false;

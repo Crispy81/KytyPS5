@@ -8,7 +8,7 @@
   },
   "configs": [
     {
-      "name": "fast",
+      "name": "memo2",
       "env": {
         "KYTY_PRECISE_FAULTS": "1",
         "KYTY_GUEST_BARRIERS": "1",
@@ -19,7 +19,7 @@
       }
     },
     {
-      "name": "memo-off",
+      "name": "memo1",
       "env": {
         "KYTY_PRECISE_FAULTS": "1",
         "KYTY_GUEST_BARRIERS": "1",
@@ -27,17 +27,30 @@
         "KYTY_IMAGE_POOL": "1",
         "KYTY_OFFTHREAD_READBACK": "1",
         "KYTY_SPEC_SRT": "3",
-        "KYTY_WALKER_MEMO": "0"
+        "KYTY_WALKER_MEMO": "1"
       }
     },
     {
-      "name": "no-spec",
+      "name": "memo2-b",
       "env": {
         "KYTY_PRECISE_FAULTS": "1",
         "KYTY_GUEST_BARRIERS": "1",
         "KYTY_BAR_READBACK": "1",
         "KYTY_IMAGE_POOL": "1",
-        "KYTY_OFFTHREAD_READBACK": "1"
+        "KYTY_OFFTHREAD_READBACK": "1",
+        "KYTY_SPEC_SRT": "3"
+      }
+    },
+    {
+      "name": "memo1-b",
+      "env": {
+        "KYTY_PRECISE_FAULTS": "1",
+        "KYTY_GUEST_BARRIERS": "1",
+        "KYTY_BAR_READBACK": "1",
+        "KYTY_IMAGE_POOL": "1",
+        "KYTY_OFFTHREAD_READBACK": "1",
+        "KYTY_SPEC_SRT": "3",
+        "KYTY_WALKER_MEMO": "1"
       }
     }
   ]

@@ -11,7 +11,9 @@
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 
+#include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <map>
 #include <atomic>
 #include <unordered_map>
@@ -157,6 +159,16 @@ public:
 		return m_dirty_generation.load(std::memory_order_acquire);
 	}
 	[[nodiscard]] bool HasReadbackInflight(uint64_t vaddr, uint64_t size);
+	// KYTY_WALKER_MEMO: 0 off; 1 clean-page memo only, any write binding or readback start moves
+	// the dirty generation; 2 (default) only new GPU-written bytes move it, and speculated words
+	// are memoized too.
+	[[nodiscard]] static int WalkerMemoLevel() {
+		static const int level = [] {
+			const char* text = std::getenv("KYTY_WALKER_MEMO");
+			return text == nullptr || *text == '\0' ? 2 : std::clamp(std::atoi(text), 0, 2);
+		}();
+		return level;
+	}
 	void               RunGarbageCollector();
 	// Work recording now carries the writes of the buffers bound for writing since the last call.
 	void CommitWriteTicks(uint64_t tick);

@@ -1001,6 +1001,9 @@ bool BufferCache::ReadMemoryOffThread(uint64_t vaddr, uint64_t size, bool is_wri
 			std::scoped_lock lock(m_inflight_mutex);
 			m_inflight.push_back({plan.start, plan.end, plan.published->get_future().share(),
 			                      plan.finished->get_future().share()});
+			if (WalkerMemoLevel() < 2) {
+				m_dirty_generation.fetch_add(1, std::memory_order_acq_rel);
+			}
 		});
 		if (plan.done) {
 			return true;
@@ -1371,7 +1374,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		} else {
 			std::unique_lock modified_lock(m_gpu_modified_mutex);
 			// Rebinding an already GPU-written range changes nothing a clean-page reader saw.
-			if (!m_gpu_modified_ranges.Contains(vaddr, size)) {
+			if (WalkerMemoLevel() < 2 || !m_gpu_modified_ranges.Contains(vaddr, size)) {
 				m_gpu_modified_ranges.Add(vaddr, size);
 				m_dirty_generation.fetch_add(1, std::memory_order_acq_rel);
 			}
