@@ -17,13 +17,13 @@
       }
     },
     {
-      "name": "best-held",
+      "name": "best-stores",
       "env": {
         "KYTY_PRECISE_FAULTS": "1",
         "KYTY_GUEST_BARRIERS": "1",
         "KYTY_BAR_READBACK": "1",
         "KYTY_HOST_PROFILE": "1",
-        "KYTY_HELD_FILTER": "1"
+        "KYTY_PRECISE_STORES": "1"
       }
     },
     {
@@ -36,13 +36,13 @@
       }
     },
     {
-      "name": "best-held-2",
+      "name": "best-stores-2",
       "env": {
         "KYTY_PRECISE_FAULTS": "1",
         "KYTY_GUEST_BARRIERS": "1",
         "KYTY_BAR_READBACK": "1",
         "KYTY_HOST_PROFILE": "1",
-        "KYTY_HELD_FILTER": "1"
+        "KYTY_PRECISE_STORES": "1"
       }
     }
   ]

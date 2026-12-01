@@ -614,9 +614,10 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, const
 			const auto end    = std::min(mapped ? Common::AlignUp(vaddr + size, window)
 			                                    : std::max(start + DownloadWindowSize, vaddr + size),
 			                             buffer.CpuAddress() + buffer.Size());
-			if (DownloadBufferMemory<false>(buffer, start, end - start)) {
-				m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
-			}
+			// The window's GPU bytes are in guest memory now. With none to copy (CPU patches
+			// replaced them), its pages still lose their GPU mark before a CPU mark.
+			(void)DownloadBufferMemory<false>(buffer, start, end - start);
+			m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
 		}
 		if (is_write) {
 			m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
@@ -1376,11 +1377,18 @@ void BufferCache::ApplyCpuPatches() {
 	std::vector<vk::BufferCopy> copies;
 	std::vector<BufferUpload>   uploads;
 	uint64_t                    total_size = 0;
+	std::vector<uint64_t>       emptied; // Pages the CPU patched with no GPU bytes left.
 	patches.ForEach([&](uint64_t begin, uint64_t end) {
 		{
 			// The CPU write is newer than any GPU write recorded before it.
 			std::unique_lock lock(m_gpu_modified_mutex);
 			m_gpu_modified_ranges.Subtract(begin, end - begin);
+			for (auto page = Common::AlignDown(begin, TRACKER_PAGE_SIZE); page < end;
+			     page += TRACKER_PAGE_SIZE) {
+				if (!m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE)) {
+					emptied.push_back(page);
+				}
+			}
 		}
 		auto it = m_buffers.upper_bound(begin);
 		if (it != m_buffers.begin()) {
@@ -1404,6 +1412,14 @@ void BufferCache::ApplyCpuPatches() {
 	if (!copies.empty()) {
 		g_precise_stats.uploads.fetch_add(copies.size(), std::memory_order_relaxed);
 		UploadCopies(uploads, copies, total_size);
+	}
+	// Plain stores can replace every GPU byte of a page. Its GPU mark goes with them, or a later
+	// CPU write would find a GPU-dirty page with nothing to download, and the page would keep
+	// faulting.
+	for (const auto page: emptied) {
+		if (m_memory_tracker.IsRegionGpuModified(page, TRACKER_PAGE_SIZE)) {
+			m_memory_tracker.UnmarkRegionAsGpuModified(page, TRACKER_PAGE_SIZE);
+		}
 	}
 }
 
