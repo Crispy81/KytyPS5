@@ -114,6 +114,7 @@ private:
 	VmaAllocation                 m_allocation = nullptr;
 	bool                          m_host_cached = false;
 	vk::DeviceMemory              m_import_memory = nullptr; // Imported guest memory (zero copy).
+	bool                          m_import_owned  = false;   // Its own import, not a shared chunk.
 
 	bool ImportGuestMemory(const vk::BufferCreateInfo& buffer_info, uint64_t alias);
 	uint64_t                      m_size;

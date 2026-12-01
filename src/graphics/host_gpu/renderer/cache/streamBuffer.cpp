@@ -6,10 +6,13 @@
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "kernel/memory.h"
 
 #include <cinttypes>
 #include <atomic>
 #include <cstdlib>
+#include <unordered_map>
+#include <mutex>
 #include <cstring>
 #include <numeric>
 #include <vk_mem_alloc.h>
@@ -86,53 +89,50 @@ bool ZeroCopyRequested() {
 	return enabled;
 }
 
-// Imports the host pages under `alias` and binds the buffer to them.
-bool Buffer::ImportGuestMemory(const vk::BufferCreateInfo& buffer_info, uint64_t alias) {
-	auto& graphics = *m_graphics;
-	const auto [properties, host] =
-	    graphics.physical_device
-	        .getProperties2<vk::PhysicalDeviceProperties2,
-	                        vk::PhysicalDeviceExternalMemoryHostPropertiesEXT>()
-	        .get<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceExternalMemoryHostPropertiesEXT>();
-	(void)properties;
-	const auto alignment = std::max<uint64_t>(host.minImportedHostPointerAlignment, 4096);
-	const auto base      = alias & ~(alignment - 1u);
-	const auto end       = (alias + m_size + alignment - 1u) & ~(alignment - 1u);
+namespace {
+
+// Guest memory imported in fixed chunks of the backing store, each once, so buffers bind inside
+// them without pinning pages again. Chunks live as long as the device.
+constexpr uint64_t ImportChunkSize = 64ull * 1024 * 1024;
+
+struct ImportedChunk {
+	vk::DeviceMemory memory      = nullptr;
+	uint32_t         type_bits   = 0;
+	vk::ExternalMemoryHandleTypeFlagBits handle_type {};
+};
+
+std::mutex                                   g_import_mutex;
+std::unordered_map<uint64_t, ImportedChunk>  g_import_chunks;
+
+uint32_t PickMemoryType(GraphicContext& graphics, uint32_t types) {
+	const auto memory_props = graphics.physical_device.getMemoryProperties();
+	uint32_t   type_index   = UINT32_MAX;
+	for (uint32_t i = 0; i < memory_props.memoryTypeCount; i++) {
+		if ((types & (1u << i)) == 0) {
+			continue;
+		}
+		if (type_index == UINT32_MAX ||
+		    (memory_props.memoryTypes[i].propertyFlags & vk::MemoryPropertyFlagBits::eHostCoherent)) {
+			type_index = i;
+		}
+	}
+	return type_index;
+}
+
+// Imports [base, end) of the host alias; null when the driver refuses it.
+vk::DeviceMemory ImportRange(GraphicContext& graphics, uint64_t base, uint64_t end,
+                             uint32_t buffer_types, vk::ExternalMemoryHandleTypeFlagBits& used,
+                             uint32_t& type_bits) {
 	for (const auto handle_type: {vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT,
 	                              vk::ExternalMemoryHandleTypeFlagBits::eHostMappedForeignMemoryEXT}) {
 		vk::MemoryHostPointerPropertiesEXT pointer_properties {};
 		if (graphics.device.getMemoryHostPointerPropertiesEXT(
 		        handle_type, reinterpret_cast<const void*>(base), &pointer_properties) !=
 		        vk::Result::eSuccess ||
-		    pointer_properties.memoryTypeBits == 0) {
+		    (pointer_properties.memoryTypeBits & buffer_types) == 0) {
 			continue;
 		}
-		vk::ExternalMemoryBufferCreateInfo external {};
-		external.handleTypes = handle_type;
-		auto info            = buffer_info;
-		info.pNext           = &external;
-		vk::Buffer buffer    = nullptr;
-		if (graphics.device.createBuffer(&info, nullptr, &buffer) != vk::Result::eSuccess) {
-			continue;
-		}
-		const auto requirements = graphics.device.getBufferMemoryRequirements(buffer);
-		const auto types        = requirements.memoryTypeBits & pointer_properties.memoryTypeBits;
-		const auto memory_props = graphics.physical_device.getMemoryProperties();
-		uint32_t   type_index   = UINT32_MAX;
-		for (uint32_t i = 0; i < memory_props.memoryTypeCount; i++) {
-			if ((types & (1u << i)) == 0) {
-				continue;
-			}
-			const auto flags = memory_props.memoryTypes[i].propertyFlags;
-			if (type_index == UINT32_MAX ||
-			    (flags & vk::MemoryPropertyFlagBits::eHostCoherent)) {
-				type_index = i;
-			}
-		}
-		if (type_index == UINT32_MAX || (alias - base) % requirements.alignment != 0) {
-			graphics.device.destroyBuffer(buffer);
-			continue;
-		}
+		const auto type_index = PickMemoryType(graphics, pointer_properties.memoryTypeBits & buffer_types);
 		vk::ImportMemoryHostPointerInfoEXT import {};
 		import.handleType   = handle_type;
 		import.pHostPointer = reinterpret_cast<void*>(base);
@@ -144,17 +144,86 @@ bool Buffer::ImportGuestMemory(const vk::BufferCreateInfo& buffer_info, uint64_t
 		allocate.memoryTypeIndex = type_index;
 		allocate.pNext           = &flags_info;
 		vk::DeviceMemory memory  = nullptr;
-		if (graphics.device.allocateMemory(&allocate, nullptr, &memory) != vk::Result::eSuccess) {
-			graphics.device.destroyBuffer(buffer);
+		if (graphics.device.allocateMemory(&allocate, nullptr, &memory) == vk::Result::eSuccess) {
+			used      = handle_type;
+			type_bits = pointer_properties.memoryTypeBits;
+			return memory;
+		}
+	}
+	return nullptr;
+}
+
+} // namespace
+
+// Binds the buffer to the guest bytes under `alias`: inside an imported chunk when it fits in
+// one, else to its own import with guest memory around it.
+bool Buffer::ImportGuestMemory(const vk::BufferCreateInfo& buffer_info, uint64_t alias) {
+	auto& graphics = *m_graphics;
+	const auto store_base = LibKernel::Memory::BackingAliasBase();
+	const auto store_end  = store_base + LibKernel::Memory::BackingAliasSize();
+	const auto chunk      = (alias - store_base) / ImportChunkSize;
+	const auto chunk_base = store_base + chunk * ImportChunkSize;
+	const auto chunk_end  = std::min(store_end, chunk_base + ImportChunkSize);
+	const bool in_chunk   = alias + m_size <= chunk_end;
+
+	for (const auto handle_type: {vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT,
+	                              vk::ExternalMemoryHandleTypeFlagBits::eHostMappedForeignMemoryEXT}) {
+		vk::ExternalMemoryBufferCreateInfo external {};
+		external.handleTypes = handle_type;
+		auto info            = buffer_info;
+		info.pNext           = &external;
+		vk::Buffer buffer    = nullptr;
+		if (graphics.device.createBuffer(&info, nullptr, &buffer) != vk::Result::eSuccess) {
 			continue;
 		}
-		if (graphics.device.bindBufferMemory(buffer, memory, alias - base) != vk::Result::eSuccess) {
+		const auto requirements = graphics.device.getBufferMemoryRequirements(buffer);
+		vk::DeviceMemory memory = nullptr;
+		uint64_t         base   = 0;
+		bool             owned  = false;
+		if (in_chunk) {
+			std::scoped_lock lock(g_import_mutex);
+			auto& entry = g_import_chunks[chunk];
+			if (entry.memory == nullptr) {
+				vk::ExternalMemoryHandleTypeFlagBits used {};
+				uint32_t                             type_bits = 0;
+				entry.memory = ImportRange(graphics, chunk_base, chunk_end,
+				                           requirements.memoryTypeBits, used, type_bits);
+				entry.handle_type = used;
+				entry.type_bits   = type_bits;
+			}
+			if (entry.memory != nullptr && entry.handle_type == handle_type &&
+			    (entry.type_bits & requirements.memoryTypeBits) != 0) {
+				memory = entry.memory;
+				base   = chunk_base;
+			}
+		} else {
+			constexpr uint64_t Padding = 2ull * 1024 * 1024;
+			const auto         first   = std::max(store_base, chunk_base - std::min(Padding, chunk_base - store_base));
+			const auto         rel_end = alias + m_size - store_base;
+			const auto         last    = std::min(
+                store_end,
+                store_base + (rel_end + ImportChunkSize - 1) / ImportChunkSize * ImportChunkSize + Padding);
+			vk::ExternalMemoryHandleTypeFlagBits used {};
+			uint32_t                             type_bits = 0;
+			memory = ImportRange(graphics, first, last, requirements.memoryTypeBits, used, type_bits);
+			if (memory != nullptr && used != handle_type) {
+				graphics.device.freeMemory(memory);
+				memory = nullptr;
+			}
+			base  = first;
+			owned = memory != nullptr;
+		}
+		if (memory == nullptr || (alias - base) % requirements.alignment != 0 ||
+		    graphics.device.bindBufferMemory(buffer, memory, alias - base) != vk::Result::eSuccess) {
 			graphics.device.destroyBuffer(buffer);
-			graphics.device.freeMemory(memory);
+			if (owned) {
+				graphics.device.freeMemory(memory);
+			}
 			continue;
 		}
 		m_buffer        = buffer;
 		m_import_memory = memory;
+		m_import_owned  = owned;
 		m_coherent      = true;
 		m_mapped        = {reinterpret_cast<uint8_t*>(alias), static_cast<size_t>(m_size)};
 		return true;
@@ -279,7 +348,9 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 Buffer::~Buffer() {
 	if (m_import_memory != nullptr) {
 		m_graphics->device.destroyBuffer(m_buffer);
-		m_graphics->device.freeMemory(m_import_memory);
+		if (m_import_owned) {
+			m_graphics->device.freeMemory(m_import_memory);
+		}
 		return;
 	}
 	if (m_buffer != nullptr) {
