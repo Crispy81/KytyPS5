@@ -17,6 +17,16 @@
       }
     },
     {
+      "name": "memo",
+      "env": {
+        "KYTY_PRECISE_FAULTS": "1",
+        "KYTY_GUEST_BARRIERS": "1",
+        "KYTY_BAR_READBACK": "1",
+        "KYTY_HOST_PROFILE": "1",
+        "KYTY_RESOLVE_MEMO": "1"
+      }
+    },
+    {
       "name": "pool",
       "env": {
         "KYTY_PRECISE_FAULTS": "1",
