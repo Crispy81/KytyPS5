@@ -1143,6 +1143,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	phase.reset();
 	phase.emplace(pipeline_slot);
 	auto& pipeline = m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, m_targets);
+	if (pipeline.pipeline == nullptr) {
+		// KYTY_ASYNC_PIPELINES: a worker is still creating it; this draw is dropped.
+		return;
+	}
 	static auto* const rest_slot = ::Common::HostProfile::Register("draw.execute.rest");
 	phase.reset();
 	phase.emplace(rest_slot);

@@ -257,6 +257,11 @@ private:
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
 	bool                          m_driver_cache_dirty = false;
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
+	// KYTY_ASYNC_PIPELINES=1: graphics pipelines a worker is still creating, by their map entry
+	// (whose handles stay null, so draws skip, until the worker finishes).
+	struct PendingPipeline;
+	std::unordered_map<const Pipeline*, std::shared_ptr<PendingPipeline>>      m_pending_pipelines;
+	void AdoptPendingPipeline(Pipeline& pipeline, bool wait);
 	std::unordered_map<uint64_t, Pipeline>                                     m_compute_pipelines;
 	std::unordered_map<uint64_t, ShaderTessellationInputInfo>                  m_tess_layouts;
 	// Records everything first created if a shader store is open, and writes the driver cache.

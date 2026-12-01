@@ -25,6 +25,10 @@
 
 #include <cinttypes>
 #include <mutex>
+#include <thread>
+#include <functional>
+#include <deque>
+#include <condition_variable>
 #include <set>
 #include <cstdlib>
 #include <algorithm>
@@ -180,7 +184,81 @@ void ValidateShaderSpirv(const char* stage, uint64_t shader_hash,
 	     shader_hash, messages.c_str());
 }
 
+// KYTY_ASYNC_PIPELINES=1: new graphics pipelines are created on worker threads, and draws that
+// need one skip until it is ready, instead of the GPU thread stalling on the driver compile.
+bool AsyncPipelinesEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_ASYNC_PIPELINES");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+
+class PipelineWorkers {
+public:
+	static PipelineWorkers& Get() {
+		static PipelineWorkers workers;
+		return workers;
+	}
+	void Submit(std::function<void()> job) {
+		{
+			std::scoped_lock lock(m_mutex);
+			m_jobs.push_back(std::move(job));
+		}
+		m_cv.notify_one();
+	}
+
+private:
+	PipelineWorkers() {
+		const auto count = std::clamp(std::thread::hardware_concurrency() / 4u, 1u, 4u);
+		for (uint32_t i = 0; i < count; i++) {
+			std::thread([this] { Run(); }).detach();
+		}
+	}
+	void Run() {
+		for (;;) {
+			std::function<void()> job;
+			{
+				std::unique_lock lock(m_mutex);
+				m_cv.wait(lock, [this] { return !m_jobs.empty(); });
+				job = std::move(m_jobs.front());
+				m_jobs.pop_front();
+			}
+			job();
+		}
+	}
+	std::mutex                        m_mutex;
+	std::condition_variable           m_cv;
+	std::deque<std::function<void()>> m_jobs;
+};
+
 } // namespace
+
+struct PipelineCache::PendingPipeline {
+	std::mutex              mutex;
+	std::condition_variable cv;
+	bool                    done = false;
+	Pipeline                result;
+};
+
+void PipelineCache::AdoptPendingPipeline(Pipeline& pipeline, bool wait) {
+	const auto it = m_pending_pipelines.find(&pipeline);
+	if (it == m_pending_pipelines.end()) {
+		return;
+	}
+	auto& pending = *it->second;
+	{
+		std::unique_lock lock(pending.mutex);
+		if (!pending.done) {
+			if (!wait) {
+				return;
+			}
+			pending.cv.wait(lock, [&] { return pending.done; });
+		}
+		pipeline = pending.result;
+	}
+	m_pending_pipelines.erase(it);
+}
 
 ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	// AMD GPUs (vendor 0x1002) run NMin/NMax as v_min/v_max, which give the guest's NaN and
@@ -436,6 +514,9 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 }
 
 PipelineCache::~PipelineCache() {
+	for (auto& pipeline: m_graphics_pipelines | std::views::values) {
+		AdoptPendingPipeline(pipeline, true);
+	}
 	Save();
 	auto destroy = [this](const auto& pipelines) {
 		for (const auto& pipeline: pipelines | std::views::values) {
@@ -1066,6 +1147,9 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	auto [iter, inserted] = m_graphics_pipelines.try_emplace(key);
 	auto& pipeline        = iter->second;
 	if (!inserted) {
+		if (pipeline.pipeline == nullptr) {
+			AdoptPendingPipeline(pipeline, false);
+		}
 		return pipeline;
 	}
 
@@ -1074,6 +1158,40 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		if (ps_active) {
 			ShaderDbgDumpInputInfo(ps_input_info);
 		}
+	}
+
+	if (AsyncPipelinesEnabled()) {
+		// The worker gets copies: a program's module list can grow and move its modules.
+		std::array<std::shared_ptr<const ShaderModule>, 4> copies;
+		for (size_t i = 0; i < stages.size(); i++) {
+			if (stages[i] != nullptr) {
+				copies[i] = std::make_shared<const ShaderModule>(*stages[i]);
+			}
+		}
+		auto pending = std::make_shared<PendingPipeline>();
+		m_pending_pipelines.emplace(&pipeline, pending);
+		PipelineWorkers::Get().Submit([pending, key, copies, &graphics = m_graphics,
+		                               cache = m_driver_cache] {
+			std::array<const ShaderModule*, 4> worker_stages {};
+			for (size_t i = 0; i < copies.size(); i++) {
+				worker_stages[i] = copies[i].get();
+			}
+			Pipeline result;
+			{
+				Common::DebugCounters::ScopedTimer timer(
+				    Common::DebugCounters::Counter::PipelinesCreated,
+				    Common::DebugCounters::Counter::PipelineCreateNs,
+				    Common::DebugCounters::Peak::PipelineCreateNs);
+				CreatePipelineInternal(graphics, result, key, worker_stages, cache);
+			}
+			std::scoped_lock lock(pending->mutex);
+			pending->result = result;
+			pending->done   = true;
+			pending->cv.notify_all();
+		});
+		StorePipeline(key);
+		CheckpointDriverCache();
+		return pipeline;
 	}
 
 	{
