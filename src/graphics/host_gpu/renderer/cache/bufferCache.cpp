@@ -1156,10 +1156,22 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 			                                                            overlap.end - overlap.begin);
 		}
 	}
+	const auto create_start = std::chrono::steady_clock::now();
 	const auto id = m_slot_buffers.insert(
 	    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, overlap.begin,
 	    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, overlap.end - overlap.begin,
 	    host_cached && zero_copy_alias == 0, zero_copy_alias);
+	if (zero_copy_alias != 0) {
+		static std::atomic<uint32_t> logged {0};
+		const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+		                                                          create_start)
+		                    .count();
+		if (ms > 5.0 && logged.fetch_add(1, std::memory_order_relaxed) < 40) {
+			LOGF("ZeroCopy: create 0x%016" PRIx64 " size=0x%" PRIx64 " took %.1f ms (joins %zu)\n",
+			     overlap.begin, overlap.end - overlap.begin, ms,
+			     static_cast<size_t>(std::distance(overlap.first, overlap.last)));
+		}
+	}
 	auto& buffer = m_slot_buffers[id];
 	// Joining copies the old buffers' GPU-written bytes in this tick.
 	buffer.gpu_write_tick = m_scheduler.CurrentTick();
@@ -1518,6 +1530,10 @@ void BufferCache::RunGarbageCollector() {
 	size_t                retire_count = 0;
 	m_lru_cache.ForEachItemBelow(tick - age, [&](BufferId id) {
 		auto& buffer = m_slot_buffers[id];
+		// Zero-copy buffers hold no device memory, and importing again pins the pages again.
+		if (buffer.IsZeroCopy()) {
+			return false;
+		}
 		m_memory_tracker.ValidateGpuDirtyOwnership(m_gpu_modified_ranges, buffer.CpuAddress(),
 		                                           buffer.Size(), "garbage collection");
 		const bool dirty = m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size());
