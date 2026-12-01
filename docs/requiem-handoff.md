@@ -175,3 +175,19 @@ bottleneck**. The GPU is only ~45% busy and the CPU is ~18% of 16 threads.
    - Option: use a second (transfer) queue for page downloads that waits only on the writer tick.
 5. **Look for per-draw CPU savings** in `GetGraphicsPrograms` / `PrepareBindings` /
    `ResolveTexture`. Use `KYTY_HOST_PROFILE` to measure.
+
+## Queued: shader-compile stutter
+
+To do once the frame-rate work is finished, in this order:
+
+1. **Asynchronous compilation.** A draw whose pipeline is not ready queues the compile on a worker
+   thread and is skipped until the pipeline is ready. Draws whose writes the guest reads back keep
+   waiting.
+2. **Read-ahead at shader registration.** `ShaderMapUserData` (`graphics/shader/shader.cpp`) sees a
+   shader binary as soon as the game loads it, usually during level loading. Workers translate it
+   there, and build the pipelines the persistent store saw it use in earlier sessions.
+3. **`VK_EXT_graphics_pipeline_library`.** Precompile shader stages, then link a pipeline at draw
+   time.
+
+Already done: the persistent shader store is keyed by a hash of the recompiler code, so it
+survives builds that do not change that code.
