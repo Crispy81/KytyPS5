@@ -82,6 +82,10 @@ bool WalkedImageActive(const ResourcePlan& plan, uint32_t image);
 // Length of the guest load at rip if it belongs to the walker running on this thread, else 0.
 // The exception handler completes such a load from the backing, else as a zero read.
 uint32_t SrtWalkerLoadLength(uint64_t rip);
+// When set before walkers compile, each walker load calls it instead of reading guest memory
+// directly, so loads of GPU-pending memory take no page fault (KYTY_SPEC_SRT).
+using SrtWalkerLoadHook = uint32_t (*)(uint64_t address);
+void SetSrtWalkerLoadHook(SrtWalkerLoadHook hook);
 
 // Nonnegative affine coefficients: element zero is constant, remaining elements are
 // caller-selected leaves. Runtime range proofs must additionally exclude U32 wrap.

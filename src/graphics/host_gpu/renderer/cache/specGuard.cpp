@@ -7,6 +7,8 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "gpu_blit_shaders/gpu_spec_guard_spv.h"
+#include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
+#include "kernel/memory.h"
 
 #include <chrono>
 #include <cinttypes>
@@ -14,6 +16,27 @@
 #include <cstring>
 
 namespace Libs::Graphics {
+
+namespace {
+
+// An SRT walker load: through the buffer path, so GPU-pending words speculate or wait without a
+// page fault; a word outside GPU memory is read directly (a fault there is handled as usual).
+uint32_t WalkerLoad(uint64_t address) {
+	uint32_t value = 0;
+	if (LibKernel::Memory::TryReadBufferBacking(address, &value, sizeof(value))) {
+		return value;
+	}
+	return *reinterpret_cast<const volatile uint32_t*>(address);
+}
+
+const bool g_walker_hook = [] {
+	if (SpecGuard::Requested()) {
+		ShaderRecompiler::IR::SetSrtWalkerLoadHook(&WalkerLoad);
+	}
+	return true;
+}();
+
+} // namespace
 
 bool SpecGuard::Requested() {
 	static const bool enabled = [] {
