@@ -345,11 +345,12 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	m_lookup_key.stage           = options.stage;
 	m_lookup_key.hash            = params.hash;
 	m_lookup_key.user_data_count = params.user_data_count;
-	auto entry = [&] {
+	decltype(m_program_cache)::iterator entry;
+	{
 		KYTY_HOST_SCOPE("prog.find");
 		BuildStageStaticKey(input_info, m_lookup_key.static_state);
-		return m_program_cache.find(m_lookup_key);
-	}();
+		entry = m_program_cache.find(m_lookup_key);
+	}
 	const auto bind = [&](const ShaderModule& module) {
 		input_info.stage = {.module = &module, .resources = &entry->second.resources};
 		module.info.bindings.AdvancePushData(push_data, module.info.stage);
