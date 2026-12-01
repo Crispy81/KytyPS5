@@ -1,5 +1,7 @@
 import sys, re, bisect, collections
+# usage: symbolize.py <map> <log> [blocks] [thread name: gpu | busy]
 mapf, logf = sys.argv[1], sys.argv[2]
+thr = sys.argv[4] if len(sys.argv) > 4 else 'gpu'
 syms=[]
 for line in open(mapf, errors='replace'):
     p=line.split()
@@ -12,18 +14,18 @@ def name(off):
     return syms[i][1] if i>=0 else '?'
 lines=open(logf,errors='replace').read().splitlines()
 # last report block
-starts=[i for i,l in enumerate(lines) if l.startswith('Sampler[gpu]:')]
+starts=[i for i,l in enumerate(lines) if l.startswith(f'Sampler[{thr}]:')]
 blocks=starts[-int(sys.argv[3]) if len(sys.argv)>3 else -1:]
 selfc=collections.Counter(); incl=collections.Counter(); total=0; mods=collections.Counter()
 for b in blocks:
     total+=int(lines[b].split()[1])
     for l in lines[b+1:b+2500]:
-        m=re.match(r'Sampler(Self|Incl)\[gpu\]: 0x([0-9a-f]+) (\d+)',l)
+        m=re.match(r'Sampler(Self|Incl)\['+re.escape(thr)+r'\]: 0x([0-9a-f]+) (\d+)',l)
         if m:
             (selfc if m.group(1)=='Self' else incl)[name(int(m.group(2),16))]+=int(m.group(3)); continue
-        m=re.match(r'SamplerModule\[gpu\]: (.+?)\s+(\d+)$',l)
+        m=re.match(r'SamplerModule\['+re.escape(thr)+r'\]: (.+?)\s+(\d+)$',l)
         if m: mods[m.group(1)]+=int(m.group(2)); continue
-        if l.startswith('Sampler[gpu]:'): break
+        if l.startswith(f'Sampler[{thr}]:'): break
 print('total samples', total)
 print('--- foreign leaf modules'); [print(f'{c*100/total:6.1f}% {m}') for m,c in mods.most_common(15)]
 print('--- self'); [print(f'{c*100/total:6.1f}% {n[:150]}') for n,c in selfc.most_common(45)]

@@ -10,6 +10,8 @@
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h> // IWYU pragma: keep
 
+#include <tlhelp32.h>
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -177,10 +179,76 @@ void Run(HANDLE thread, StackBounds stack, std::string name) {
 	}
 }
 
+uint64_t ThreadCpuTicks(HANDLE thread) {
+	FILETIME created {}, exited {}, kernel {}, user {};
+	if (GetThreadTimes(thread, &created, &exited, &kernel, &user) == 0) {
+		return 0;
+	}
+	return (uint64_t {kernel.dwHighDateTime} << 32u | kernel.dwLowDateTime) +
+	       (uint64_t {user.dwHighDateTime} << 32u | user.dwLowDateTime);
+}
+
+// KYTY_SAMPLE_THREAD=busiest: once the game has run a minute, samples the thread that used the
+// most CPU over three seconds, other than the GPU thread. Game threads run on guest stacks
+// without unwind data, so their samples mostly name the leaf: game code shows as "(no module)".
+void SampleBusiest(DWORD excluded) {
+	::Common::HostException::BypassHandlerOnThisThread();
+	Sleep(60000);
+	const auto pid  = GetCurrentProcessId();
+	const auto self = GetCurrentThreadId();
+	std::unordered_map<DWORD, uint64_t> before;
+	const auto snapshot_threads = [&](auto&& fn) {
+		HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+		if (snapshot == INVALID_HANDLE_VALUE) {
+			return;
+		}
+		THREADENTRY32 entry {};
+		entry.dwSize = sizeof(entry);
+		for (BOOL ok = Thread32First(snapshot, &entry); ok; ok = Thread32Next(snapshot, &entry)) {
+			if (entry.th32OwnerProcessID != pid || entry.th32ThreadID == self ||
+			    entry.th32ThreadID == excluded) {
+				continue;
+			}
+			HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ThreadID);
+			if (thread != nullptr) {
+				fn(entry.th32ThreadID, ThreadCpuTicks(thread));
+				CloseHandle(thread);
+			}
+		}
+		CloseHandle(snapshot);
+	};
+	snapshot_threads([&](DWORD tid, uint64_t ticks) { before[tid] = ticks; });
+	Sleep(3000);
+	DWORD    busiest = 0;
+	uint64_t most    = 0;
+	snapshot_threads([&](DWORD tid, uint64_t ticks) {
+		const auto it = before.find(tid);
+		if (it != before.end() && ticks - it->second > most) {
+			most    = ticks - it->second;
+			busiest = tid;
+		}
+	});
+	if (busiest == 0) {
+		return;
+	}
+	HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+	                           FALSE, busiest);
+	if (thread == nullptr) {
+		return;
+	}
+	LOGF("Sampler: sampling busiest thread tid=%lu (%.0f ms/s)\n", static_cast<unsigned long>(busiest),
+	     static_cast<double>(most) / 1e4 / 3.0);
+	Run(thread, StackBounds {0x10000, 0x7fffffff0000ull}, "busy");
+}
+
 } // namespace
 
 void StartForCurrentThread(const char* name) {
 	const char* wanted = std::getenv("KYTY_SAMPLE_THREAD");
+	if (wanted != nullptr && std::strcmp(wanted, "busiest") == 0 && std::strcmp(name, "gpu") == 0) {
+		std::thread(SampleBusiest, GetCurrentThreadId()).detach();
+		return;
+	}
 	if (wanted == nullptr || std::strcmp(wanted, name) != 0) {
 		return;
 	}
