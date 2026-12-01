@@ -27,8 +27,7 @@ $ErrorActionPreference = "Stop"
 if (-not $Configs) { $Configs = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) "autotest-configs.json" }
 
 Add-Type -AssemblyName System.Drawing
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type @"
+Add-Type -ReferencedAssemblies System.Drawing @"
 using System;
 using System.Runtime.InteropServices;
 public static class KytyInput {
@@ -39,6 +38,28 @@ public static class KytyInput {
 	[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int cmd);
 	[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
 	[DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+	[StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+	[DllImport("user32.dll")] static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
+	[DllImport("user32.dll")] static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
+	// The window's client area at half size; PW_RENDERFULLCONTENT reads GPU-presented content.
+	public static bool CaptureWindow(IntPtr hwnd, string path) {
+		RECT rect;
+		if (!GetClientRect(hwnd, out rect)) return false;
+		int width = rect.Right - rect.Left, height = rect.Bottom - rect.Top;
+		if (width <= 0 || height <= 0) return false;
+		using (var bitmap = new System.Drawing.Bitmap(width, height)) {
+			using (var graphics = System.Drawing.Graphics.FromImage(bitmap)) {
+				var hdc = graphics.GetHdc();
+				bool ok = PrintWindow(hwnd, hdc, 1u | 2u); // PW_CLIENTONLY | PW_RENDERFULLCONTENT
+				graphics.ReleaseHdc(hdc);
+				if (!ok) return false;
+			}
+			using (var small = new System.Drawing.Bitmap(bitmap, width / 2, height / 2)) {
+				small.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+			}
+		}
+		return true;
+	}
 	static void Key(ushort vk, ushort scan, bool up) {
 		var input = new INPUT[1];
 		input[0].type = 1;
@@ -63,21 +84,16 @@ public static class KytyInput {
 }
 "@
 
-function Save-Screenshot([string] $Path) {
-	$bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-	$bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
-	$graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+# Captures only the emulator window's own content (PrintWindow), never the desktop around it, so
+# other windows can't end up in published results.
+function Save-Screenshot([System.Diagnostics.Process] $Process, [string] $Path) {
+	$Process.Refresh()
+	$hwnd = $Process.MainWindowHandle
+	if ($hwnd -eq [IntPtr]::Zero) { return }
 	try {
-		$graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
-		# Half size keeps the artifact small and is enough to spot black patches.
-		$small = New-Object System.Drawing.Bitmap $bitmap, ([int]($bounds.Width / 2)), ([int]($bounds.Height / 2))
-		$small.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
-		$small.Dispose()
+		if (-not [KytyInput]::CaptureWindow($hwnd, $Path)) { Write-Warning "Window capture failed" }
 	} catch {
-		Write-Warning "Screenshot failed: $_"
-	} finally {
-		$graphics.Dispose()
-		$bitmap.Dispose()
+		Write-Warning "Window capture failed: $_"
 	}
 }
 
@@ -151,7 +167,7 @@ foreach ($config in $selected) {
 		}
 		Start-Sleep -Seconds ([int]$timing.menu_tap_interval_seconds)
 	}
-	if (-not $crashed) { Save-Screenshot (Join-Path $out "menu.png") }
+	if (-not $crashed) { Save-Screenshot $process (Join-Path $out "menu.png") }
 	# Street loading, then the measurement window.
 	$measureStart = [int]$timing.settle_until_seconds
 	$end = $measureStart + $measure
@@ -162,7 +178,7 @@ foreach ($config in $selected) {
 			$process.Refresh()
 			if ($process.MainWindowHandle -ne [IntPtr]::Zero) { [KytyInput]::Focus($process.MainWindowHandle) }
 			Start-Sleep -Seconds 1
-			Save-Screenshot (Join-Path $out "street.png")
+			Save-Screenshot $process (Join-Path $out "street.png")
 			$shot = $true
 		}
 		Start-Sleep -Seconds 2
