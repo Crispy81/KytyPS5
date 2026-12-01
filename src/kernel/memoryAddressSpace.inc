@@ -113,6 +113,10 @@ public:
 	}
 
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_size; }
+	// Moves after every change of the page-to-backing table.
+	[[nodiscard]] uint64_t MapGeneration() const {
+		return m_map_generation.load(std::memory_order_acquire);
+	}
 
 	void ZeroRange(uint64_t backing_offset, uint64_t size) {
 		std::memset(m_backing_base + backing_offset, 0, size);
@@ -291,6 +295,7 @@ private:
 			}
 			entries[page % BucketPages].store(entry, std::memory_order_relaxed);
 		}
+		m_map_generation.fetch_add(1, std::memory_order_acq_rel);
 	}
 
 	void ClearPages(uint64_t vaddr, uint64_t size) {
@@ -298,6 +303,7 @@ private:
 			m_pages[page / BucketPages].load(std::memory_order_relaxed)[page % BucketPages].store(
 			    0, std::memory_order_relaxed);
 		}
+		m_map_generation.fetch_add(1, std::memory_order_acq_rel);
 	}
 
 	static void SetFailure(FailureReason* out, FailureReason reason) {
@@ -459,6 +465,7 @@ private:
 #endif
 
 	uint8_t*                                                     m_backing_base = nullptr;
+	std::atomic<uint64_t>                                        m_map_generation {1};
 	uint64_t                                                     m_size         = 0;
 	std::array<std::atomic<std::atomic<uint32_t>*>, BucketCount> m_pages {};
 };
@@ -518,6 +525,7 @@ public:
 
 	[[nodiscard]] uint64_t GetGranularity() const { return m_granularity; }
 	[[nodiscard]] uint64_t GetBackingBase() const { return m_backing->GetBackingBase(); }
+	[[nodiscard]] uint64_t MapGeneration() const { return m_backing->MapGeneration(); }
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_backing->GetBackingSize(); }
 
 	void ZeroBacking(uint64_t backing_offset, uint64_t size) {

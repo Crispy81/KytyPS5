@@ -897,23 +897,32 @@ bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value) {
 		return false;
 	}
 	struct Entry {
-		uint64_t page       = UINT64_MAX;
-		uint64_t generation = 0;
+		uint64_t page           = UINT64_MAX;
+		uint64_t generation     = 0;
+		uint64_t map_generation = 0;
+		uint64_t host           = 0; // The page's backing alias.
 	};
 	thread_local std::array<Entry, 1024> memo {};
-	const auto page       = vaddr >> PageBits;
-	auto&      entry      = memo[page % memo.size()];
-	const auto generation = buffers.DirtyGeneration();
-	if (entry.page != page || entry.generation != generation) {
+	const auto page           = vaddr >> PageBits;
+	auto&      entry          = memo[page % memo.size()];
+	const auto generation     = buffers.DirtyGeneration();
+	const auto map_generation = g_guest_address_space->MapGeneration();
+	if (entry.page != page || entry.generation != generation ||
+	    entry.map_generation != map_generation) {
 		const auto base = page << PageBits;
 		constexpr uint64_t PageBytes = uint64_t {1} << PageBits;
 		if (!IsGpuAddressRange(base, PageBytes) || buffers.HasReadbackInflight(base, PageBytes) ||
 		    buffers.NeedsGpuSync(base, PageBytes)) {
 			return false;
 		}
-		entry = {page, generation};
+		const auto host = g_guest_address_space->ContiguousAlias(base, PageBytes);
+		if (host == 0) {
+			return false;
+		}
+		entry = {page, generation, map_generation, host};
 	}
-	return TryReadBacking(vaddr, value, sizeof(uint32_t));
+	*value = *reinterpret_cast<const volatile uint32_t*>(entry.host + (vaddr & ((uint64_t {1} << PageBits) - 1u)));
+	return true;
 }
 
 void ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size) {
