@@ -34,6 +34,10 @@ public:
 	SpecGuard& operator=(const SpecGuard&) = delete;
 
 	[[nodiscard]] static bool Requested();
+	// KYTY_SPEC_SRT=2: decides as usual but still waits, and counts how often a speculated value
+	// would have been wrong. No guards are recorded.
+	[[nodiscard]] static bool DryRun();
+	void RecordDry(bool matched) { (matched ? m_dry_hits : m_dry_misses)++; }
 
 	// The draw or dispatch about to be prepared: forgets the last one's speculation.
 	void BeginWork() { m_entries.clear(); m_addresses.clear(); }
@@ -87,6 +91,7 @@ private:
 	bool                             m_condition = false;
 	uint64_t                         m_guards = 0, m_skips = 0, m_speculated = 0;
 	uint64_t                         m_report_tick = 0;
+	uint64_t                         m_dry_hits = 0, m_dry_misses = 0;
 };
 
 } // namespace Libs::Graphics

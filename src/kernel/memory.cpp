@@ -832,9 +832,24 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size, const char*
 			// KYTY_SPEC_SRT: an SRT walker word that held its value may be read now, guarded.
 			const bool walker = std::string_view {reason} == "gpu-thread-backing-read" &&
 			                    size == sizeof(uint32_t) && buffers.GetSpecGuard() != nullptr;
-			if (walker && buffers.TrySpeculateRead(vaddr, static_cast<uint32_t*>(data))) {
+			uint32_t guess = 0;
+			const bool dry = walker && Graphics::SpecGuard::DryRun();
+			const bool guessed = walker && buffers.TrySpeculateRead(vaddr, dry ? &guess : static_cast<uint32_t*>(data));
+			if (guessed && !dry) {
 				return true;
 			}
+			struct DryCheck {
+				Graphics::BufferCache& buffers;
+				uint64_t               vaddr;
+				uint32_t               guess;
+				bool                   active;
+				~DryCheck() {
+					uint32_t actual = 0;
+					if (active && TryReadBacking(vaddr, &actual, sizeof(actual))) {
+						buffers.GetSpecGuard()->RecordDry(actual == guess);
+					}
+				}
+			} dry_check {buffers, vaddr, guess, guessed && dry};
 			uint32_t before = 0;
 			const bool learn = walker && TryReadBacking(vaddr, &before, sizeof(before));
 			struct Learn {

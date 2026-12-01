@@ -23,6 +23,14 @@ bool SpecGuard::Requested() {
 	return enabled;
 }
 
+bool SpecGuard::DryRun() {
+	static const bool dry = [] {
+		const char* text = std::getenv("KYTY_SPEC_SRT");
+		return text != nullptr && std::strcmp(text, "2") == 0;
+	}();
+	return dry;
+}
+
 SpecGuard::SpecGuard(GraphicContext& graphics, CommandScheduler& scheduler)
     : m_graphics(graphics), m_scheduler(scheduler) {
 	m_predicates = std::make_unique<Buffer>(
@@ -71,9 +79,12 @@ bool SpecGuard::TrySpeculate(uint64_t vaddr, uint64_t device_address, uint32_t v
 	    m_entries.size() >= 4096) {
 		return false;
 	}
+	m_speculated++;
+	if (DryRun()) {
+		return true;
+	}
 	m_entries.push_back({device_address, value, 0});
 	m_addresses.push_back(vaddr);
-	m_speculated++;
 	return true;
 }
 
@@ -187,10 +198,12 @@ void SpecGuard::Poll() {
 	const auto  now  = std::chrono::steady_clock::now();
 	if (now - last >= std::chrono::seconds(5)) {
 		const double seconds = std::chrono::duration<double>(now - last).count();
-		LOGF("SpecGuard: %.0f speculated reads/s, %.0f guarded draws/s, %.1f skipped draws/s\n",
+		LOGF("SpecGuard: %.0f speculated reads/s, %.0f guarded draws/s, %.1f skipped draws/s, "
+		     "dry run %.0f/s right %.1f/s wrong\n",
 		     static_cast<double>(m_speculated) / seconds, static_cast<double>(m_guards) / seconds,
-		     static_cast<double>(m_skips) / seconds);
-		m_speculated = m_guards = m_skips = 0;
+		     static_cast<double>(m_skips) / seconds, static_cast<double>(m_dry_hits) / seconds,
+		     static_cast<double>(m_dry_misses) / seconds);
+		m_speculated = m_guards = m_skips = m_dry_hits = m_dry_misses = 0;
 		last = now;
 	}
 }
