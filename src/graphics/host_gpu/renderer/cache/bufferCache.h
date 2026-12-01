@@ -159,13 +159,13 @@ public:
 		return m_dirty_generation.load(std::memory_order_acquire);
 	}
 	[[nodiscard]] bool HasReadbackInflight(uint64_t vaddr, uint64_t size);
-	// KYTY_WALKER_MEMO: 0 off; 1 clean-page memo only, any write binding or readback start moves
-	// the dirty generation; 2 (default) only new GPU-written bytes move it, and speculated words
-	// are memoized too.
+	// KYTY_WALKER_MEMO: 0 off; 1 (default) page memo, any write binding or readback start moves
+	// the dirty generation; 2 only new GPU-written bytes move it, and speculated words are
+	// memoized too (measured no faster than 1).
 	[[nodiscard]] static int WalkerMemoLevel() {
 		static const int level = [] {
 			const char* text = std::getenv("KYTY_WALKER_MEMO");
-			return text == nullptr || *text == '\0' ? 2 : std::clamp(std::atoi(text), 0, 2);
+			return text == nullptr || *text == '\0' ? 1 : std::clamp(std::atoi(text), 0, 2);
 		}();
 		return level;
 	}
