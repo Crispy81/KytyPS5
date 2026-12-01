@@ -490,7 +490,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	    m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 16);
 	EXIT_IF(null_id != NULL_BUFFER_ID);
 	SetVulkanObjectNameF(m_graphics.device, GetBuffer(null_id).Handle(), "Kyty.NullBuffer");
-	if (SpecGuard::Requested() && m_graphics.external_memory_host_enabled) {
+	if (SpecGuard::Requested()) {
 		m_spec_guard = std::make_unique<SpecGuard>(m_graphics, m_scheduler);
 	}
 	if (!m_graphics.CanReportMemoryUsage()) {
@@ -787,8 +787,10 @@ bool BufferCache::TrySpeculateRead(uint64_t vaddr, uint32_t* value) {
 	if (owner == nullptr || !*owner) {
 		return false;
 	}
+	// Guest memory holds the word's last value (downloaded, or written in place under zero
+	// copy); the guard compares it with the GPU copy, which is current when the guard runs.
 	const auto& buffer = m_slot_buffers[*owner];
-	if (!buffer.IsZeroCopy() || !buffer.IsInBounds(vaddr, sizeof(uint32_t)) ||
+	if (!buffer.IsInBounds(vaddr, sizeof(uint32_t)) ||
 	    !LibKernel::Memory::TryReadBacking(vaddr, value, sizeof(uint32_t))) {
 		return false;
 	}

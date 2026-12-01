@@ -17,7 +17,7 @@ class CommandBuffer;
 class CommandScheduler;
 struct GraphicContext;
 
-// KYTY_SPEC_SRT=1 (with KYTY_ZERO_COPY): guarded speculation of SRT walker reads.
+// KYTY_SPEC_SRT=1: guarded speculation of SRT walker reads.
 //
 // A draw's SRT walker often reads guest words that an earlier dispatch of the same frame writes,
 // so the GPU thread waited for the GPU before every such draw. Those words mostly hold the same

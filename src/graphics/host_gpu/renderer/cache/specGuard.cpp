@@ -18,7 +18,7 @@ namespace Libs::Graphics {
 bool SpecGuard::Requested() {
 	static const bool enabled = [] {
 		const char* text = std::getenv("KYTY_SPEC_SRT");
-		return text != nullptr && *text != '\0' && *text != '0' && ZeroCopyRequested();
+		return text != nullptr && *text != '\0' && *text != '0';
 	}();
 	return enabled;
 }
