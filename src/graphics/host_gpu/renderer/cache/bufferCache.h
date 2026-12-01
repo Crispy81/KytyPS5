@@ -203,6 +203,8 @@ private:
 	std::mutex                                        m_precise_budget_mutex;
 	std::unordered_map<uint64_t, uint32_t>            m_precise_budget;
 	uint64_t                                          m_precise_budget_epoch = 0;
+	std::unordered_map<uint64_t, uint32_t>            m_precise_store_budget; // Under the mutex.
+	uint64_t                                          m_precise_store_epoch = 0;
 	// Diagnostics: GPU write bindings by start address (end, count, last shader-bound tick).
 	struct BindWrite {
 		uint64_t end   = 0;

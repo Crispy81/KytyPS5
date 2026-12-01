@@ -1196,6 +1196,7 @@ struct PreciseStats {
 	std::atomic<uint64_t> fallbacks {0};
 	std::atomic<uint64_t> raced {0};
 	std::atomic<uint64_t> budget_rejects {0};
+	std::atomic<uint64_t> store_budget_rejects {0};
 	std::atomic<uint64_t> uploads {0};
 	std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
 };
@@ -1219,13 +1220,19 @@ uint32_t PreciseBudget() {
 	}();
 	return budget;
 }
-// KYTY_PRECISE_STORES=1: a plain store may overwrite GPU-written bytes without a readback.
-bool PreciseStores() {
-	static const bool enabled = [] {
+// KYTY_PRECISE_STORES=N: a plain store may overwrite GPU-written bytes without a readback, up to
+// N times per page per second (1 picks the default). Each keeps the page protected, so a page
+// stored to more often is cheaper to read back once and hand to the CPU.
+uint32_t PreciseStoreBudget() {
+	static const uint32_t budget = [] {
 		const char* text = std::getenv("KYTY_PRECISE_STORES");
-		return text != nullptr && *text != '\0' && *text != '0';
+		if (text == nullptr) {
+			return uint32_t {0};
+		}
+		const auto value = std::strtoul(text, nullptr, 10);
+		return value == 1 ? uint32_t {64} : static_cast<uint32_t>(value);
 	}();
-	return enabled;
+	return budget;
 }
 } // namespace
 
@@ -1247,7 +1254,22 @@ bool BufferCache::BeginPreciseAccess(uint64_t fault_vaddr, bool is_write, uint32
 	// for a cache line; a write that reaches GPU bytes is caught after it runs.
 	const auto probe_end = std::min(page + TRACKER_PAGE_SIZE, fault_vaddr + (is_write ? 1 : 64));
 	// A plain store replaces its bytes whatever the GPU wrote there.
-	const bool plain_store = is_write && store_width != 0 && PreciseStores();
+	bool plain_store = is_write && store_width != 0 && PreciseStoreBudget() != 0;
+	if (plain_store) {
+		const auto epoch = static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::seconds>(
+		        std::chrono::steady_clock::now().time_since_epoch())
+		        .count());
+		std::scoped_lock lock(m_precise_budget_mutex);
+		if (epoch != m_precise_store_epoch) {
+			m_precise_store_budget.clear();
+			m_precise_store_epoch = epoch;
+		}
+		if (++m_precise_store_budget[page] > PreciseStoreBudget()) {
+			g_precise_stats.store_budget_rejects.fetch_add(1, std::memory_order_relaxed);
+			plain_store = false;
+		}
+	}
 	if (!plain_store) {
 		std::shared_lock lock(m_gpu_modified_mutex);
 		if (m_gpu_modified_ranges.Intersects(fault_vaddr, probe_end - fault_vaddr)) {
@@ -1510,10 +1532,12 @@ void BufferCache::ReportPreciseStats() {
 	const auto raced     = rate(g_precise_stats.raced);
 	const auto rejects   = rate(g_precise_stats.budget_rejects);
 	const auto uploads   = rate(g_precise_stats.uploads);
+	const auto stores    = rate(g_precise_stats.store_budget_rejects);
 	LOGF("PreciseFaults: %" PRIu64 " accesses/s (%" PRIu64 " writes, %" PRIu64 " reads, %" PRIu64
 	     " unchanged), %" PRIu64 " patch runs/s (%" PRIu64 " B/s, %" PRIu64 " uploads/s), %" PRIu64
-	     " fallbacks/s, %" PRIu64 " raced/s, %" PRIu64 " over budget/s\n",
-	     accesses, writes, reads, unchanged, runs, bytes, uploads, fallbacks, raced, rejects);
+	     " fallbacks/s, %" PRIu64 " raced/s, %" PRIu64 " over budget/s, %" PRIu64
+	     " stores over budget/s\n",
+	     accesses, writes, reads, unchanged, runs, bytes, uploads, fallbacks, raced, rejects, stores);
 }
 
 } // namespace Libs::Graphics
