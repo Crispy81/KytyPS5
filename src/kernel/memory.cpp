@@ -836,6 +836,9 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size, const char*
 			const bool dry = walker && Graphics::SpecGuard::DryRun();
 			const bool guessed = walker && buffers.TrySpeculateRead(vaddr, dry ? &guess : static_cast<uint32_t*>(data));
 			if (guessed && !dry) {
+				if (Graphics::SpecGuard::Unguarded()) {
+					NoteSpeculatedWalkerWord(buffers, vaddr);
+				}
 				return true;
 			}
 			struct DryCheck {
@@ -880,6 +883,30 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size, const char*
 	return TryReadBacking(vaddr, data, size);
 }
 
+namespace {
+// KYTY_SPEC_SRT=3: a walker word once speculated keeps speculating (nothing bans it), so later
+// loads read its backing directly while the dirty and map generations hold.
+struct SpeculatedWord {
+	uint64_t address        = UINT64_MAX;
+	uint64_t generation     = 0;
+	uint64_t map_generation = 0;
+	uint64_t host           = 0;
+};
+thread_local std::array<SpeculatedWord, 8192> g_speculated_words {};
+
+SpeculatedWord& SpeculatedSlot(uint64_t vaddr) {
+	return g_speculated_words[((vaddr >> 2u) * 0x9E3779B97F4A7C15ull) >> (64u - 13u)];
+}
+
+void NoteSpeculatedWalkerWord(Graphics::BufferCache& buffers, uint64_t vaddr) {
+	const auto host = g_guest_address_space->ContiguousAlias(vaddr, sizeof(uint32_t));
+	if (host != 0) {
+		SpeculatedSlot(vaddr) = {vaddr, buffers.DirtyGeneration(),
+		                         g_guest_address_space->MapGeneration(), host};
+	}
+}
+} // namespace
+
 bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value) {
 	// SRT walkers load a few hundred thousand words a second, mostly from pages without GPU
 	// writes. A page seen clean is read straight from the backing until the buffer cache's dirty
@@ -907,6 +934,11 @@ bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value) {
 	auto&      entry          = memo[page % memo.size()];
 	const auto generation     = buffers.DirtyGeneration();
 	const auto map_generation = g_guest_address_space->MapGeneration();
+	if (const auto& word = SpeculatedSlot(vaddr); word.address == vaddr &&
+	    word.generation == generation && word.map_generation == map_generation) {
+		*value = *reinterpret_cast<const volatile uint32_t*>(word.host);
+		return true;
+	}
 	if (entry.page != page || entry.generation != generation ||
 	    entry.map_generation != map_generation) {
 		const auto base = page << PageBits;

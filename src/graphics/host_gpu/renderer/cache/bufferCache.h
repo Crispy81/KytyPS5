@@ -150,8 +150,9 @@ public:
 	}
 	// Waits until off-thread readbacks over the range have written their bytes to guest memory.
 	void WaitReadbacksPublished(uint64_t vaddr, uint64_t size) { WaitInflightPublished(vaddr, size); }
-	// Changes whenever a range may gain GPU-written bytes or an off-thread readback starts, so a
-	// range seen clean (no NeedsGpuSync, no readback in flight) stays clean while it holds.
+	// Changes whenever a range gains GPU-written bytes, so a range seen clean (no NeedsGpuSync, no
+	// readback in flight) stays clean while it holds: readbacks only start over GPU-written
+	// bytes, and their windows publish only those.
 	[[nodiscard]] uint64_t DirtyGeneration() const {
 		return m_dirty_generation.load(std::memory_order_acquire);
 	}
@@ -273,6 +274,7 @@ private:
 		uint64_t tick  = 0;
 	};
 	std::map<uint64_t, BindWrite> m_bind_writes;
+	static bool                   DirtyOriginEnabled();
 	void                          LogDirtyOrigin(const char* reason, uint64_t vaddr);
 	void                          LogDirtyOriginAlways(const char* reason, uint64_t vaddr);
 	// One per TileManager::ColorClearSlots key slot.

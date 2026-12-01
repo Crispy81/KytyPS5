@@ -633,7 +633,19 @@ struct ReadbackProfile {
 ReadbackProfile g_readback_profile;
 } // namespace
 
+// KYTY_DIRTY_ORIGIN=1: record write bindings and log which ones cover a readback.
+bool BufferCache::DirtyOriginEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_DIRTY_ORIGIN");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+
 void BufferCache::LogDirtyOrigin(const char* reason, uint64_t vaddr) {
+	if (!DirtyOriginEnabled()) {
+		return;
+	}
 	// Once per 4 KiB page: which dirty range and which write bindings cover a readback.
 	static std::mutex                   mutex;
 	static std::unordered_set<uint64_t> pages;
@@ -989,7 +1001,6 @@ bool BufferCache::ReadMemoryOffThread(uint64_t vaddr, uint64_t size, bool is_wri
 			std::scoped_lock lock(m_inflight_mutex);
 			m_inflight.push_back({plan.start, plan.end, plan.published->get_future().share(),
 			                      plan.finished->get_future().share()});
-			m_dirty_generation.fetch_add(1, std::memory_order_acq_rel);
 		});
 		if (plan.done) {
 			return true;
@@ -1345,7 +1356,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
 	if (is_written) {
 		WatchAddressLog("bind-write", vaddr, size, 0);
-		{
+		if (DirtyOriginEnabled()) {
 			if (m_bind_writes.size() > 200000) {
 				m_bind_writes.clear();
 			}
@@ -1359,8 +1370,11 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			m_zc_written[id.index].Add(vaddr, size);
 		} else {
 			std::unique_lock modified_lock(m_gpu_modified_mutex);
-			m_gpu_modified_ranges.Add(vaddr, size);
-			m_dirty_generation.fetch_add(1, std::memory_order_acq_rel);
+			// Rebinding an already GPU-written range changes nothing a clean-page reader saw.
+			if (!m_gpu_modified_ranges.Contains(vaddr, size)) {
+				m_gpu_modified_ranges.Add(vaddr, size);
+				m_dirty_generation.fetch_add(1, std::memory_order_acq_rel);
+			}
 		}
 		if (!buffer.write_pending) {
 			buffer.write_pending = true;
