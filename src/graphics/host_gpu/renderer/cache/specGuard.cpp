@@ -23,6 +23,9 @@ namespace {
 // page fault; a word outside GPU memory is read directly (a fault there is handled as usual).
 uint32_t WalkerLoad(uint64_t address) {
 	uint32_t value = 0;
+	if (LibKernel::Memory::TryReadWalkerWord(address, &value)) {
+		return value;
+	}
 	if (LibKernel::Memory::TryReadBufferBacking(address, &value, sizeof(value))) {
 		return value;
 	}

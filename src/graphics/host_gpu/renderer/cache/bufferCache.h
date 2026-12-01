@@ -144,6 +144,12 @@ public:
 	}
 	// Waits until off-thread readbacks over the range have written their bytes to guest memory.
 	void WaitReadbacksPublished(uint64_t vaddr, uint64_t size) { WaitInflightPublished(vaddr, size); }
+	// Changes whenever a range may gain GPU-written bytes or an off-thread readback starts, so a
+	// range seen clean (no NeedsGpuSync, no readback in flight) stays clean while it holds.
+	[[nodiscard]] uint64_t DirtyGeneration() const {
+		return m_dirty_generation.load(std::memory_order_acquire);
+	}
+	[[nodiscard]] bool HasReadbackInflight(uint64_t vaddr, uint64_t size);
 	void               RunGarbageCollector();
 	// Work recording now carries the writes of the buffers bound for writing since the last call.
 	void CommitWriteTicks(uint64_t tick);
@@ -223,6 +229,7 @@ private:
 	uint64_t                               m_zc_known_tick = 0;
 	std::mutex            m_inflight_mutex;
 	std::vector<Inflight> m_inflight;
+	std::atomic<uint64_t> m_dirty_generation {1};
 	// Held shared while a game thread copies out of a buffer's mapping; erasing a buffer takes it.
 	std::shared_mutex m_readback_lifetime_mutex;
 	void ReportPreciseStats();

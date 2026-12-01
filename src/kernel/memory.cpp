@@ -880,6 +880,42 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size, const char*
 	return TryReadBacking(vaddr, data, size);
 }
 
+bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value) {
+	// SRT walkers load a few hundred thousand words a second, mostly from pages without GPU
+	// writes. A page seen clean is read straight from the backing until the buffer cache's dirty
+	// generation moves (KYTY_WALKER_MEMO=0 turns this off).
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_WALKER_MEMO");
+		return text == nullptr || *text != '0';
+	}();
+	constexpr uint64_t PageBits = 12;
+	if (!enabled || g_gpu_resources == nullptr || (vaddr & 3u) != 0u) {
+		return false;
+	}
+	auto& buffers = GetGpuResources().GetBufferCache();
+	if (buffers.ZeroCopyEnabled() || !Graphics::GuestGpu::IsGpuThread()) {
+		return false;
+	}
+	struct Entry {
+		uint64_t page       = UINT64_MAX;
+		uint64_t generation = 0;
+	};
+	thread_local std::array<Entry, 1024> memo {};
+	const auto page       = vaddr >> PageBits;
+	auto&      entry      = memo[page % memo.size()];
+	const auto generation = buffers.DirtyGeneration();
+	if (entry.page != page || entry.generation != generation) {
+		const auto base = page << PageBits;
+		constexpr uint64_t PageBytes = uint64_t {1} << PageBits;
+		if (!IsGpuAddressRange(base, PageBytes) || buffers.HasReadbackInflight(base, PageBytes) ||
+		    buffers.NeedsGpuSync(base, PageBytes)) {
+			return false;
+		}
+		entry = {page, generation};
+	}
+	return TryReadBacking(vaddr, value, sizeof(uint32_t));
+}
+
 void ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size) {
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size) ||
 	    !Graphics::GuestGpu::IsGpuThread() ||

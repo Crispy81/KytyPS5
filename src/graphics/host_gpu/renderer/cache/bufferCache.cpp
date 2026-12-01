@@ -865,6 +865,13 @@ bool BufferCache::OffThreadReadbacks() {
 	return enabled;
 }
 
+bool BufferCache::HasReadbackInflight(uint64_t vaddr, uint64_t size) {
+	std::scoped_lock lock(m_inflight_mutex);
+	return std::ranges::any_of(m_inflight, [&](const Inflight& entry) {
+		return entry.start < vaddr + size && vaddr < entry.end;
+	});
+}
+
 void BufferCache::WaitInflightPublished(uint64_t vaddr, uint64_t size) {
 	if (!OffThreadReadbacks()) {
 		return;
@@ -982,6 +989,7 @@ bool BufferCache::ReadMemoryOffThread(uint64_t vaddr, uint64_t size, bool is_wri
 			std::scoped_lock lock(m_inflight_mutex);
 			m_inflight.push_back({plan.start, plan.end, plan.published->get_future().share(),
 			                      plan.finished->get_future().share()});
+			m_dirty_generation.fetch_add(1, std::memory_order_acq_rel);
 		});
 		if (plan.done) {
 			return true;
@@ -1352,6 +1360,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		} else {
 			std::unique_lock modified_lock(m_gpu_modified_mutex);
 			m_gpu_modified_ranges.Add(vaddr, size);
+			m_dirty_generation.fetch_add(1, std::memory_order_acq_rel);
 		}
 		if (!buffer.write_pending) {
 			buffer.write_pending = true;
