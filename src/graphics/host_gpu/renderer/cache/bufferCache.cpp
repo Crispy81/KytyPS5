@@ -1496,7 +1496,21 @@ bool BufferCache::IsColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t
 	return true;
 }
 
+void BufferCache::WatchColorMetadata(uint64_t vaddr, uint64_t size) {
+	if (size == 0) {
+		return;
+	}
+	std::scoped_lock lock(m_watched_metadata_mutex);
+	m_watched_metadata.Add(vaddr, size);
+}
+
 void BufferCache::ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size) {
+	{
+		std::scoped_lock lock(m_watched_metadata_mutex);
+		if (m_watched_metadata.Intersects(vaddr, size)) {
+			m_watched_metadata_generation.fetch_add(1, std::memory_order_acq_rel);
+		}
+	}
 	for (auto& checked: m_checked_color_metadata) {
 		checked.Subtract(vaddr, size);
 	}

@@ -151,6 +151,8 @@ private:
 	bool                                              m_held_filter = false; // KYTY_HELD_FILTER.
 	bool                                              m_held_full   = true; // Retry all held.
 	std::vector<uint32_t>                             m_dcc;  // Metadata clears apply per draw.
+	// Watched metadata generation and Image::serials at the last m_dcc retry (KYTY_DCC_GATE).
+	std::pair<uint64_t, uint64_t>                     m_dcc_gate {0, 0};
 	std::vector<std::pair<uint64_t, ImageId>>         m_away; // Serial, image: not read layout.
 	uint64_t                                          m_held_serial = 0; // Image::serials.
 	std::deque<std::pair<uint64_t, uint32_t>>         m_retired; // Tick, element.

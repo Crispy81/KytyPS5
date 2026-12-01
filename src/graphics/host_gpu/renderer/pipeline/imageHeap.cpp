@@ -9,6 +9,8 @@
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/render.h"
+
+#include <cstdlib>
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "kernel/memory.h"
@@ -549,8 +551,20 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		stale = true;
 		return true;
 	};
-	// Discovery applies the color metadata clears written since the last draw.
-	std::erase_if(m_dcc, retry);
+	// Discovery applies the color metadata clears written since the last draw. Unless their
+	// metadata may have changed or an image was created since the last pass, a pass finds the
+	// same images and no clears (KYTY_DCC_GATE=0 retries on every draw).
+	static const bool dcc_gate = [] {
+		const char* text = std::getenv("KYTY_DCC_GATE");
+		return text == nullptr || *text != '0';
+	}();
+	const std::pair<uint64_t, uint64_t> dcc_state {
+	    m_context.GetBufferCache().WatchedColorMetadataGeneration(),
+	    Image::serials.load(std::memory_order_relaxed)};
+	if (!dcc_gate || stale || dcc_state != m_dcc_gate) {
+		m_dcc_gate = dcc_state;
+		std::erase_if(m_dcc, retry);
+	}
 	// Held elements retry once an image is created, such as a render target of their extent.
 	// With KYTY_HELD_FILTER, only those whose data an image registration, unregistration or heap
 	// release overlapped retry, and all of them once per suspend point.
@@ -591,7 +605,11 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			element.serial     = image.serial;
 			binding.layout     = image.ReadLayout();
 			binding.image_view = textures.FindTexture(binding.image_id, binding.desc);
-			if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) m_dcc.push_back(index);
+			if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) {
+				m_dcc.push_back(index);
+				m_context.GetBufferCache().WatchColorMetadata(
+				    binding.desc.info.metadata.range.address, binding.desc.info.metadata.range.size);
+			}
 			m_away.emplace_back(image.serial, binding.image_id);
 		} else if (!binding.desc.info.data.Empty()) {
 			m_held.push_back({index, binding.desc.info.data});
