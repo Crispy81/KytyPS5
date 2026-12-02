@@ -209,11 +209,14 @@ foreach ($config in $selected) {
 	# the emulator plays the inputs itself (KYTY_INPUT_SCRIPT), so the PC stays usable.
 	# "foreground": true keeps the old focus-and-SendInput way.
 	$background = -not [bool]$config.foreground
-	Remove-Item Env:KYTY_HIDDEN_WINDOW, Env:KYTY_INPUT_SCRIPT, Env:KYTY_TRACE_AT -ErrorAction SilentlyContinue
+	# The config may set KYTY_TRACE_AT itself; F9 inputs add to it.
+	$configTraces = @()
+	if ($env:KYTY_TRACE_AT) { $configTraces = @($env:KYTY_TRACE_AT.Split(",")) }
+	Remove-Item Env:KYTY_HIDDEN_WINDOW, Env:KYTY_INPUT_SCRIPT -ErrorAction SilentlyContinue
 	if ($background) {
 		$culture = [Globalization.CultureInfo]::InvariantCulture
 		$entries = @()
-		$traces = @()
+		$traces = @($configTraces)
 		$scripted = @($config.inputs | Where-Object { $null -ne $_ })
 		if ($scripted.Count -gt 0) {
 			foreach ($step in $scripted) {

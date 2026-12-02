@@ -8,15 +8,13 @@
   },
   "configs": [
     {
-      "name": "requiem-defaults",
-      "env": {}
-    },
-    {
       "name": "deadspace-trace",
       "game": "D:\\*PPSA03845*;D:\\*Dead Space*;D:\\*DeadSpace*",
       "env": {
         "KYTY_TRACE_DRAWS": "1",
-        "KYTY_TRACE_AT": "28,46"
+        "KYTY_TRACE_AT": "11,46",
+        "KYTY_ASYNC_SHADERS": "0",
+        "KYTY_ASYNC_PIPELINES": "0"
       },
       "backup_saves": true,
       "inputs": [
