@@ -177,11 +177,24 @@ bottleneck**. The GPU is only ~45% busy and the CPU is ~18% of 16 threads.
   - One crash: no error in the log.
   - The other: an access violation at a system-DLL `pc` (0x7ffc…) writing 0x4817.
 - **Device-lost crash.** Seen earlier around tick 73k; it hasn't reappeared since.
-- **Hair flicker.**
-  - The ambient-probe compute shader `bfe7841f1e299378` writes garbage into a 16×16 image on about
-    1 frame in 4.
-  - The first NaN comes from a scalar load (pc 0x9c) returning 0xffffffff.
-  - The V# tables it reads may be GPU-written, so the probed addresses may be stale.
+- **Hair flicker (parked 2026-12-02).**
+  - Shows only in the New Game intro cutscene (the autotest reaches it: `newgame` configs,
+    `backup_saves`). Short hair shows white specks (e.g. the bald man at ~108 s).
+  - The specks are finite over-bright values (up to ~6e4; the scene is ~1-150), not NaN/Inf:
+    the bloom downsample `07aa704cbd1ebe08` exports values up to 62464 with almost no NaN/Inf,
+    and they arrive already big from its scene-colour IMAGE_LOAD (NaN trace origin 32768).
+  - Ruled out: SRT speculation (same with `KYTY_SPEC_SRT=0`), the scale constants of
+    `c8716bc9bbe108e9` (1920x1080, 1/1920, 1/1080), `V_CVT_PKRTZ_F16_F32` (RTZ), NaN->int
+    conversion (0), DPP inactive-lane reads (0), the clamp modifier (NClamp, NaN->0).
+  - `c8716bc9bbe108e9` makes NaN at 0x130 (`vcc_hi * rcp(depth term)` = 0 * inf on far pixels),
+    but its stores go through `.clamp` ops, so it looks hardware-accurate; the F9 snapshot's 72%
+    NaN for its target is likely a format mismatch in the trace's decode.
+  - The earlier lead, the ambient-probe shader `bfe7841f1e299378`, had no NaN inputs in the
+    cutscene.
+  - Next: snapshot every image each pass writes in the speck frame, decoded in its real format,
+    and find the first holding values over 1000 (`KYTY_TRACE_EXTREME=1000`, `KYTY_TRACE_AT`).
+    Tools: `KYTY_NAN_TRACE_SHADER`, `KYTY_NAN_TRACE_BIG`, `KYTY_DUMP_SHADER_IR`,
+    `KYTY_PROBE_PATHS`.
 
 ## What the 2026-12 profiles show
 

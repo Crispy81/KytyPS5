@@ -163,7 +163,13 @@ $KnownSwitches = @(
 	"KYTY_WATCH_ADDR", "KYTY_FULL_BARRIERS", "KYTY_ASYNC_READBACKS", "KYTY_RELAXED_SYNC"
 )
 
-if (-not (Test-Path -LiteralPath $Game)) { throw "Game not found: $Game (set KYTY_REQUIEM_GAME)" }
+# A config's "game" (a path or wildcard pattern, e.g. "D:\*PPSA03845*") overrides -Game for it.
+function Resolve-ConfigGame($Config) {
+	if (-not $Config.game) { return $Game }
+	$match = Get-Item -Path ([string]$Config.game) -ErrorAction SilentlyContinue | Select-Object -First 1
+	if ($null -eq $match) { return $null }
+	return $match.FullName
+}
 if (-not (Test-Path $TestDir)) { throw "Test folder not found: $TestDir (set KYTY_TEST_DIR)" }
 New-Item -ItemType Directory -Force -Path $Results | Out-Null
 $Results = (Resolve-Path $Results).Path
@@ -181,6 +187,9 @@ if ($Only) {
 	$selected = @($selected | Where-Object { $names -contains $_.name })
 }
 if ($selected.Count -eq 0) { throw "No configurations selected" }
+if (@($selected | Where-Object { -not $_.game }).Count -gt 0 -and -not (Test-Path -LiteralPath $Game)) {
+	throw "Game not found: $Game (set KYTY_REQUIEM_GAME)"
+}
 
 $summary = @()
 foreach ($config in $selected) {
@@ -254,7 +263,14 @@ foreach ($config in $selected) {
 		Remove-Item -LiteralPath $cacheBackup -Recurse -Force -ErrorAction SilentlyContinue
 		Move-Item -LiteralPath $cache -Destination $cacheBackup
 	}
-	$arguments = @("--game", "`"$Game`"", "--hdr", "--occlusion-queries",
+	$configGame = Resolve-ConfigGame $config
+	if ($null -eq $configGame) {
+		Write-Warning "$($name): game not found for pattern $($config.game)"
+		$summary += New-Object PSObject -Property ([ordered]@{ name = $name; crashed = $true; samples = 0; first_error = "game not found: $($config.game)" })
+		continue
+	}
+	Write-Host "Game: $configGame"
+	$arguments = @("--game", "`"$configGame`"", "--hdr", "--occlusion-queries",
 	               "--printf-direction", "File", "--printf-output-file", "_kyty.txt")
 	$started = Get-Date
 	$process = Start-Process -FilePath (Join-Path $TestDir "kyty_emulator.exe") -ArgumentList $arguments `

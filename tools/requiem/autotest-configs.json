@@ -8,52 +8,79 @@
   },
   "configs": [
     {
-      "name": "newgame-probe-c8716",
-      "env": {
-        "KYTY_PROBE_PATHS": "c8716bc9bbe108e9|0+368:4,8+16:2"
-      },
+      "name": "deadspace-scout",
+      "game": "D:\\*PPSA03845*",
+      "env": {},
       "backup_saves": true,
       "inputs": [
         {
-          "at": 40,
+          "at": 30,
           "key": "Cross"
         },
         {
-          "at": 44,
-          "key": "Down"
-        },
-        {
-          "at": 46.5,
-          "key": "Down"
-        },
-        {
-          "at": 49,
+          "at": 36,
           "key": "Cross"
         },
         {
-          "at": 53,
+          "at": 42,
           "key": "Cross"
         },
         {
-          "at": 57,
+          "at": 48,
           "key": "Cross"
         },
         {
-          "at": 61,
+          "at": 54,
           "key": "Cross"
         },
         {
-          "at": 65,
+          "at": 60,
           "key": "Cross"
         },
         {
-          "at": 70,
+          "at": 66,
+          "key": "Cross"
+        },
+        {
+          "at": 72,
+          "key": "Cross"
+        },
+        {
+          "at": 78,
+          "key": "Cross"
+        },
+        {
+          "at": 84,
+          "key": "Cross"
+        },
+        {
+          "at": 90,
+          "key": "Cross"
+        },
+        {
+          "at": 96,
+          "key": "Cross"
+        },
+        {
+          "at": 102,
+          "key": "Cross"
+        },
+        {
+          "at": 108,
+          "key": "Cross"
+        },
+        {
+          "at": 114,
+          "key": "Cross"
+        },
+        {
+          "at": 120,
           "key": "Cross"
         }
       ],
-      "shots_every": 2,
-      "shots_from": 95,
-      "shots_until": 125
+      "shots_every": 3,
+      "shots_from": 10,
+      "shots_until": 178
     }
   ]
 }
