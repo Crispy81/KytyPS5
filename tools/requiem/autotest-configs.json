@@ -12,7 +12,7 @@
 			"game": "D:\\*PPSA03845*;D:\\*Dead Space*;D:\\*DeadSpace*",
 			"env": {
 				"KYTY_TRACE_DRAWS": "1",
-				"KYTY_TRACE_AT": "150,172"
+				"KYTY_TRACE_AT": "215,265"
 			},
 			"backup_saves": true,
 			"inputs": [
@@ -103,8 +103,9 @@
 			],
 			"shots_every": 3,
 			"shots_from": 10,
-			"shots_until": 178,
-			"fresh_saves": true
+			"shots_until": 298,
+			"fresh_saves": true,
+			"measure_seconds": 180
 		}
 	]
 }
