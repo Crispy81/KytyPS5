@@ -201,6 +201,9 @@ public:
 
 	// Reads the shaders and registers bound in `command` into the state's shader stages.
 	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state);
+	// While set, graphics shaders and pipelines compile on the calling thread instead of
+	// dropping the draw until a worker finishes.
+	void SetSyncCompile(bool sync) { m_sync_compile = sync; }
 	// Null skips the dispatch.
 	const ShaderModule* GetComputeProgram(const HW::ComputeShaderInfo& regs,
 	                                      ShaderComputeInputInfo&      input_info);
@@ -257,6 +260,7 @@ private:
 	std::filesystem::path         m_driver_cache_path;
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
 	bool                          m_driver_cache_dirty = false;
+	bool                          m_sync_compile       = false;
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
 	// KYTY_ASYNC_PIPELINES (default on): graphics pipelines a worker is still creating, by their map entry
 	// (whose handles stay null, so draws skip, until the worker finishes).

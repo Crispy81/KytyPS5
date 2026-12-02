@@ -641,8 +641,27 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	}
 	if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 		if (AsyncShadersEnabled()) {
-			return CompileModuleAsync(entry->second, entry->first, options, std::move(translated),
-			                          push_data, input_info);
+			auto* module = CompileModuleAsync(entry->second, entry->first, options,
+			                                  std::move(translated), push_data, input_info);
+			if (!m_sync_compile) {
+				return module;
+			}
+			// A draw that must not be dropped waits for the worker (also when an earlier draw
+			// already queued this compile), within a safety limit.
+			auto& program  = entry->second;
+			const auto end = std::chrono::steady_clock::now() + std::chrono::seconds {60};
+			for (;;) {
+				AdoptFinishedModules();
+				const auto* found = program.call_source ? program.FindModule<true>(runtime, push_data)
+				                                        : program.FindModule<false>(runtime, push_data);
+				if (found != nullptr) {
+					return bind(*found);
+				}
+				if (std::chrono::steady_clock::now() >= end) {
+					return nullptr;
+				}
+				std::this_thread::sleep_for(std::chrono::microseconds {200});
+			}
 		}
 	}
 	return bind(CompileModule(entry->second, entry->first, options, std::move(translated),
@@ -1307,7 +1326,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	auto& pipeline        = iter->second;
 	if (!inserted) {
 		if (pipeline.pipeline == nullptr) {
-			AdoptPendingPipeline(pipeline, false);
+			AdoptPendingPipeline(pipeline, m_sync_compile);
 		}
 		return pipeline;
 	}
@@ -1319,7 +1338,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		}
 	}
 
-	if (AsyncPipelinesEnabled()) {
+	if (AsyncPipelinesEnabled() && !m_sync_compile) {
 		// The worker gets copies: a program's module list can grow and move its modules.
 		std::array<std::shared_ptr<const ShaderModule>, 4> copies;
 		for (size_t i = 0; i < stages.size(); i++) {
