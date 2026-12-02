@@ -295,6 +295,12 @@ foreach ($config in $selected) {
 		}
 		Remove-Item -LiteralPath $savesBackup -Recurse -Force -ErrorAction SilentlyContinue
 		Copy-Item -LiteralPath $saves -Destination $savesBackup -Recurse
+		# "fresh_saves": true starts without saves (a new game from the start); the saves come
+		# back afterwards.
+		if ([bool]$config.fresh_saves) {
+			Remove-Item -LiteralPath $saves -Recurse -Force -ErrorAction SilentlyContinue
+			New-Item -ItemType Directory -Force -Path $saves | Out-Null
+		}
 	}
 	if ($cold) {
 		Remove-Item -LiteralPath $cacheBackup -Recurse -Force -ErrorAction SilentlyContinue
