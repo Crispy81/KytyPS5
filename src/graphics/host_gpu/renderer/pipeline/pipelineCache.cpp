@@ -13,6 +13,8 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
+#include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/cache/traceCapture.h"
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -536,6 +538,15 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	m_lookup_key.stage           = options.stage;
 	m_lookup_key.hash            = params.hash;
 	m_lookup_key.user_data_count = params.user_data_count;
+	// Trace capture: the decoded code of every shader the traced frames use.
+	if (TextureCacheTraceActive() && TraceCapture::Enabled() && !params.code.empty() &&
+	    TraceCapture::WantShader(static_cast<int>(options.stage), params.hash)) {
+		auto dump_options      = options;
+		dump_options.back_code = params.back_code;
+		const auto dump_source = ShaderRecompiler::PrepareShaderSource(params.code, dump_options);
+		TraceCapture::Shader(ShaderRecompiler::StageName(options.stage), params.hash,
+		                     ShaderRecompiler::Decoder::ProgramToString(dump_source.decoded));
+	}
 	AdoptFinishedModules();
 	decltype(m_program_cache)::iterator entry;
 	{

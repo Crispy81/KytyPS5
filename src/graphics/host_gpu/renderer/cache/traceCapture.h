@@ -1,0 +1,39 @@
+#ifndef KYTY_GRAPHICS_HOST_GPU_RENDERER_CACHE_TRACE_CAPTURE_H_
+#define KYTY_GRAPHICS_HOST_GPU_RENDERER_CACHE_TRACE_CAPTURE_H_
+
+#include "graphics/host_gpu/vulkanCommon.h"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+// Full frame capture during an F9 / KYTY_TRACE_AT trace: a PNG of every colour and depth target
+// each time a draw or dispatch changes it, the decoded code of every shader used, and an index
+// tying them to the log's TraceDraw lines. On whenever a trace runs (KYTY_CAPTURE=0 turns it
+// off); files go to KYTY_CAPTURE_DIR (default "_capture").
+namespace Libs::Graphics::TraceCapture {
+
+[[nodiscard]] bool Enabled() noexcept;
+
+// Called when a trace is armed: starts a new numbered trace folder and resets the file cap.
+void BeginTrace() noexcept;
+
+// Whether the image format is one the capture can turn into a picture.
+[[nodiscard]] bool FormatSupported(vk::Format format, bool depth) noexcept;
+
+// Bytes of readback in flight; snapshots are skipped past the budget so a trace cannot exhaust
+// memory. Release is called once the readback has been consumed.
+[[nodiscard]] bool Reserve(uint64_t bytes) noexcept;
+void               Release(uint64_t bytes) noexcept;
+
+// Queues one readback to be written as a PNG (when it changed since the image's last picture).
+void Image(std::string label, uint64_t frame, uint32_t id, uint64_t address, vk::Format format,
+           uint32_t width, uint32_t height, bool depth, const uint8_t* data, uint64_t size);
+
+// True the first time a shader is seen in this run.
+[[nodiscard]] bool WantShader(int stage, uint64_t hash);
+void               Shader(const char* stage, uint64_t hash, std::string text);
+
+} // namespace Libs::Graphics::TraceCapture
+
+#endif

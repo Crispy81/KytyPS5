@@ -160,7 +160,8 @@ $KnownSwitches = @(
 	"KYTY_PRECISE_FAULTS", "KYTY_GUEST_BARRIERS", "KYTY_BAR_READBACK", "KYTY_BAR_VERIFY",
 	"KYTY_IMAGE_POOL", "KYTY_HELD_FILTER", "KYTY_PRECISE_STORES", "KYTY_HOT_SYSMEM", "KYTY_RESOLVE_MEMO", "KYTY_OFFTHREAD_READBACK", "KYTY_READBACK_CHANGE", "KYTY_ZERO_COPY", "KYTY_SPEC_SRT", "KYTY_WALKER_MEMO", "KYTY_DCC_GATE", "KYTY_DIRTY_ORIGIN", "KYTY_ASYNC_PIPELINES", "KYTY_EAGER_FLUSH", "KYTY_ASYNC_SHADERS", "KYTY_HIDDEN_WINDOW", "KYTY_INPUT_SCRIPT", "KYTY_TRACE_AT", "KYTY_DUMP_SHADER_IR", "KYTY_NAN_TRACE_BIG", "KYTY_TRACE_EXTREME", "KYTY_PROBE_PATHS", "KYTY_TRACE_DRAWS", "KYTY_SHADER_CODE_SYNC", "KYTY_GPU_PROFILE", "KYTY_PERF_LOG", "KYTY_HOST_PROFILE",
 	"KYTY_SAMPLE_THREAD", "KYTY_NAN_TRACE_SHADER", "KYTY_EXPORT_WATCH", "KYTY_PROBE_CS", "KYTY_PROBE_CS_SYNC",
-	"KYTY_WATCH_ADDR", "KYTY_FULL_BARRIERS", "KYTY_ASYNC_READBACKS", "KYTY_RELAXED_SYNC"
+	"KYTY_WATCH_ADDR", "KYTY_FULL_BARRIERS", "KYTY_ASYNC_READBACKS", "KYTY_RELAXED_SYNC",
+	"KYTY_CAPTURE", "KYTY_CAPTURE_DIR", "KYTY_CAPTURE_MAX", "KYTY_CAPTURE_FULL", "KYTY_CAPTURE_BUDGET_MB"
 )
 
 # A config's "game" (a path or wildcard pattern, e.g. "D:\*PPSA03845*") overrides -Game for it.
@@ -270,6 +271,11 @@ foreach ($config in $selected) {
 
 	$log = Join-Path $TestDir "_kyty.txt"
 	Remove-Item $log -ErrorAction SilentlyContinue
+	# Trace captures (pictures of every render target per draw, shader code) land here and are
+	# packed into the results.
+	$capture = Join-Path $TestDir "_capture"
+	Remove-Item -LiteralPath $capture -Recurse -Force -ErrorAction SilentlyContinue
+	$env:KYTY_CAPTURE_DIR = $capture
 	# "cold_cache": true runs with an empty shader and pipeline cache (to measure compile
 	# stutter); the kept cache comes back afterwards.
 	$cache = Join-Path $TestDir "_PipelineCache"
@@ -448,6 +454,15 @@ foreach ($config in $selected) {
 		$errors = @("no log written")
 	}
 	$perf | Set-Content (Join-Path $out "perf.txt")
+	if (Test-Path $log) {
+		# Every trace line, kept even when the full log is too large to upload.
+		Select-String -Path $log -Pattern "^(TextureTrace|TraceDraw|TraceDepth|Capture|Key:|Input script)" |
+			ForEach-Object { $_.Line } | Set-Content (Join-Path $out "trace.txt")
+	}
+	if (Test-Path $capture) {
+		Compress-Archive -Path (Join-Path $capture "*") -DestinationPath (Join-Path $out "capture.zip") -Force
+		Remove-Item -LiteralPath $capture -Recurse -Force -ErrorAction SilentlyContinue
+	}
 
 	$median = Get-Median $fps
 	$row = [ordered]@{

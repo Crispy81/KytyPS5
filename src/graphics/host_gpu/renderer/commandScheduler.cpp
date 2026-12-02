@@ -590,10 +590,10 @@ void CommandScheduler::TraceGpuWork(const char* kind, uint64_t shader, uint64_t 
 		     secondary);
 	}
 	if (TextureCacheTraceActive()) {
-		LOGF("TextureTrace work %s shader=0x%016" PRIx64 " ps=0x%016" PRIx64 " a=%" PRIu64
+		const auto seq = TextureCacheTraceWork(kind, shader, secondary);
+		LOGF("TextureTrace work #%06u %s shader=0x%016" PRIx64 " ps=0x%016" PRIx64 " a=%" PRIu64
 		     " b=%" PRIu64 " c=0x%" PRIx64 "\n",
-		     kind, shader, secondary, a, b, c);
-		TextureCacheTraceWork(kind, shader, secondary);
+		     seq, kind, shader, secondary, a, b, c);
 	}
 	ProfileMark(kind, shader, secondary);
 	Context().GetBufferCache().CommitWriteTicks(CurrentTick());
