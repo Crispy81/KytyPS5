@@ -211,9 +211,31 @@ bool Matches(Plan* plan, const Program& program, uint64_t* source_base) {
 		return false;
 	}
 
+	// The anchor's bytes can occur many times in the module (a common instruction), so every
+	// placement is tried, plus offsets taken as relative to the module base, and the one where
+	// the most cheats find their bytes wins. Enabled cheats must all match.
+	bool     found_any  = false;
+	uint64_t best_base  = 0;
+	size_t   best_score = 0;
+	const auto consider = [&](uint64_t base) {
+		size_t score = 0;
+		for (auto& mod: plan->mods) {
+			if (TranslateMod(&mod, program, base)) {
+				score++;
+			} else if (mod.enabled) {
+				return;
+			}
+		}
+		if (!found_any || score > best_score) {
+			found_any  = true;
+			best_base  = base;
+			best_score = score;
+		}
+	};
+	consider(0);
 	const auto* ehdr = program.elf->GetEhdr();
 	const auto* phdr = program.elf->GetPhdr();
-	for (Elf64_Half index = 0; index < ehdr->e_phnum; index++) {
+	for (Elf64_Half index = 0; index < ehdr->e_phnum && best_score < plan->mods.size(); index++) {
 		const auto& segment = phdr[index];
 		if ((segment.p_type != PT_LOAD && segment.p_type != PT_OS_RELRO) ||
 		    segment.p_filesz < anchor->off.size()) {
@@ -222,22 +244,23 @@ bool Matches(Plan* plan, const Program& program, uint64_t* source_base) {
 
 		const auto* begin = reinterpret_cast<const uint8_t*>(program.base_vaddr + segment.p_vaddr);
 		const auto* end   = begin + segment.p_filesz;
-		for (const auto* current = begin; current < end;) {
+		for (const auto* current = begin; current < end && best_score < plan->mods.size();) {
 			const auto* found = std::search(current, end, anchor->off.begin(), anchor->off.end());
 			if (found == end) {
 				break;
 			}
 			const auto rva = static_cast<uint64_t>(found - begin) + segment.p_vaddr;
 			if (anchor->source_address >= rva) {
-				*source_base = anchor->source_address - rva;
-				if (TranslateAndValidate(plan, program, *source_base)) {
-					return true;
-				}
+				consider(anchor->source_address - rva);
 			}
 			current = found + 1;
 		}
 	}
-	return false;
+	if (!found_any || best_score == 0) {
+		return false;
+	}
+	*source_base = best_base;
+	return TranslateAndValidate(plan, program, best_base);
 }
 
 void ReleaseCaves(std::vector<uint64_t>* cave_pages) {
