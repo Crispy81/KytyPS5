@@ -73,8 +73,11 @@ std::vector<uint8_t> StoreHeader(const GraphicContext& graphics) {
 	if (stamp == 0) {
 		return {};
 	}
-	Writer header;
-	IoAll(header, stamp, SpirvProfile(graphics),
+	// Bump when pipelineCache.cpp changes what it passes to the recompiler; that file is not part
+	// of the build stamp, so pipeline-creation edits keep the store.
+	constexpr uint32_t CompileInputsVersion = 1;
+	Writer             header;
+	IoAll(header, stamp, CompileInputsVersion, SpirvProfile(graphics),
 	      graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize);
 	return std::move(header.bytes);
 }

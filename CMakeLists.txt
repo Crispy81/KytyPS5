@@ -987,20 +987,21 @@ endif()
 add_executable(kyty_emulator "${KYTY_SOURCE_DIR}/main.cpp" ${kyty_emulator_src})
 
 # The shader store keeps compiled shaders and pipelines across runs. Its key is a hash of the code
-# that encodes its records (the recompiler, the pipeline cache and the structures they store), so
-# builds that leave that code alone keep the store, and changing it rebuilds the store. Editing an
-# input reruns this configure step, so the key cannot go stale.
+# that produces or encodes its records (the recompiler, the shader input structures, the record
+# encoder and the pipeline key definitions), so builds that leave that code alone keep the store,
+# and changing it rebuilds the store. Pipeline creation, the texture cache and the renderer are
+# left out: pipelines are created again from their keys at start-up, and edits there used to throw
+# the whole store away, so every such build began with minutes of compiling. Editing an input
+# reruns this configure step, so the key cannot go stale.
 file(GLOB_RECURSE kyty_shader_store_inputs CONFIGURE_DEPENDS
 	"${KYTY_SOURCE_DIR}/graphics/shader/*.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/*.h"
-	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/*.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/*.h"
 )
 file(GLOB kyty_shader_store_headers CONFIGURE_DEPENDS
 	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/*.h"
-	"${KYTY_SOURCE_DIR}/graphics/host_gpu/*.h"
-	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/*.h"
-	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/image/*.h"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/vulkanCommon.h"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/pipelineSerialization.cpp"
 )
 list(APPEND kyty_shader_store_inputs ${kyty_shader_store_headers})
 list(SORT kyty_shader_store_inputs)
