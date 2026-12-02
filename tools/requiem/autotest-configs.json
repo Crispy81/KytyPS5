@@ -8,8 +8,11 @@
   },
   "configs": [
     {
-      "name": "newgame-bg",
-      "env": {},
+      "name": "nantrace-nospec",
+      "env": {
+        "KYTY_NAN_TRACE_SHADER": "e7f6880d7b3bb9da,07aa704cbd1ebe08,c8716bc9bbe108e9",
+        "KYTY_SPEC_SRT": "0"
+      },
       "backup_saves": true,
       "inputs": [
         {
@@ -53,12 +56,12 @@
           "key": "Cross"
         }
       ],
-      "shots_every": 3,
-      "shots_from": 20,
-      "shots_until": 130
+      "shots_every": 2,
+      "shots_from": 95,
+      "shots_until": 125
     },
     {
-      "name": "newgame-nantrace",
+      "name": "nantrace-spec",
       "env": {
         "KYTY_NAN_TRACE_SHADER": "e7f6880d7b3bb9da,07aa704cbd1ebe08,c8716bc9bbe108e9"
       },
