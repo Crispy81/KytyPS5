@@ -207,16 +207,35 @@ bool AsyncShadersEnabled() {
 
 class PipelineWorkers {
 public:
+	// A queued job runs once, on a worker or, when a draw must not wait behind the queue, on the
+	// thread that needs it (RunNow).
+	struct Task {
+		std::function<void()> run;
+		std::atomic<bool>     claimed {false};
+	};
+	using Handle = std::shared_ptr<Task>;
+
 	static PipelineWorkers& Get() {
 		static PipelineWorkers workers;
 		return workers;
 	}
-	void Submit(std::function<void()> job) {
+	Handle Submit(std::function<void()> job) {
+		auto task = std::make_shared<Task>();
+		task->run = std::move(job);
 		{
 			std::scoped_lock lock(m_mutex);
-			m_jobs.push_back(std::move(job));
+			m_jobs.push_back(task);
 		}
 		m_cv.notify_one();
+		return task;
+	}
+	// Runs a job that no worker has started yet on the calling thread; false when one has.
+	static bool RunNow(const Handle& task) {
+		if (task == nullptr || task->claimed.exchange(true)) {
+			return false;
+		}
+		task->run();
+		return true;
 	}
 
 private:
@@ -228,19 +247,19 @@ private:
 	}
 	void Run() {
 		for (;;) {
-			std::function<void()> job;
+			Handle task;
 			{
 				std::unique_lock lock(m_mutex);
 				m_cv.wait(lock, [this] { return !m_jobs.empty(); });
-				job = std::move(m_jobs.front());
+				task = std::move(m_jobs.front());
 				m_jobs.pop_front();
 			}
-			job();
+			RunNow(task);
 		}
 	}
-	std::mutex                        m_mutex;
-	std::condition_variable           m_cv;
-	std::deque<std::function<void()>> m_jobs;
+	std::mutex         m_mutex;
+	std::condition_variable m_cv;
+	std::deque<Handle> m_jobs;
 };
 
 } // namespace
@@ -251,6 +270,7 @@ struct PipelineCache::PendingModule {
 	uint64_t              job     = 0;
 	ShaderModule          module;
 	std::vector<uint32_t> spirv;
+	PipelineWorkers::Handle task;
 };
 
 template <typename InputInfo>
@@ -269,7 +289,11 @@ ShaderModule* PipelineCache::CompileModuleAsync(Program& program, const ProgramK
 	const Program* const program_address = &program;
 	inputs.Raw(&program_address, sizeof(program_address));
 	const auto job = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
-	if (m_pending_modules.contains(job)) {
+	if (const auto found = m_pending_modules.find(job); found != m_pending_modules.end()) {
+		// A draw that must not be dropped compiles a still-queued job itself.
+		if (m_sync_compile) {
+			PipelineWorkers::RunNow(found->second->task);
+		}
 		return nullptr;
 	}
 	auto pending     = std::make_shared<PendingModule>();
@@ -284,7 +308,7 @@ ShaderModule* PipelineCache::CompileModuleAsync(Program& program, const ProgramK
 	auto user_data = std::make_shared<std::vector<uint32_t>>(options.user_data.begin(),
 	                                                         options.user_data.end());
 	auto source    = std::make_shared<ShaderRecompiler::TranslateResult>(std::move(translated));
-	PipelineWorkers::Get().Submit([this, pending, info_copy, user_data, source, options,
+	pending->task = PipelineWorkers::Get().Submit([this, pending, info_copy, user_data, source, options,
 	                               push_data]() mutable {
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::ShadersCompiled,
 		                                         Common::DebugCounters::Counter::ShaderCompileNs,
@@ -325,6 +349,9 @@ ShaderModule* PipelineCache::CompileModuleAsync(Program& program, const ProgramK
 		m_finished_modules.push_back(pending);
 		m_finished_count.fetch_add(1, std::memory_order_release);
 	});
+	if (m_sync_compile) {
+		PipelineWorkers::RunNow(pending->task);
+	}
 	return nullptr;
 }
 
@@ -354,6 +381,7 @@ struct PipelineCache::PendingPipeline {
 	std::condition_variable cv;
 	bool                    done = false;
 	Pipeline                result;
+	PipelineWorkers::Handle task;
 };
 
 void PipelineCache::AdoptPendingPipeline(Pipeline& pipeline, bool wait) {
@@ -362,6 +390,10 @@ void PipelineCache::AdoptPendingPipeline(Pipeline& pipeline, bool wait) {
 		return;
 	}
 	auto& pending = *it->second;
+	if (wait) {
+		// A job no worker has started yet runs here rather than behind the queue.
+		PipelineWorkers::RunNow(pending.task);
+	}
 	{
 		std::unique_lock lock(pending.mutex);
 		if (!pending.done) {
@@ -1348,7 +1380,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		}
 		auto pending = std::make_shared<PendingPipeline>();
 		m_pending_pipelines.emplace(&pipeline, pending);
-		PipelineWorkers::Get().Submit([pending, key, copies, &graphics = m_graphics,
+		pending->task = PipelineWorkers::Get().Submit([pending, key, copies, &graphics = m_graphics,
 		                               cache = m_driver_cache] {
 			std::array<const ShaderModule*, 4> worker_stages {};
 			for (size_t i = 0; i < copies.size(); i++) {

@@ -19,6 +19,7 @@
 #include "graphics/shader/recompiler/ir/passes/SsaRewrite.h"
 
 #include <algorithm>
+#include <unordered_map>
 #include <array>
 #include <chrono>
 #include <fmt/format.h>
@@ -699,6 +700,42 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	     static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
 	                               std::chrono::steady_clock::now() - emit_begin)
 	                               .count()));
+	// Very large modules make the driver compile for seconds: log where their words go (SPIR-V
+	// opcode numbers with their word totals, and the IR opcodes that produced them).
+	if (spirv.size() >= 300000) {
+		std::unordered_map<uint32_t, uint64_t> spv_words;
+		for (size_t at = 5; at < spirv.size();) {
+			const uint32_t count = spirv[at] >> 16u;
+			spv_words[spirv[at] & 0xffffu] += count;
+			at += std::max<uint32_t>(count, 1u);
+		}
+		std::vector<std::pair<uint64_t, uint32_t>> spv_top;
+		for (const auto& [op, words]: spv_words) spv_top.emplace_back(words, op);
+		std::sort(spv_top.rbegin(), spv_top.rend());
+		std::string spv_text;
+		for (size_t i = 0; i < std::min<size_t>(spv_top.size(), 16); i++) {
+			spv_text += fmt::format(" op{}={}", spv_top[i].second, spv_top[i].first);
+		}
+		std::unordered_map<std::string_view, uint64_t> ir_counts;
+		uint64_t                                       ir_total = 0;
+		for (const auto* block: ir.blocks) {
+			for (const auto& inst: *block) {
+				ir_counts[IR::ValueOpcodeName(inst.GetOpcode())]++;
+				ir_total++;
+			}
+		}
+		std::vector<std::pair<uint64_t, std::string_view>> ir_top;
+		for (const auto& [name, count]: ir_counts) ir_top.emplace_back(count, name);
+		std::sort(ir_top.rbegin(), ir_top.rend());
+		std::string ir_text;
+		for (size_t i = 0; i < std::min<size_t>(ir_top.size(), 20); i++) {
+			ir_text += fmt::format(" {}={}", ir_top[i].second, ir_top[i].first);
+		}
+		LOGF("ShaderSize %s hash=0x%016" PRIx64 " words=%" PRIu64 " blocks=%" PRIu64
+		     " ir=%" PRIu64 " spirv:%s ir:%s\n",
+		     stage, ir.shader_hash, static_cast<uint64_t>(spirv.size()),
+		     static_cast<uint64_t>(ir.blocks.size()), ir_total, spv_text.c_str(), ir_text.c_str());
+	}
 	CompileResult result;
 	result.spirv   = std::move(spirv);
 	result.program = std::move(ir);
