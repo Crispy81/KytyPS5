@@ -839,10 +839,10 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		// are never dropped for an asynchronous compile: games feed those values back frame
 		// after frame, so one skipped draw leaves garbage that blows the picture out for good.
 		const auto& rt0   = buffer.GetRegisters().GetRenderTarget(0);
-		const bool  small = rt0.base.addr != 0 && rt0.attrib2.width + 1u <= 1024u &&
+		const bool  small_target = rt0.base.addr != 0 && rt0.attrib2.width + 1u <= 1024u &&
 		                   rt0.attrib2.height + 1u <= 1024u;
 		auto&       cache = m_context.GetPipelineCache();
-		cache.SetSyncCompile(small);
+		cache.SetSyncCompile(small_target);
 		cache.GetGraphicsPrograms(buffer, state);
 	}
 	KYTY_HOST_SCOPE("draw.targets");
