@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <unordered_map>
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 
@@ -234,7 +235,13 @@ void LogStatistics(const std::string& label, uint64_t frame, uint32_t id, uint64
 	std::array<double, 4> sum {}, low {}, high {};
 	low.fill(std::numeric_limits<double>::max());
 	high.fill(std::numeric_limits<double>::lowest());
-	uint64_t nan = 0, inf = 0, texels = 0;
+	// KYTY_TRACE_EXTREME=<value>: the magnitude that flags an image (default 60000).
+	static const double extreme_limit = [] {
+		const char* text  = std::getenv("KYTY_TRACE_EXTREME");
+		const double value = text != nullptr ? std::strtod(text, nullptr) : 0.0;
+		return value > 0.0 ? value : 60000.0;
+	}();
+	uint64_t nan = 0, inf = 0, texels = 0, over = 0;
 	uint32_t channels = 0;
 	for (uint64_t offset = 0; offset + texel_size <= size; offset += texel_size) {
 		std::array<double, 4> value {};
@@ -251,6 +258,9 @@ void LogStatistics(const std::string& label, uint64_t frame, uint32_t id, uint64
 				inf++;
 				continue;
 			}
+			if (std::abs(value[c]) >= extreme_limit) {
+				over++;
+			}
 			sum[c] += value[c];
 			low[c]  = std::min(low[c], value[c]);
 			high[c] = std::max(high[c], value[c]);
@@ -263,7 +273,7 @@ void LogStatistics(const std::string& label, uint64_t frame, uint32_t id, uint64
 		static std::unordered_map<uint32_t, bool> flagged;
 		bool extreme = nan != 0 || inf != 0;
 		for (uint32_t c = 0; c < channels && texels != 0; c++) {
-			extreme = extreme || high[c] >= 60000.0 || low[c] <= -60000.0;
+			extreme = extreme || high[c] >= extreme_limit || low[c] <= -extreme_limit;
 		}
 		std::scoped_lock lock {flagged_mutex};
 		auto&            was = flagged[id];
@@ -278,9 +288,9 @@ void LogStatistics(const std::string& label, uint64_t frame, uint32_t id, uint64
 		                            sum[c] / static_cast<double>(texels), high[c]);
 	}
 	LOGF("TextureTrace %s frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " %s %ux%u hash=%016" PRIx64
-	     " nan=%" PRIu64 " inf=%" PRIu64 "%s\n",
+	     " nan=%" PRIu64 " inf=%" PRIu64 " over=%" PRIu64 "%s\n",
 	     label.c_str(), frame, id, address, vk::to_string(format).c_str(), width, height, hash, nan,
-	     inf, texels == 0 ? " (format not decoded)" : channel_text.c_str());
+	     inf, over, texels == 0 ? " (format not decoded)" : channel_text.c_str());
 }
 
 } // namespace TextureTrace

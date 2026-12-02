@@ -8,11 +8,9 @@
   },
   "configs": [
     {
-      "name": "newgame-bright",
+      "name": "newgame-extreme",
       "env": {
-        "KYTY_NAN_TRACE_SHADER": "07aa704cbd1ebe08",
-        "KYTY_NAN_TRACE_BIG": "1000",
-        "KYTY_DUMP_SHADER_IR": "07aa704cbd1ebe08"
+        "KYTY_TRACE_EXTREME": "1000"
       },
       "backup_saves": true,
       "inputs": [
@@ -51,6 +49,14 @@
         {
           "at": 70,
           "key": "Cross"
+        },
+        {
+          "at": 104,
+          "key": "F9"
+        },
+        {
+          "at": 112,
+          "key": "F9"
         }
       ],
       "shots_every": 2,
