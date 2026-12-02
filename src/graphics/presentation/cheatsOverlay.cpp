@@ -1,5 +1,7 @@
 #include "graphics/presentation/cheatsOverlay.h"
 
+#include "common/logging/log.h"
+
 #include "imgui.h"
 #include "loader/gamePatch.h"
 
@@ -26,8 +28,11 @@ bool CheatsPanelVisible() noexcept {
 }
 
 void ToggleCheatsPanel() noexcept {
-	g_visible.store(!g_visible.load(std::memory_order_acquire), std::memory_order_release);
+	const bool visible = !g_visible.load(std::memory_order_acquire);
+	g_visible.store(visible, std::memory_order_release);
 	g_revision.fetch_add(1, std::memory_order_acq_rel);
+	LOGF("Cheats panel: %s (F3), %zu cheats loaded\n", visible ? "shown" : "hidden",
+	     Loader::GamePatch::ListCheats().size());
 }
 
 bool CheatsPanelKey(int32_t sdl_keycode) noexcept {
@@ -65,6 +70,11 @@ uint64_t CheatsPanelRevision() noexcept {
 void DrawCheatsPanel(vk::Extent2D extent) {
 	if (!CheatsPanelVisible()) {
 		return;
+	}
+	static uint64_t drawn_revision = 0;
+	if (const auto revision = g_revision.load(std::memory_order_acquire); revision != drawn_revision) {
+		drawn_revision = revision;
+		LOGF("Cheats panel: drawing at %ux%u\n", extent.width, extent.height);
 	}
 	const auto list  = Loader::GamePatch::ListCheats();
 	const auto pages = std::max<size_t>(1, (list.size() + PageSize - 1) / PageSize);

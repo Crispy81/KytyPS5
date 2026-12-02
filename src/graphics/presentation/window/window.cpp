@@ -496,6 +496,9 @@ void WindowContext::ProcessEvent(double time_s) {
 				return;
 			}
 		}
+		if (pressed && event->key.key >= SDLK_F1 && event->key.key <= SDLK_F12) {
+			LOGF("Key: F%d pressed\n", static_cast<int>(event->key.key - SDLK_F1) + 1);
+		}
 		switch (event->key.key) {
 			case SDLK_F3:
 				if (pressed) {
