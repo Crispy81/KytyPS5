@@ -185,12 +185,12 @@ void ValidateShaderSpirv(const char* stage, uint64_t shader_hash,
 	     shader_hash, messages.c_str());
 }
 
-// KYTY_ASYNC_PIPELINES=1: new graphics pipelines are created on worker threads, and draws that
+// KYTY_ASYNC_PIPELINES (on; =0 turns it off): new graphics pipelines are created on worker threads, and draws that
 // need one skip until it is ready, instead of the GPU thread stalling on the driver compile.
 bool AsyncPipelinesEnabled() {
 	static const bool enabled = [] {
 		const char* text = std::getenv("KYTY_ASYNC_PIPELINES");
-		return text != nullptr && *text != '\0' && *text != '0';
+		return text == nullptr || *text != '0'; // On unless set to 0.
 	}();
 	return enabled;
 }
@@ -198,7 +198,7 @@ bool AsyncPipelinesEnabled() {
 bool AsyncShadersEnabled() {
 	static const bool enabled = [] {
 		const char* text = std::getenv("KYTY_ASYNC_SHADERS");
-		return text != nullptr && *text != '\0' && *text != '0';
+		return text == nullptr || *text != '0'; // On unless set to 0.
 	}();
 	return enabled;
 }

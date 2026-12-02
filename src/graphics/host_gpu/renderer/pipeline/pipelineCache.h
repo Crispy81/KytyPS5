@@ -258,7 +258,7 @@ private:
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
 	bool                          m_driver_cache_dirty = false;
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
-	// KYTY_ASYNC_PIPELINES=1: graphics pipelines a worker is still creating, by their map entry
+	// KYTY_ASYNC_PIPELINES (default on): graphics pipelines a worker is still creating, by their map entry
 	// (whose handles stay null, so draws skip, until the worker finishes).
 	struct PendingPipeline;
 	std::unordered_map<const Pipeline*, std::shared_ptr<PendingPipeline>>      m_pending_pipelines;
@@ -275,7 +275,7 @@ private:
 	                            ShaderRecompiler::CompileOptions       options,
 	                            ShaderRecompiler::TranslateResult      translated,
 	                            ShaderRecompiler::IR::PushData::Window push_data);
-	// KYTY_ASYNC_SHADERS=1: graphics modules compile on workers; until one is ready, the draws
+	// KYTY_ASYNC_SHADERS (default on): graphics modules compile on workers; until one is ready, the draws
 	// that need it are dropped. Null while it compiles.
 	struct PendingModule;
 	std::unordered_map<uint64_t, std::shared_ptr<PendingModule>> m_pending_modules;
