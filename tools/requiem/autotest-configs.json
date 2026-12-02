@@ -8,40 +8,24 @@
   },
   "configs": [
     {
-      "name": "nantrace-nospec",
+      "name": "newgame-dump",
       "env": {
-        "KYTY_NAN_TRACE_SHADER": "e7f6880d7b3bb9da,07aa704cbd1ebe08,c8716bc9bbe108e9",
-        "KYTY_SPEC_SRT": "0"
+        "KYTY_NAN_TRACE_SHADER": "07aa704cbd1ebe08,c8716bc9bbe108e9",
+        "KYTY_DUMP_SHADER_IR": "c8716bc9bbe108e9,07aa704cbd1ebe08"
       },
       "backup_saves": true,
       "inputs": [
         {
-          "at": 22,
+          "at": 40,
           "key": "Cross"
         },
         {
-          "at": 28,
-          "key": "Cross"
-        },
-        {
-          "at": 32,
+          "at": 44,
           "key": "Down"
         },
         {
-          "at": 34.5,
+          "at": 46.5,
           "key": "Down"
-        },
-        {
-          "at": 37,
-          "key": "Cross"
-        },
-        {
-          "at": 41,
-          "key": "Cross"
-        },
-        {
-          "at": 45,
-          "key": "Cross"
         },
         {
           "at": 49,
@@ -52,59 +36,19 @@
           "key": "Cross"
         },
         {
-          "at": 58,
-          "key": "Cross"
-        }
-      ],
-      "shots_every": 2,
-      "shots_from": 95,
-      "shots_until": 125
-    },
-    {
-      "name": "nantrace-spec",
-      "env": {
-        "KYTY_NAN_TRACE_SHADER": "e7f6880d7b3bb9da,07aa704cbd1ebe08,c8716bc9bbe108e9"
-      },
-      "backup_saves": true,
-      "inputs": [
-        {
-          "at": 22,
+          "at": 57,
           "key": "Cross"
         },
         {
-          "at": 28,
+          "at": 61,
           "key": "Cross"
         },
         {
-          "at": 32,
-          "key": "Down"
-        },
-        {
-          "at": 34.5,
-          "key": "Down"
-        },
-        {
-          "at": 37,
+          "at": 65,
           "key": "Cross"
         },
         {
-          "at": 41,
-          "key": "Cross"
-        },
-        {
-          "at": 45,
-          "key": "Cross"
-        },
-        {
-          "at": 49,
-          "key": "Cross"
-        },
-        {
-          "at": 53,
-          "key": "Cross"
-        },
-        {
-          "at": 58,
+          "at": 70,
           "key": "Cross"
         }
       ],

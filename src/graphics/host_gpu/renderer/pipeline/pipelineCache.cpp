@@ -389,7 +389,7 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 std::filesystem::path ShaderStorePath() {
 	// A NaN trace bakes its buffer address into the traced shader, which must not be stored.
 	if (KYTY_BUILD != KYTY_BUILD_RELEASE || !Config::ShaderCacheEnabled() ||
-	    Config::GraphicsDebugDumpEnabled() || std::getenv("KYTY_NAN_TRACE_SHADER") != nullptr ||
+	    Config::GraphicsDebugDumpEnabled() || std::getenv("KYTY_NAN_TRACE_SHADER") != nullptr || std::getenv("KYTY_DUMP_SHADER_IR") != nullptr ||
 	    std::getenv("KYTY_EXPORT_WATCH") != nullptr) {
 		return {};
 	}
@@ -568,7 +568,22 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	options.shader_hash     = params.hash;
 	options.user_data       = user_data;
 	options.back_code       = params.back_code;
-	options.dump_ir         = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
+	// KYTY_DUMP_SHADER_IR=<hex hash>[,...]: log those shaders' decoded code and IR.
+	static const std::vector<uint64_t> dump_hashes = [] {
+		std::vector<uint64_t> hashes;
+		if (const char* text = std::getenv("KYTY_DUMP_SHADER_IR"); text != nullptr) {
+			for (const char* cursor = text; *cursor != '\0';) {
+				char* end = nullptr;
+				const auto hash = std::strtoull(cursor, &end, 16);
+				if (end == cursor) break;
+				hashes.push_back(hash);
+				cursor = *end == ',' ? end + 1 : end;
+			}
+		}
+		return hashes;
+	}();
+	options.dump_ir = Config::GetShaderLogDirection() != Config::LogDirection::Silent ||
+	                  std::ranges::find(dump_hashes, params.hash) != dump_hashes.end();
 	options.emit_debug_info = Config::GraphicsDebugDumpEnabled();
 	ShaderRecompiler::ShaderSource source;
 	if (entry == m_program_cache.end()) {
