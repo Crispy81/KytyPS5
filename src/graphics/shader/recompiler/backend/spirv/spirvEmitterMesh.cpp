@@ -1,6 +1,7 @@
 #include "common/logging/log.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
+#include <cstdlib>
 #include <array>
 #include <atomic>
 #include <cinttypes>
@@ -9,6 +10,19 @@
 #include <string>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv {
+
+namespace {
+// KYTY_NAN_TRACE_BIG=<value>: the NaN trace's "big" threshold (default 64512, the largest finite
+// 10-bit float), to find where large but finite values come from.
+float NanTraceBigThreshold() {
+	static const float threshold = [] {
+		const char* text = std::getenv("KYTY_NAN_TRACE_BIG");
+		const float value = text != nullptr ? std::strtof(text, nullptr) : 0.0f;
+		return value > 0.0f ? value : 64512.0f;
+	}();
+	return threshold;
+}
+} // namespace
 
 namespace {
 NanTraceTarget g_nan_trace_target;
@@ -226,7 +240,7 @@ void EmitExportWatch(EmitterState& state, uint32_t value, uint32_t target) {
 	const auto over = Binary(
 	    state, spv::OpLogicalAnd, bool_t,
 	    Unary(state, spv::OpLogicalNot, bool_t, Binary(state, spv::OpLogicalOr, bool_t, nan, inf)),
-	    Binary(state, spv::OpFOrdGreaterThan, bool_t, hi, ConstantF32Value(state, 64512.0f)));
+	    Binary(state, spv::OpFOrdGreaterThan, bool_t, hi, ConstantF32Value(state, NanTraceBigThreshold())));
 	const auto one  = ConstantU32(state, 1u);
 	const auto zero = ConstantU32(state, 0u);
 	const auto add  = [&](uint32_t word, spv::Op op, uint32_t amount) {
@@ -353,7 +367,7 @@ void EmitNanTraceExport(EmitterState& state, uint32_t half, uint32_t value, uint
 	                                    ConstantF32Value(state, 0.0f)));
 	const auto over = Binary(state, spv::OpLogicalAnd, bool_t, finite,
 	                         Binary(state, spv::OpFOrdGreaterThan, bool_t, hi,
-	                                ConstantF32Value(state, 64512.0f)));
+	                                ConstantF32Value(state, NanTraceBigThreshold())));
 	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, ConstantU32(state, 14u), counted(negative));
 	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, ConstantU32(state, 16u), counted(over));
 	(void)NanTraceAtomic(
@@ -456,7 +470,7 @@ void EmitNanTrace(ValueEmitContext& ctx, const IR::Inst& inst) {
         state.builder.AddFunction(spv::OpExtInst, f32_type, magnitude, GlslStd450(state),
 		                                         GLSLstd450FAbs, v);
         return Binary(state, spv::OpFOrdGreaterThan, bool_t, magnitude,
-		                            ConstantF32Value(state, 64512.0f));
+		                            ConstantF32Value(state, NanTraceBigThreshold()));
 	};
 	std::array<uint32_t, 3> operands {ConstantU32(state, 0u), ConstantU32(state, 0u),
 	                                  ConstantU32(state, 0u)};

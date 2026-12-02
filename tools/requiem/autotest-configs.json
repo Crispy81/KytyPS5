@@ -8,10 +8,11 @@
   },
   "configs": [
     {
-      "name": "newgame-dump",
+      "name": "newgame-bright",
       "env": {
-        "KYTY_NAN_TRACE_SHADER": "07aa704cbd1ebe08,c8716bc9bbe108e9",
-        "KYTY_DUMP_SHADER_IR": "c8716bc9bbe108e9,07aa704cbd1ebe08"
+        "KYTY_NAN_TRACE_SHADER": "07aa704cbd1ebe08",
+        "KYTY_NAN_TRACE_BIG": "1000",
+        "KYTY_DUMP_SHADER_IR": "07aa704cbd1ebe08"
       },
       "backup_saves": true,
       "inputs": [
