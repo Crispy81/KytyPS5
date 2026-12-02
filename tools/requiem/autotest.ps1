@@ -81,6 +81,27 @@ public static class KytyInput {
 		System.Threading.Thread.Sleep(120);
 		Key(vk, scan, true);
 	}
+	delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lparam);
+	[DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc proc, IntPtr lparam);
+	[DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+	[DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+	// The process's largest visible top-level window: tool windows (no task-bar button, as in
+	// KYTY_HIDDEN_WINDOW) never become Process.MainWindowHandle.
+	public static IntPtr FindProcessWindow(int pid) {
+		IntPtr best = IntPtr.Zero;
+		long bestArea = 0;
+		EnumWindows((hwnd, lparam) => {
+			uint owner;
+			GetWindowThreadProcessId(hwnd, out owner);
+			if (owner != (uint)pid || !IsWindowVisible(hwnd)) return true;
+			RECT rect;
+			if (!GetClientRect(hwnd, out rect)) return true;
+			long area = (long)(rect.Right - rect.Left) * (rect.Bottom - rect.Top);
+			if (area > bestArea) { bestArea = area; best = hwnd; }
+			return true;
+		}, IntPtr.Zero);
+		return best;
+	}
 	// Windows lets a process take the foreground only after input; a tapped Alt counts.
 	public static void Focus(IntPtr hwnd) {
 		if (GetForegroundWindow() == hwnd) return;
@@ -97,7 +118,8 @@ public static class KytyInput {
 function Save-Screenshot([System.Diagnostics.Process] $Process, [string] $Path) {
 	$Process.Refresh()
 	$hwnd = $Process.MainWindowHandle
-	if ($hwnd -eq [IntPtr]::Zero) { return }
+	if ($hwnd -eq [IntPtr]::Zero) { $hwnd = [KytyInput]::FindProcessWindow($Process.Id) }
+	if ($hwnd -eq [IntPtr]::Zero) { Write-Warning "No window to capture"; return }
 	try {
 		if (-not [KytyInput]::CaptureWindow($hwnd, $Path)) { Write-Warning "Window capture failed" }
 	} catch {

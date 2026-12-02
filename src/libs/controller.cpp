@@ -532,6 +532,8 @@ static void StartInputScript() {
 		const auto start = std::chrono::steady_clock::now();
 		for (const auto& event: events) {
 			std::this_thread::sleep_until(start + std::chrono::duration<double>(event.at));
+			LOGF("Input script: %.1f s %s %u/%d %s\n", event.at, event.axis ? "axis" : "button",
+			     event.button, event.value, event.down ? "down" : "up");
 			if (event.axis) {
 				SetAxis(HOST_INPUT_CONTROLLER_ID, event.axis_id, event.value);
 			} else {

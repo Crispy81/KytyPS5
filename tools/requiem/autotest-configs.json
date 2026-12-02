@@ -8,6 +8,56 @@
   },
   "configs": [
     {
+      "name": "newgame-bg",
+      "env": {},
+      "backup_saves": true,
+      "inputs": [
+        {
+          "at": 22,
+          "key": "Cross"
+        },
+        {
+          "at": 28,
+          "key": "Cross"
+        },
+        {
+          "at": 32,
+          "key": "Down"
+        },
+        {
+          "at": 34.5,
+          "key": "Down"
+        },
+        {
+          "at": 37,
+          "key": "Cross"
+        },
+        {
+          "at": 41,
+          "key": "Cross"
+        },
+        {
+          "at": 45,
+          "key": "Cross"
+        },
+        {
+          "at": 49,
+          "key": "Cross"
+        },
+        {
+          "at": 53,
+          "key": "Cross"
+        },
+        {
+          "at": 58,
+          "key": "Cross"
+        }
+      ],
+      "shots_every": 3,
+      "shots_from": 20,
+      "shots_until": 130
+    },
+    {
       "name": "newgame-nantrace",
       "env": {
         "KYTY_NAN_TRACE_SHADER": "e7f6880d7b3bb9da,07aa704cbd1ebe08,c8716bc9bbe108e9"
