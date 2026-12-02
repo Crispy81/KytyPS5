@@ -25,6 +25,9 @@
 #include "libs/controller.h"
 #include "loader/systemContent.h"
 
+#include <chrono>
+#include <thread>
+#include <algorithm>
 #include <SDL3/SDL.h>
 #include <cstdlib>
 #include <filesystem>
@@ -848,6 +851,13 @@ static void WindowCreate(WindowContext& context) {
 		window_flags |= static_cast<uint32_t>(SDL_WINDOW_BORDERLESS);
 	}
 #endif
+	// KYTY_HIDDEN_WINDOW=1 (unattended test runs): the window opens beyond the left edge of every
+	// display, never takes focus and stays off the task bar; it still renders and can be captured.
+	const char* hidden_text = std::getenv("KYTY_HIDDEN_WINDOW");
+	const bool  hidden      = hidden_text != nullptr && *hidden_text != '\0' && *hidden_text != '0';
+	if (hidden) {
+		window_flags |= static_cast<uint32_t>(SDL_WINDOW_NOT_FOCUSABLE | SDL_WINDOW_UTILITY);
+	}
 	context.window = SDL_CreateWindow(KYTY_SDL_WINDOW_CAPTION, width, height, window_flags);
 
 	if (context.window == nullptr) {
@@ -855,7 +865,43 @@ static void WindowCreate(WindowContext& context) {
 	}
 
 	RefreshDisplayLuminance(context.window);
-	SDL_SetWindowPosition(context.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+	if (hidden) {
+		int left = 0;
+		int display_count = 0;
+		if (SDL_DisplayID* displays = SDL_GetDisplays(&display_count); displays != nullptr) {
+			for (int i = 0; i < display_count; i++) {
+				SDL_Rect bounds {};
+				if (SDL_GetDisplayBounds(displays[i], &bounds)) {
+					left = std::min(left, bounds.x);
+				}
+			}
+			SDL_free(displays);
+		}
+		SDL_SetWindowPosition(context.window, left - width - 256, 0);
+		LOGF("Window: hidden at x=%d\n", left - width - 256);
+	} else {
+		SDL_SetWindowPosition(context.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+	}
+	// KYTY_TRACE_AT=<seconds>[,<seconds>...]: arm the F9 texture-cache trace at those times after
+	// start-up, for runs without a keyboard.
+	if (const char* trace_at = std::getenv("KYTY_TRACE_AT"); trace_at != nullptr && *trace_at != '\0') {
+		std::vector<double> times;
+		for (const char* cursor = trace_at; *cursor != '\0';) {
+			char* end = nullptr;
+			const double at = std::strtod(cursor, &end);
+			if (end == cursor) break;
+			times.push_back(at);
+			cursor = *end == ',' ? end + 1 : end;
+		}
+		std::thread([times] {
+			const auto start = std::chrono::steady_clock::now();
+			for (const auto at: times) {
+				std::this_thread::sleep_until(start + std::chrono::duration<double>(at));
+				LOGF("Trace: arming four frames at %.1f s\n", at);
+				TextureCacheTraceFrames(4);
+			}
+		}).detach();
+	}
 	HostInputInit(context.window);
 	InitializeSystemOverlayInput(context.window);
 	context.UpdateIcon();

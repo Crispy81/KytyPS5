@@ -136,7 +136,7 @@ function Get-Median([double[]] $Values) {
 # Every switch the branch reads; each run clears them all first so runs don't inherit settings.
 $KnownSwitches = @(
 	"KYTY_PRECISE_FAULTS", "KYTY_GUEST_BARRIERS", "KYTY_BAR_READBACK", "KYTY_BAR_VERIFY",
-	"KYTY_IMAGE_POOL", "KYTY_HELD_FILTER", "KYTY_PRECISE_STORES", "KYTY_HOT_SYSMEM", "KYTY_RESOLVE_MEMO", "KYTY_OFFTHREAD_READBACK", "KYTY_READBACK_CHANGE", "KYTY_ZERO_COPY", "KYTY_SPEC_SRT", "KYTY_WALKER_MEMO", "KYTY_DCC_GATE", "KYTY_DIRTY_ORIGIN", "KYTY_ASYNC_PIPELINES", "KYTY_EAGER_FLUSH", "KYTY_ASYNC_SHADERS", "KYTY_SHADER_CODE_SYNC", "KYTY_GPU_PROFILE", "KYTY_PERF_LOG", "KYTY_HOST_PROFILE",
+	"KYTY_IMAGE_POOL", "KYTY_HELD_FILTER", "KYTY_PRECISE_STORES", "KYTY_HOT_SYSMEM", "KYTY_RESOLVE_MEMO", "KYTY_OFFTHREAD_READBACK", "KYTY_READBACK_CHANGE", "KYTY_ZERO_COPY", "KYTY_SPEC_SRT", "KYTY_WALKER_MEMO", "KYTY_DCC_GATE", "KYTY_DIRTY_ORIGIN", "KYTY_ASYNC_PIPELINES", "KYTY_EAGER_FLUSH", "KYTY_ASYNC_SHADERS", "KYTY_HIDDEN_WINDOW", "KYTY_INPUT_SCRIPT", "KYTY_TRACE_AT", "KYTY_SHADER_CODE_SYNC", "KYTY_GPU_PROFILE", "KYTY_PERF_LOG", "KYTY_HOST_PROFILE",
 	"KYTY_SAMPLE_THREAD", "KYTY_NAN_TRACE_SHADER", "KYTY_EXPORT_WATCH", "KYTY_PROBE_CS", "KYTY_PROBE_CS_SYNC",
 	"KYTY_WATCH_ADDR", "KYTY_FULL_BARRIERS", "KYTY_ASYNC_READBACKS", "KYTY_RELAXED_SYNC"
 )
@@ -170,8 +170,44 @@ foreach ($config in $selected) {
 	foreach ($switch in $KnownSwitches) { Remove-Item "Env:$switch" -ErrorAction SilentlyContinue }
 	$env:KYTY_PERF_LOG = "1"
 	$config.env.PSObject.Properties | ForEach-Object { Set-Item "Env:$($_.Name)" ([string]$_.Value) }
-
 	$measure = if ($config.measure_seconds) { [int]$config.measure_seconds } else { [int]$timing.measure_seconds }
+	# Background (default): the window opens off-screen without focus or a task-bar button, and
+	# the emulator plays the inputs itself (KYTY_INPUT_SCRIPT), so the PC stays usable.
+	# "foreground": true keeps the old focus-and-SendInput way.
+	$background = -not [bool]$config.foreground
+	Remove-Item Env:KYTY_HIDDEN_WINDOW, Env:KYTY_INPUT_SCRIPT, Env:KYTY_TRACE_AT -ErrorAction SilentlyContinue
+	if ($background) {
+		$culture = [Globalization.CultureInfo]::InvariantCulture
+		$entries = @()
+		$traces = @()
+		$scripted = @($config.inputs | Where-Object { $null -ne $_ })
+		if ($scripted.Count -gt 0) {
+			foreach ($step in $scripted) {
+				$at = ([double]$step.at).ToString($culture)
+				if ([string]$step.key -eq "F9") { $traces += $at; continue }
+				$entry = "${at}:$($step.key)"
+				if ($step.hold_ms) { $entry += "@$([int]$step.hold_ms)" }
+				$entries += $entry
+			}
+		} else {
+			for ($t = [int]$timing.menu_start_seconds; $t -lt [int]$timing.menu_end_seconds; $t += [int]$timing.menu_tap_interval_seconds) {
+				$entries += "${t}:Cross"
+			}
+		}
+		if ([bool]$config.walk) {
+			# Forward for the whole measurement, turning right and left in turn every 6 s.
+			$from = [int]$timing.settle_until_seconds
+			$entries += "${from}:LeftY=0@$((($measure) * 1000))"
+			for ($t = $from + 6; $t -lt $from + $measure; $t += 6) {
+				$value = if ((($t - $from) / 6) % 2) { 255 } else { 0 }
+				$entries += "${t}:RightX=$value@700"
+			}
+		}
+		$env:KYTY_HIDDEN_WINDOW = "1"
+		$env:KYTY_INPUT_SCRIPT = $entries -join ";"
+		if ($traces.Count -gt 0) { $env:KYTY_TRACE_AT = $traces -join "," }
+	}
+
 	$log = Join-Path $TestDir "_kyty.txt"
 	Remove-Item $log -ErrorAction SilentlyContinue
 	# "cold_cache": true runs with an empty shader and pipeline cache (to measure compile
@@ -223,6 +259,12 @@ foreach ($config in $selected) {
 	# Title and menus: tap Cross until the save loads, or follow the config's inputs.
 	while ((& $elapsed) -lt [int]$timing.menu_end_seconds) {
 		if ($process.HasExited) { $crashed = $true; break }
+		if ($background) {
+			# The emulator plays the inputs itself.
+			. $timedShots
+			Start-Sleep -Milliseconds 250
+			continue
+		}
 		if ($inputs.Count -gt 0) {
 			while ($nextInput -lt $inputs.Count -and (& $elapsed) -ge [double]$inputs[$nextInput].at) {
 				Send-ConfigInput $process $inputs[$nextInput]
@@ -253,12 +295,12 @@ foreach ($config in $selected) {
 	$turns = 0
 	while (-not $crashed -and (& $elapsed) -lt $end) {
 		if ($process.HasExited) { $crashed = $true; break }
-		while ($nextInput -lt $inputs.Count -and (& $elapsed) -ge [double]$inputs[$nextInput].at) {
+		while (-not $background -and $nextInput -lt $inputs.Count -and (& $elapsed) -ge [double]$inputs[$nextInput].at) {
 			Send-ConfigInput $process $inputs[$nextInput]
 			$nextInput++
 		}
 		. $timedShots
-		if ($walk -and (& $elapsed) -ge $measureStart -and -not $shot) {
+		if ($walk -and -not $background -and (& $elapsed) -ge $measureStart -and -not $shot) {
 			$process.Refresh()
 			if ($process.MainWindowHandle -ne [IntPtr]::Zero) {
 				[KytyInput]::Focus($process.MainWindowHandle)
@@ -274,14 +316,14 @@ foreach ($config in $selected) {
 		}
 		if (-not $shot -and (& $elapsed) -ge $end - 10) {
 			$process.Refresh()
-			if ($process.MainWindowHandle -ne [IntPtr]::Zero) { [KytyInput]::Focus($process.MainWindowHandle) }
+			if (-not $background -and $process.MainWindowHandle -ne [IntPtr]::Zero) { [KytyInput]::Focus($process.MainWindowHandle) }
 			Start-Sleep -Seconds 1
 			Save-Screenshot $process (Join-Path $out "street.png")
 			$shot = $true
 		}
 		Start-Sleep -Seconds 2
 	}
-	if ($walk) { [KytyInput]::Release(0x57, 0x11) }
+	if ($walk -and -not $background) { [KytyInput]::Release(0x57, 0x11) }
 	$runSeconds = [int](& $elapsed)
 	$exitCode = $null
 	if ($process.HasExited) {

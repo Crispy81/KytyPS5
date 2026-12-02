@@ -1,5 +1,9 @@
 #include "libs/controller.h"
 
+#include <cstdlib>
+#include <string>
+#include <chrono>
+#include <thread>
 #include <SDL3/SDL.h>
 #include "common/assert.h"
 #include "common/common.h"
@@ -458,6 +462,85 @@ static int32_t TriggerEffectState(const PadTriggerEffectCommand& command, int va
 	}
 }
 
+// KYTY_INPUT_SCRIPT: timed controller input for unattended runs, as if from the keyboard player.
+// Entries "<seconds>:<name>[=<value>][@<hold ms>]" separated by ';', timed from start-up. Names:
+// Cross, Circle, Square, Triangle, Options, Up, Down, Left, Right (held 120 ms by default), and
+// LeftX, LeftY, RightX, RightY (0-255, held then back to 128).
+static void StartInputScript() {
+	const char* text = std::getenv("KYTY_INPUT_SCRIPT");
+	if (text == nullptr || *text == '\0') {
+		return;
+	}
+	struct Event {
+		double   at   = 0;
+		bool     axis = false;
+		uint32_t button = 0;
+		Axis     axis_id = Axis::LeftX;
+		int      value  = 0;
+		bool     down   = false;
+	};
+	static const std::pair<const char*, uint32_t> buttons[] = {
+	    {"Cross", PAD_BUTTON_CROSS},     {"Circle", PAD_BUTTON_CIRCLE}, {"Square", PAD_BUTTON_SQUARE},
+	    {"Triangle", PAD_BUTTON_TRIANGLE}, {"Options", PAD_BUTTON_OPTIONS}, {"Up", PAD_BUTTON_UP},
+	    {"Down", PAD_BUTTON_DOWN},       {"Left", PAD_BUTTON_LEFT},     {"Right", PAD_BUTTON_RIGHT}};
+	static const std::pair<const char*, Axis> axes[] = {
+	    {"LeftX", Axis::LeftX}, {"LeftY", Axis::LeftY}, {"RightX", Axis::RightX}, {"RightY", Axis::RightY}};
+	std::vector<Event> events;
+	std::string        script(text);
+	for (size_t start = 0; start < script.size();) {
+		auto end = script.find(';', start);
+		if (end == std::string::npos) end = script.size();
+		const auto entry = script.substr(start, end - start);
+		start = end + 1;
+		const auto colon = entry.find(':');
+		if (colon == std::string::npos) continue;
+		const double at = std::atof(entry.substr(0, colon).c_str());
+		auto rest = entry.substr(colon + 1);
+		double hold = 120;
+		if (const auto atsign = rest.find('@'); atsign != std::string::npos) {
+			hold = std::atof(rest.substr(atsign + 1).c_str());
+			rest = rest.substr(0, atsign);
+		}
+		int value = 0;
+		if (const auto eq = rest.find('='); eq != std::string::npos) {
+			value = std::atoi(rest.substr(eq + 1).c_str());
+			rest = rest.substr(0, eq);
+		}
+		bool known = false;
+		for (const auto& [name, mask]: buttons) {
+			if (rest == name) {
+				events.push_back({at, false, mask, Axis::LeftX, 0, true});
+				events.push_back({at + hold / 1000.0, false, mask, Axis::LeftX, 0, false});
+				known = true;
+			}
+		}
+		for (const auto& [name, id]: axes) {
+			if (rest == name) {
+				events.push_back({at, true, 0, id, std::clamp(value, 0, 255), true});
+				events.push_back({at + hold / 1000.0, true, 0, id, 128, false});
+				known = true;
+			}
+		}
+		if (!known) {
+			LOGF("Input script: unknown entry '%s'\n", entry.c_str());
+		}
+	}
+	std::stable_sort(events.begin(), events.end(),
+	                 [](const Event& a, const Event& b) { return a.at < b.at; });
+	LOGF("Input script: %zu events\n", events.size());
+	std::thread([events = std::move(events)] {
+		const auto start = std::chrono::steady_clock::now();
+		for (const auto& event: events) {
+			std::this_thread::sleep_until(start + std::chrono::duration<double>(event.at));
+			if (event.axis) {
+				SetAxis(HOST_INPUT_CONTROLLER_ID, event.axis_id, event.value);
+			} else {
+				SetButton(HOST_INPUT_CONTROLLER_ID, event.button, event.down);
+			}
+		}
+	}).detach();
+}
+
 void Initialize() {
 	EXIT_IF(g_players[0] != nullptr);
 
@@ -467,6 +550,7 @@ void Initialize() {
 	}
 	g_keyboard_player = Config::GetKeyboardPlayer();
 	RefreshPlayers();
+	StartInputScript();
 }
 
 void Shutdown() {
