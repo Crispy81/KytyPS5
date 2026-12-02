@@ -12,18 +12,24 @@
       "env": {}
     },
     {
-      "name": "defaults",
-      "env": {}
+      "name": "probe",
+      "env": {
+        "KYTY_PROBE_CS": "bfe7841f1e299378"
+      }
     },
     {
-      "name": "defaults-b",
-      "env": {}
+      "name": "probe-sync",
+      "env": {
+        "KYTY_PROBE_CS": "bfe7841f1e299378",
+        "KYTY_PROBE_CS_SYNC": "1"
+      }
     },
     {
-      "name": "walk-cold",
-      "env": {},
-      "cold_cache": true,
-      "walk": true
+      "name": "probe-nospec",
+      "env": {
+        "KYTY_PROBE_CS": "bfe7841f1e299378",
+        "KYTY_SPEC_SRT": "0"
+      }
     }
   ]
 }
