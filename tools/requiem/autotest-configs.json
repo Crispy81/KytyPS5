@@ -12,7 +12,7 @@
 			"game": "D:\\*PPSA03845*;D:\\*Dead Space*;D:\\*DeadSpace*",
 			"env": {
 				"KYTY_TRACE_DRAWS": "1",
-				"KYTY_TRACE_AT": "120"
+				"KYTY_TRACE_AT": "150,172"
 			},
 			"backup_saves": true,
 			"inputs": [

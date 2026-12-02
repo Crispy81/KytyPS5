@@ -2673,7 +2673,9 @@ bool TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::str
 	const bool  depth   = image.info.IsDepth();
 	const bool  capture = TraceCapture::Enabled();
 	if (image.depth_id || (depth && !capture) || image.info.IsBlock() || backing.samples != 1 ||
-	    backing.image_type != vk::ImageType::e2D || backing.image == nullptr ||
+	    (backing.image_type != vk::ImageType::e2D &&
+	     !(capture && backing.image_type == vk::ImageType::e3D && !depth)) ||
+	    backing.image == nullptr ||
 	    (per_work && !TextureTrace::SnapshotPerWork(backing.format, backing.extent.width, depth))) {
 		return true;
 	}
@@ -2689,7 +2691,12 @@ bool TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::str
 			default: return true;
 		}
 	}
-	const uint64_t texels     = uint64_t {backing.extent.width} * backing.extent.height;
+	// A volume is pictured as its slices stacked top to bottom.
+	const uint32_t slices     = backing.image_type == vk::ImageType::e3D ? backing.extent.depth : 1u;
+	const uint64_t texels     = uint64_t {backing.extent.width} * backing.extent.height * slices;
+	if (slices > 1 && texels * texel > (64ull << 20u)) {
+		return true;
+	}
 	const uint64_t depth_size = texels * texel;
 	// Depth-stencil images also picture the stencil plane, copied after the depth plane.
 	const bool     stencil    = depth && capture &&
@@ -2715,7 +2722,7 @@ bool TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::str
 	copies[0].imageSubresource = {depth ? vk::ImageAspectFlagBits::eDepth
 	                                    : vk::ImageAspectFlagBits::eColor,
 	                              0, 0, 1};
-	copies[0].imageExtent      = {backing.extent.width, backing.extent.height, 1};
+	copies[0].imageExtent      = {backing.extent.width, backing.extent.height, slices};
 	copies[1]                  = copies[0];
 	copies[1].bufferOffset     = download.offset + stencil_offset;
 	copies[1].imageSubresource.aspectMask = vk::ImageAspectFlagBits::eStencil;
@@ -2736,7 +2743,7 @@ bool TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::str
 	m_scheduler.DeferPriorityOperation(
 	    [download = std::move(download), label, frame, index = id.index,
 	     address = image.info.data.address, format = backing.format,
-	     width = backing.extent.width, height = backing.extent.height, size, depth, picture,
+	     width = backing.extent.width, height = backing.extent.height * slices, size, depth, picture,
 	     depth_size, stencil, stencil_offset, texels] {
 		    download.buffer->Invalidate(download.offset, size);
 		    if (!depth) {
