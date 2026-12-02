@@ -177,7 +177,30 @@ if (-not (Test-Path $TestDir)) { throw "Test folder not found: $TestDir (set KYT
 New-Item -ItemType Directory -Force -Path $Results | Out-Null
 $Results = (Resolve-Path $Results).Path
 
-Get-Process kyty_emulator -ErrorAction SilentlyContinue | Stop-Process -Force
+# Only emulators started from the test folder are ours to stop. One running from anywhere else is
+# the user playing: wait for it (up to 10 minutes), then give up rather than compete for memory.
+$testExe = [IO.Path]::GetFullPath((Join-Path $TestDir "kyty_emulator.exe"))
+function Get-UserEmulators {
+	@(Get-Process kyty_emulator -ErrorAction SilentlyContinue | Where-Object {
+		$path = $null
+		try { $path = $_.Path } catch { }
+		$null -eq $path -or [IO.Path]::GetFullPath($path) -ne $testExe
+	})
+}
+Get-Process kyty_emulator -ErrorAction SilentlyContinue | Where-Object {
+	try { [IO.Path]::GetFullPath($_.Path) -eq $testExe } catch { $false }
+} | Stop-Process -Force
+$waited = 0
+while ((Get-UserEmulators).Count -gt 0 -and $waited -lt 600) {
+	if ($waited -eq 0) { Write-Host "The emulator is running outside the test folder (the user is playing); waiting." }
+	Start-Sleep -Seconds 30
+	$waited += 30
+}
+if ((Get-UserEmulators).Count -gt 0) {
+	Write-Host "Still in use after 10 minutes; skipping this test run."
+	"| Config | result |`n|---|---|`n| all | skipped: the emulator was in use on the PC |" | Set-Content (Join-Path $Results "summary.md")
+	exit 0
+}
 Start-Sleep -Seconds 2
 Write-Host "Copying build into $TestDir"
 Copy-Item -Path (Join-Path $Build "*") -Destination $TestDir -Recurse -Force
