@@ -492,7 +492,10 @@ void WindowContext::ProcessEvent(double time_s) {
 		if (CheatsPanelVisible() && event->key.key != SDLK_F3) {
 			if (pressed ? CheatsPanelKey(static_cast<int32_t>(event->key.key))
 			            : (event->key.key >= SDLK_0 && event->key.key <= SDLK_9) ||
-			                  event->key.key == SDLK_PAGEUP || event->key.key == SDLK_PAGEDOWN) {
+			                  event->key.key == SDLK_PAGEUP || event->key.key == SDLK_PAGEDOWN ||
+			                  event->key.key == SDLK_UP || event->key.key == SDLK_DOWN ||
+			                  event->key.key == SDLK_RETURN || event->key.key == SDLK_KP_ENTER ||
+			                  event->key.key == SDLK_SPACE) {
 				return;
 			}
 		}
@@ -539,6 +542,10 @@ void WindowContext::ProcessEvent(double time_s) {
 				return;
 			default: break;
 		}
+	}
+	if ((event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event->type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
+	    CheatsPanelGamepadButton(event->gbutton.button, event->gbutton.down)) {
+		return;
 	}
 	if (ProcessSystemOverlayInput(*event)) {
 		return;
@@ -800,7 +807,11 @@ void WindowContext::Run() {
 			title_time   = now;
 			title_frames = frames;
 		}
-		const auto wait_ms = static_cast<int>(title_interval_ms - (now - title_time));
+		auto wait_ms = static_cast<int>(title_interval_ms - (now - title_time));
+		// The cheat panel's L3+R3 hold fires on time even without new events.
+		if (const int poll_ms = CheatsPanelPoll(); poll_ms >= 0) {
+			wait_ms = std::min(wait_ms, std::max(poll_ms, 1));
+		}
 		if (!HostInputWaitEvent(&loop.event, wait_ms)) {
 			continue;
 		}
