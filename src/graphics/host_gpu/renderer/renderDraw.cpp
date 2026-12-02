@@ -971,6 +971,26 @@ static void LogDrawStateIfNeeded(const CommandBuffer& buffer, const DrawCallInfo
 		     vp.clip_rect_right[3], vp.clip_rect_bottom[3],
 		     regs.GetScanModeControl().msaa_enable ? 1u : 0u, aa.msaa_num_samples,
 		     aa.msaa_exposed_samples);
+		const auto& dc = regs.GetDepthControl();
+		const auto& sc = regs.GetStencilControl();
+		const auto& sm = regs.GetStencilMask();
+		const auto& zt = regs.GetDepthRenderTarget();
+		const auto& v0 = vp.viewports[0];
+		const auto  rt_extent = targets.color_count != 0 ? targets.colors[0].Extent() : vk::Extent2D {};
+		LOGF("TraceDepth: z=%u zwrite=%u zfunc=%u stencil=%u func=%u fail=%u zpass=%u zfail=%u "
+		     "ref=%u mask=0x%02x wmask=0x%02x opval=%u ztarget=0x%010" PRIx64 " htile=0x%010" PRIx64
+		     " rt0=%ux%u vp=(%.1f,%.1f s%.1f,%.1f) generic=(%d,%d)-(%d,%d) screen=(%d,%d)-(%d,%d) "
+		     "window=(%d,%d)-(%d,%d) vpsc=(%d,%d)-(%d,%d)\n",
+		     dc.z_enable ? 1u : 0u, dc.z_write_enable ? 1u : 0u, dc.zfunc, dc.stencil_enable ? 1u : 0u,
+		     dc.stencilfunc, sc.stencil_fail, sc.stencil_zpass, sc.stencil_zfail, sm.stencil_testval,
+		     sm.stencil_mask, sm.stencil_writemask, sm.stencil_opval, zt.z_write_base_addr,
+		     zt.htile_data_base_addr, rt_extent.width, rt_extent.height, v0.xoffset, v0.yoffset,
+		     v0.xscale, v0.yscale, vp.generic_scissor_left, vp.generic_scissor_top,
+		     vp.generic_scissor_right, vp.generic_scissor_bottom, vp.screen_scissor_left,
+		     vp.screen_scissor_top, vp.screen_scissor_right, vp.screen_scissor_bottom,
+		     vp.window_scissor_left, vp.window_scissor_top, vp.window_scissor_right,
+		     vp.window_scissor_bottom, v0.viewport_scissor_left, v0.viewport_scissor_top,
+		     v0.viewport_scissor_right, v0.viewport_scissor_bottom);
 	}
 
 	static const RenderColorInfo none {};
