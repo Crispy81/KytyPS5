@@ -264,7 +264,9 @@ foreach ($config in $selected) {
 				$entries += "${t}:RightX=$value@700"
 			}
 		}
-		$env:KYTY_HIDDEN_WINDOW = "1"
+		# On screen and above other windows (without taking the keyboard) unless the config sets
+		# "hidden": true.
+		$env:KYTY_HIDDEN_WINDOW = if ([bool]$config.hidden) { "1" } else { "2" }
 		$env:KYTY_INPUT_SCRIPT = $entries -join ";"
 		if ($traces.Count -gt 0) { $env:KYTY_TRACE_AT = $traces -join "," }
 	}

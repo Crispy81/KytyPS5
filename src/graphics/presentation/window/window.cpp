@@ -867,10 +867,17 @@ static void WindowCreate(WindowContext& context) {
 #endif
 	// KYTY_HIDDEN_WINDOW=1 (unattended test runs): the window opens beyond the left edge of every
 	// display, never takes focus and stays off the task bar; it still renders and can be captured.
+	// KYTY_HIDDEN_WINDOW=2 (watched test runs): the same, but centred on screen and kept above
+	// other windows, so the run can be watched without it taking the keyboard.
 	const char* hidden_text = std::getenv("KYTY_HIDDEN_WINDOW");
-	const bool  hidden      = hidden_text != nullptr && *hidden_text != '\0' && *hidden_text != '0';
-	if (hidden) {
+	const bool  watched     = hidden_text != nullptr && hidden_text[0] == '2';
+	const bool  hidden      = hidden_text != nullptr && *hidden_text != '\0' && *hidden_text != '0' &&
+	                          !watched;
+	if (hidden || watched) {
 		window_flags |= static_cast<uint32_t>(SDL_WINDOW_NOT_FOCUSABLE | SDL_WINDOW_UTILITY);
+	}
+	if (watched) {
+		window_flags |= static_cast<uint32_t>(SDL_WINDOW_ALWAYS_ON_TOP);
 	}
 	context.window = SDL_CreateWindow(KYTY_SDL_WINDOW_CAPTION, width, height, window_flags);
 
