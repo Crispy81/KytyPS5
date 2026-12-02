@@ -8,79 +8,8 @@
   },
   "configs": [
     {
-      "name": "deadspace-scout",
-      "game": "D:\\*PPSA03845*",
-      "env": {},
-      "backup_saves": true,
-      "inputs": [
-        {
-          "at": 30,
-          "key": "Cross"
-        },
-        {
-          "at": 36,
-          "key": "Cross"
-        },
-        {
-          "at": 42,
-          "key": "Cross"
-        },
-        {
-          "at": 48,
-          "key": "Cross"
-        },
-        {
-          "at": 54,
-          "key": "Cross"
-        },
-        {
-          "at": 60,
-          "key": "Cross"
-        },
-        {
-          "at": 66,
-          "key": "Cross"
-        },
-        {
-          "at": 72,
-          "key": "Cross"
-        },
-        {
-          "at": 78,
-          "key": "Cross"
-        },
-        {
-          "at": 84,
-          "key": "Cross"
-        },
-        {
-          "at": 90,
-          "key": "Cross"
-        },
-        {
-          "at": 96,
-          "key": "Cross"
-        },
-        {
-          "at": 102,
-          "key": "Cross"
-        },
-        {
-          "at": 108,
-          "key": "Cross"
-        },
-        {
-          "at": 114,
-          "key": "Cross"
-        },
-        {
-          "at": 120,
-          "key": "Cross"
-        }
-      ],
-      "shots_every": 3,
-      "shots_from": 10,
-      "shots_until": 178
+      "name": "defaults",
+      "env": {}
     }
   ]
 }
