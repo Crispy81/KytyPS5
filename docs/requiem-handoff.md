@@ -224,3 +224,18 @@ not needed so far.
 
 The persistent shader store is keyed by a hash of the recompiler code, so it survives builds
 that do not change that code.
+
+## Dead Space (PPSA03845) fixes, 2026-12
+
+- Missing text runs: `v_mbcnt` counted lanes 32-63 of wave32 shaders as wave64 lanes on 64-lane
+  AMD vertex waves, so NGG vertex shaders skipped half their exports. Fixed, and ballots, first
+  lane, read/write lane, lane tests and reductions now treat a 64-lane host subgroup as two
+  wave32 waves (`Translator::WaveWord`, `spirvEmitter*`).
+- Black dotted triangle edges (cockpit glass, diagonal crack): EXEC restored from a mask word
+  (V_WRITELANE/V_READLANE spills of a WQM mask) dropped helper lanes; `ExecThreadBit` keeps
+  helpers of active quads.
+- White blow-out on first play: draws into targets up to 1024x1024 compile synchronously instead
+  of being dropped (exposure/luminance chains feed back).
+- Cheats N/A: the cheat file anchor matched a common instruction; every placement is now tried.
+- Green/red/white tints seen by the user came from a damaged ProfileOptions save, not the build.
+- Very large pixel shaders (~1M SPIR-V words) make first-play compiles slow: worth investigating.

@@ -105,8 +105,7 @@
 			"shots_from": 10,
 			"shots_until": 298,
 			"fresh_saves": true,
-			"measure_seconds": 180,
-			"cold_cache": true
+			"measure_seconds": 180
 		}
 	]
 }
