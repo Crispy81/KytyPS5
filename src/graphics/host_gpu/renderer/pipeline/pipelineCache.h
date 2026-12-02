@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <filesystem>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -274,6 +275,20 @@ private:
 	                            ShaderRecompiler::CompileOptions       options,
 	                            ShaderRecompiler::TranslateResult      translated,
 	                            ShaderRecompiler::IR::PushData::Window push_data);
+	// KYTY_ASYNC_SHADERS=1: graphics modules compile on workers; until one is ready, the draws
+	// that need it are dropped. Null while it compiles.
+	struct PendingModule;
+	std::unordered_map<uint64_t, std::shared_ptr<PendingModule>> m_pending_modules;
+	std::mutex                                                   m_finished_mutex;
+	std::vector<std::shared_ptr<PendingModule>>                  m_finished_modules;
+	std::atomic<uint32_t>                                        m_finished_count {0};
+	template <typename InputInfo>
+	ShaderModule* CompileModuleAsync(Program& program, const ProgramKey& key,
+	                                 ShaderRecompiler::CompileOptions       options,
+	                                 ShaderRecompiler::TranslateResult      translated,
+	                                 ShaderRecompiler::IR::PushData::Window push_data,
+	                                 const InputInfo&                       input_info);
+	void AdoptFinishedModules();
 	void InitializeDriverCache();
 	// Marks the driver cache changed and, once per interval, has the store thread write it.
 	void CheckpointDriverCache();

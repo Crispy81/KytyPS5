@@ -108,7 +108,7 @@ function Get-Median([double[]] $Values) {
 # Every switch the branch reads; each run clears them all first so runs don't inherit settings.
 $KnownSwitches = @(
 	"KYTY_PRECISE_FAULTS", "KYTY_GUEST_BARRIERS", "KYTY_BAR_READBACK", "KYTY_BAR_VERIFY",
-	"KYTY_IMAGE_POOL", "KYTY_HELD_FILTER", "KYTY_PRECISE_STORES", "KYTY_HOT_SYSMEM", "KYTY_RESOLVE_MEMO", "KYTY_OFFTHREAD_READBACK", "KYTY_READBACK_CHANGE", "KYTY_ZERO_COPY", "KYTY_SPEC_SRT", "KYTY_WALKER_MEMO", "KYTY_DCC_GATE", "KYTY_DIRTY_ORIGIN", "KYTY_ASYNC_PIPELINES", "KYTY_EAGER_FLUSH", "KYTY_SHADER_CODE_SYNC", "KYTY_GPU_PROFILE", "KYTY_PERF_LOG", "KYTY_HOST_PROFILE",
+	"KYTY_IMAGE_POOL", "KYTY_HELD_FILTER", "KYTY_PRECISE_STORES", "KYTY_HOT_SYSMEM", "KYTY_RESOLVE_MEMO", "KYTY_OFFTHREAD_READBACK", "KYTY_READBACK_CHANGE", "KYTY_ZERO_COPY", "KYTY_SPEC_SRT", "KYTY_WALKER_MEMO", "KYTY_DCC_GATE", "KYTY_DIRTY_ORIGIN", "KYTY_ASYNC_PIPELINES", "KYTY_EAGER_FLUSH", "KYTY_ASYNC_SHADERS", "KYTY_SHADER_CODE_SYNC", "KYTY_GPU_PROFILE", "KYTY_PERF_LOG", "KYTY_HOST_PROFILE",
 	"KYTY_SAMPLE_THREAD", "KYTY_NAN_TRACE_SHADER", "KYTY_EXPORT_WATCH", "KYTY_PROBE_CS",
 	"KYTY_WATCH_ADDR", "KYTY_FULL_BARRIERS", "KYTY_ASYNC_READBACKS", "KYTY_RELAXED_SYNC"
 )
@@ -146,6 +146,15 @@ foreach ($config in $selected) {
 	$measure = if ($config.measure_seconds) { [int]$config.measure_seconds } else { [int]$timing.measure_seconds }
 	$log = Join-Path $TestDir "_kyty.txt"
 	Remove-Item $log -ErrorAction SilentlyContinue
+	# "cold_cache": true runs with an empty shader and pipeline cache (to measure compile
+	# stutter); the kept cache comes back afterwards.
+	$cache = Join-Path $TestDir "_PipelineCache"
+	$cacheBackup = Join-Path $TestDir "_PipelineCache.autotest-kept"
+	$cold = [bool]$config.cold_cache -and (Test-Path -LiteralPath $cache)
+	if ($cold) {
+		Remove-Item -LiteralPath $cacheBackup -Recurse -Force -ErrorAction SilentlyContinue
+		Move-Item -LiteralPath $cache -Destination $cacheBackup
+	}
 	$arguments = @("--game", "`"$Game`"", "--hdr", "--occlusion-queries",
 	               "--printf-direction", "File", "--printf-output-file", "_kyty.txt")
 	$started = Get-Date
@@ -192,11 +201,19 @@ foreach ($config in $selected) {
 		$process.WaitForExit(15000) | Out-Null
 	}
 	Start-Sleep -Seconds 2
+	if ($cold) {
+		Remove-Item -LiteralPath $cache -Recurse -Force -ErrorAction SilentlyContinue
+		Move-Item -LiteralPath $cacheBackup -Destination $cache
+	}
 
 	# Results: perf lines by time since start (the log has no timestamps, so PerfLog lines are
 	# five seconds apart from the first).
 	$perf = @()
 	$fps = @()
+	$worstFrame = 0.0
+	$hitches50 = 0
+	$hitches100 = 0
+	$compileMs = 0.0
 	if (Test-Path $log) {
 		# Full logs can reach gigabytes; keep only ones small enough to upload.
 		if ((Get-Item $log).Length -lt 100MB) { Copy-Item $log (Join-Path $out "_kyty.txt") }
@@ -209,6 +226,15 @@ foreach ($config in $selected) {
 		$window = [math]::Min($count, [math]::Max(1, [int]($measure / 5)))
 		$perfLines | Select-Object -Last $window | ForEach-Object {
 			if ($_ -match "flips ([0-9.]+)/s") { $fps += [double]$Matches[1] }
+		}
+		# Hitches over the whole run, menus and loading included.
+		foreach ($line in $perfLines) {
+			if ($line -match "worst frame ([0-9.]+) ms, hitches ([0-9]+) over 50 ms, ([0-9]+) over 100 ms") {
+				$worstFrame = [math]::Max($worstFrame, [double]$Matches[1])
+				$hitches50 += [int]$Matches[2]
+				$hitches100 += [int]$Matches[3]
+			}
+			if ($line -match "compile ([0-9.]+) ms/s") { $compileMs += 5 * [double]$Matches[1] }
 		}
 		Get-Content $log -Tail 300 | Set-Content (Join-Path $out "tail.txt")
 		# The lines after "--- Error ---" hold the message.
@@ -228,6 +254,11 @@ foreach ($config in $selected) {
 		fps_min     = if ($fps.Count) { ($fps | Measure-Object -Minimum).Minimum } else { $null }
 		fps_max     = if ($fps.Count) { ($fps | Measure-Object -Maximum).Maximum } else { $null }
 		samples     = $fps.Count
+		worst_frame_ms = [math]::Round($worstFrame)
+		hitches_50ms   = $hitches50
+		hitches_100ms  = $hitches100
+		compile_ms     = [math]::Round($compileMs)
+		cold_cache     = $cold
 		crashed     = $crashed
 		exit_code   = $exitCode
 		run_seconds = $runSeconds
@@ -245,9 +276,9 @@ foreach ($config in $selected) {
 }
 
 $summary | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $Results "summary.json")
-$md = @("| Config | fps median | min-max | samples | crashed | first error |", "|---|---|---|---|---|---|")
+$md = @("| Config | fps median | min-max | samples | worst frame ms | hitches >50/>100 ms | compile ms | crashed | first error |", "|---|---|---|---|---|---|---|---|---|")
 foreach ($row in $summary) {
-	$md += "| $($row.name) | $($row.fps_median) | $($row.fps_min)-$($row.fps_max) | $($row.samples) | $($row.crashed) | $($row.first_error -replace '\|', '/') |"
+	$md += "| $($row.name) | $($row.fps_median) | $($row.fps_min)-$($row.fps_max) | $($row.samples) | $($row.worst_frame_ms) | $($row.hitches_50ms)/$($row.hitches_100ms) | $($row.compile_ms) | $($row.crashed) | $($row.first_error -replace '\|', '/') |"
 }
 $md | Set-Content (Join-Path $Results "summary.md")
 $md | Write-Host

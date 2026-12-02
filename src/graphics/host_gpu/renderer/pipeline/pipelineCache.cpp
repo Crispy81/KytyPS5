@@ -26,6 +26,7 @@
 #include <cinttypes>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <functional>
 #include <deque>
 #include <condition_variable>
@@ -194,6 +195,14 @@ bool AsyncPipelinesEnabled() {
 	return enabled;
 }
 
+bool AsyncShadersEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_ASYNC_SHADERS");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+
 class PipelineWorkers {
 public:
 	static PipelineWorkers& Get() {
@@ -233,6 +242,110 @@ private:
 };
 
 } // namespace
+
+struct PipelineCache::PendingModule {
+	Program*              program = nullptr;
+	ProgramKey            key;
+	uint64_t              job     = 0;
+	ShaderModule          module;
+	std::vector<uint32_t> spirv;
+};
+
+template <typename InputInfo>
+ShaderModule* PipelineCache::CompileModuleAsync(Program& program, const ProgramKey& key,
+                                                ShaderRecompiler::CompileOptions       options,
+                                                ShaderRecompiler::TranslateResult      translated,
+                                                ShaderRecompiler::IR::PushData::Window push_data,
+                                                const InputInfo&                       input_info) {
+	// One job per program, specialization, push-data window and callee code.
+	ShaderRecompiler::IR::Writer inputs;
+	ShaderRecompiler::IR::IoAll(inputs, key.stage, key.hash, key.user_data_count, key.static_state,
+	                            0u, program.specialization);
+	inputs.Raw(&push_data, sizeof(push_data));
+	const auto function_code = program.FunctionCode();
+	inputs.Raw(function_code.data(), function_code.size_bytes());
+	const Program* const program_address = &program;
+	inputs.Raw(&program_address, sizeof(program_address));
+	const auto job = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
+	if (m_pending_modules.contains(job)) {
+		return nullptr;
+	}
+	auto pending     = std::make_shared<PendingModule>();
+	pending->program = &program;
+	pending->key     = key;
+	pending->job     = job;
+	pending->module.specialization = program.specialization;
+	pending->module.function_code  = {function_code.begin(), function_code.end()};
+	m_pending_modules.emplace(job, pending);
+	// The worker keeps its own copies of everything the compile reads.
+	auto info_copy = std::make_shared<InputInfo>(input_info);
+	auto user_data = std::make_shared<std::vector<uint32_t>>(options.user_data.begin(),
+	                                                         options.user_data.end());
+	auto source    = std::make_shared<ShaderRecompiler::TranslateResult>(std::move(translated));
+	PipelineWorkers::Get().Submit([this, pending, info_copy, user_data, source, options,
+	                               push_data]() mutable {
+		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::ShadersCompiled,
+		                                         Common::DebugCounters::Counter::ShaderCompileNs,
+		                                         Common::DebugCounters::Peak::ShaderCompileNs);
+		const auto profile = SpirvProfile(m_graphics);
+		options.profile    = &profile;
+		options.user_data  = *user_data;
+		if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
+			options.input_info.pixel = info_copy.get();
+		} else {
+			options.input_info.vertex = info_copy.get();
+		}
+		const auto& key    = pending->key;
+		auto&       module = pending->module;
+		auto result = ShaderRecompiler::CompileProgram(std::move(*source), options,
+		                                               module.specialization, push_data);
+		module.info = std::move(result.program).TakeCompiledInfo();
+		ShaderRecompiler::IR::Writer id_inputs;
+		ShaderRecompiler::IR::IoAll(id_inputs, key.stage, key.hash, key.user_data_count,
+		                            key.static_state, module.info.bindings.push_data_start_dword,
+		                            module.specialization);
+		id_inputs.Raw(module.function_code.data(), module.function_code.size() * sizeof(uint32_t));
+		module.id = XXH3_64bits(id_inputs.bytes.data(), id_inputs.bytes.size());
+		ValidateShaderSpirv(ShaderRecompiler::StageName(key.stage), key.hash, result.spirv,
+		                    profile.maintenance8);
+		module.module = CompileSPV(result.spirv, m_graphics.device);
+		if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
+			if (info_copy->parameter_mode == ShaderPixelParameterMode::Rectangle) {
+				module.rect_parameters = RectListParameters(*info_copy, module.info);
+			}
+		} else {
+			if (key.stage == ShaderType::Mesh) {
+				module.mesh_task = info_copy->indirect_draw;
+			}
+		}
+		pending->spirv = std::move(result.spirv);
+		std::scoped_lock lock(m_finished_mutex);
+		m_finished_modules.push_back(pending);
+		m_finished_count.fetch_add(1, std::memory_order_release);
+	});
+	return nullptr;
+}
+
+void PipelineCache::AdoptFinishedModules() {
+	if (m_finished_count.load(std::memory_order_acquire) == 0) {
+		return;
+	}
+	std::vector<std::shared_ptr<PendingModule>> finished;
+	{
+		std::scoped_lock lock(m_finished_mutex);
+		finished.swap(m_finished_modules);
+		m_finished_count.store(0, std::memory_order_relaxed);
+	}
+	for (auto& pending: finished) {
+		auto& program = *pending->program;
+		auto& module  = program.modules.emplace_back(std::move(pending->module));
+		m_compiled[static_cast<size_t>(pending->key.stage)]++;
+		if (program.call_source == nullptr) {
+			StoreModule(pending->key, program, module, pending->spirv);
+		}
+		m_pending_modules.erase(pending->job);
+	}
+}
 
 struct PipelineCache::PendingPipeline {
 	std::mutex              mutex;
@@ -423,6 +536,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	m_lookup_key.stage           = options.stage;
 	m_lookup_key.hash            = params.hash;
 	m_lookup_key.user_data_count = params.user_data_count;
+	AdoptFinishedModules();
 	decltype(m_program_cache)::iterator entry;
 	{
 		KYTY_HOST_SCOPE("prog.find");
@@ -499,6 +613,12 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			return bind(*module);
 		}
 	}
+	if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+		if (AsyncShadersEnabled()) {
+			return CompileModuleAsync(entry->second, entry->first, options, std::move(translated),
+			                          push_data, input_info);
+		}
+	}
 	return bind(CompileModule(entry->second, entry->first, options, std::move(translated),
 	                          push_data));
 }
@@ -514,6 +634,11 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 }
 
 PipelineCache::~PipelineCache() {
+	// Workers still compiling use the device: let them finish.
+	while (!m_pending_modules.empty()) {
+		AdoptFinishedModules();
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
 	for (auto& pipeline: m_graphics_pipelines | std::views::values) {
 		AdoptPendingPipeline(pipeline, true);
 	}
@@ -946,7 +1071,12 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	auto push_data = ShaderRecompiler::IR::PushData::GraphicsWindow(
 	    mesh_active, object_primitive_id, last_stage.user_clip_planes);
 	if (pixel_active) {
-		const auto& pixel_module = *GetProgram(pixel_params, pixel_info, push_data);
+		const auto* pixel_program = GetProgram(pixel_params, pixel_info, push_data);
+		if (pixel_program == nullptr) {
+			// KYTY_ASYNC_SHADERS: still compiling; with no vertex module the draw is dropped.
+			return;
+		}
+		const auto& pixel_module = *pixel_program;
 		for (const auto& output: pixel_module.info.info.outputs) {
 			if (output.kind == ShaderRecompiler::IR::StageOutputKind::Mrt ||
 			    output.kind == ShaderRecompiler::IR::StageOutputKind::ObjectPrimitiveId) {
@@ -956,7 +1086,10 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		state.mrt_mask &= color_output_mask;
 	}
 	for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
-		GetProgram(vertex_params[i], vertex_info[i], push_data);
+		if (GetProgram(vertex_params[i], vertex_info[i], push_data) == nullptr) {
+			vertex_info[0].stage = {};
+			return;
+		}
 	}
 }
 

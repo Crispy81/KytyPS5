@@ -9,6 +9,7 @@
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/frameTiming.h"
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <array>
@@ -385,13 +386,16 @@ void PerfLog() {
 			LOGF("HostProfile: %-28s %8.1f ms/s %9.0f/s\n", name, ms, count);
 		});
 	}
+	const auto frames = ::Common::FrameTiming::Take();
 	LOGF("PerfLog: flips %.1f/s, GPU thread busy %.0f ms/s, GPU waits %.0f ms/s (%.0f/s), "
 	     "present %.0f ms/s, submits %.0f/s, draws %.0f/s, dispatches %.0f/s, faults %.0f/s, "
-	     "compile %.0f ms/s\n",
+	     "compile %.0f ms/s, worst frame %.0f ms, hitches %u over 50 ms, %u over 100 ms\n",
 	     at(Counter::FlipsRequested), at(Counter::GpuThreadBusyNs) / 1e6,
 	     at(Counter::GpuWaitNs) / 1e6, at(Counter::GpuWaits), at(Counter::PresentNs) / 1e6,
 	     at(Counter::QueueSubmits), at(Counter::Draws), at(Counter::Dispatches),
-	     at(Counter::GpuFaults), (at(Counter::ShaderCompileNs) + at(Counter::PipelineCreateNs)) / 1e6);
+	     at(Counter::GpuFaults), (at(Counter::ShaderCompileNs) + at(Counter::PipelineCreateNs)) / 1e6,
+	     static_cast<double>(frames.worst_ns) / 1e6, static_cast<unsigned>(frames.over_50ms),
+	     static_cast<unsigned>(frames.over_100ms));
 }
 } // namespace
 
