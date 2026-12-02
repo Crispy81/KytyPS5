@@ -9,51 +9,19 @@
   "configs": [
     {
       "name": "warmup",
-      "env": {
-        "KYTY_PRECISE_FAULTS": "1",
-        "KYTY_GUEST_BARRIERS": "1",
-        "KYTY_BAR_READBACK": "1",
-        "KYTY_IMAGE_POOL": "1",
-        "KYTY_OFFTHREAD_READBACK": "1",
-        "KYTY_SPEC_SRT": "3"
-      }
+      "env": {}
     },
     {
-      "name": "default",
-      "env": {
-        "KYTY_PRECISE_FAULTS": "1",
-        "KYTY_GUEST_BARRIERS": "1",
-        "KYTY_BAR_READBACK": "1",
-        "KYTY_IMAGE_POOL": "1",
-        "KYTY_OFFTHREAD_READBACK": "1",
-        "KYTY_SPEC_SRT": "3"
-      }
+      "name": "defaults",
+      "env": {}
+    },
+    {
+      "name": "defaults-b",
+      "env": {}
     },
     {
       "name": "walk-cold",
-      "env": {
-        "KYTY_PRECISE_FAULTS": "1",
-        "KYTY_GUEST_BARRIERS": "1",
-        "KYTY_BAR_READBACK": "1",
-        "KYTY_IMAGE_POOL": "1",
-        "KYTY_OFFTHREAD_READBACK": "1",
-        "KYTY_SPEC_SRT": "3"
-      },
-      "cold_cache": true,
-      "walk": true
-    },
-    {
-      "name": "walk-cold-off",
-      "env": {
-        "KYTY_PRECISE_FAULTS": "1",
-        "KYTY_GUEST_BARRIERS": "1",
-        "KYTY_BAR_READBACK": "1",
-        "KYTY_IMAGE_POOL": "1",
-        "KYTY_OFFTHREAD_READBACK": "1",
-        "KYTY_SPEC_SRT": "3",
-        "KYTY_ASYNC_SHADERS": "0",
-        "KYTY_ASYNC_PIPELINES": "0"
-      },
+      "env": {},
       "cold_cache": true,
       "walk": true
     }

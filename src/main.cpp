@@ -8,14 +8,52 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdlib>
 #include <cstdio>
 #include <filesystem>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <magic_enum.hpp>
 
 using namespace Common;
 using namespace Emulator;
+
+// Performance switches measured fastest on Resident Evil Requiem (docs/requiem-handoff.md) are
+// on unless the environment already sets them; setting one to 0 turns it off. This runs before
+// other static initializers, some of which read these switches.
+#if defined(_MSC_VER)
+#pragma warning(disable : 4073)
+#pragma init_seg(lib)
+#endif
+namespace {
+struct DefaultSwitches {
+	DefaultSwitches() {
+		constexpr std::pair<const char*, const char*> defaults[] = {
+		    {"KYTY_PRECISE_FAULTS", "1"}, {"KYTY_GUEST_BARRIERS", "1"},
+		    {"KYTY_BAR_READBACK", "1"},   {"KYTY_IMAGE_POOL", "1"},
+		    {"KYTY_OFFTHREAD_READBACK", "1"},
+		    // Unchecked SRT speculation: about 3 fps more, with occasional wrong frames.
+		    {"KYTY_SPEC_SRT", "3"},
+		};
+		for (const auto& [name, value]: defaults) {
+			if (std::getenv(name) != nullptr) {
+				continue;
+			}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+			_putenv_s(name, value);
+#else
+			setenv(name, value, 0);
+#endif
+		}
+	}
+};
+#if defined(_MSC_VER)
+const DefaultSwitches g_default_switches;
+#else
+__attribute__((init_priority(101))) const DefaultSwitches g_default_switches;
+#endif
+} // namespace
 
 static void PrintUsage() {
 	::printf("%s, %s, ver = %s, git = %s, date = %s\n",

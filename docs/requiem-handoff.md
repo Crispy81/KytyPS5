@@ -6,8 +6,10 @@ Windows) in the opening street scene, loaded from the AUTO 01 save ("Wrenwood / 
 
 ## Current goals
 
-1. **Framerate.** This is the active task: cut the GPU thread's waits and its CPU cost.
-2. **Hair flicker.** Unsolved and parked behind framerate.
+1. **Framerate.** About 16–17 fps in the street scene with the defaults (11.4 at the start of the
+   2026-12-01 session, 8–9 with no switches). The single GPU thread is the limit; what is left
+   there is a few percent per change.
+2. **Hair flicker.** Unsolved; next after the defaults below.
 3. **Before merging:** remove the diagnostics, or keep them behind their environment variables.
 
 ## How a test runs
@@ -60,26 +62,31 @@ the test PC through a self-hosted runner (`tools/requiem/autotest.ps1`).
     other people's pull requests off the test PC.
 - **If the runner is offline,** the job waits in the queue until the PC comes back.
 
-## Best configuration so far
+## Default configuration
 
-Use these switches in `test_env.cmd`:
+`src/main.cpp` turns these on unless the environment already sets them (set one to `0` to turn it
+off): `KYTY_PRECISE_FAULTS=1`, `KYTY_GUEST_BARRIERS=1`, `KYTY_BAR_READBACK=1`,
+`KYTY_IMAGE_POOL=1`, `KYTY_OFFTHREAD_READBACK=1`, `KYTY_SPEC_SRT=3`. These also default on in
+code: `KYTY_WALKER_MEMO=1`, `KYTY_DCC_GATE`, `KYTY_ASYNC_SHADERS`, `KYTY_ASYNC_PIPELINES`.
 
-```
-set KYTY_PRECISE_FAULTS=1
-set KYTY_GUEST_BARRIERS=1
-set KYTY_BAR_READBACK=1
-```
+`KYTY_SPEC_SRT=3` is unchecked speculation: about 3 fps more, with occasional wrong frames (a
+washed-out street, coloured blocks). `KYTY_SPEC_SRT=0` trades those frames for the speed.
 
-| Setup | fps (title / overlay) |
+| Setup (street scene) | fps |
 |---|---|
-| Baseline (no switches) | 8–9 |
-| + precise faults | ~9 |
-| + guest barriers | 10–11 |
-| + BAR readback | 11.6–12.4 |
+| No switches | 8–9 |
+| Precise faults + guest barriers + BAR readback | 11.6–12.4 |
+| + image pool, off-thread readback, `KYTY_SPEC_SRT=3` (start of 2026-12-01) | 11.4 |
+| + walker memo (`KYTY_WALKER_MEMO`) | 14.0 |
+| + DCC gate (`KYTY_DCC_GATE`) | 15.4 |
+| + walker alias memo (current defaults) | 16–17 |
+
+Identical runs differ by about ±1.5 fps, so compare alternating A/B configurations in one run
+(autotest), and ignore the first configuration after a build (`warmup`): it rebuilds shaders.
 
 ## Switches added on this branch
 
-All of these are off by default.
+Off by default unless listed under "Default configuration".
 
 | Variable | What it does | Status |
 |---|---|---|
@@ -90,10 +97,18 @@ All of these are off by default.
 | `KYTY_BAR_VERIFY=1` | Runs the copy-and-drain download as well and compares the bytes. | Diagnostic only (slow). |
 | `KYTY_IMAGE_POOL=1` | Deleted images wait 10 s (up to 1 GiB) to be reused by new images with the same creation parameters (`vma.cpp`). | About 28% reuse. Effect on fps not measured cleanly. **Check whether it causes the black pavement patches (see the bug list below).** |
 | `KYTY_HELD_FILTER=1` | Image-heap elements "held" by another extent at their address retry only when an image registration, unregistration or heap release overlaps their data, plus once per suspend point. Without it, every held element retries `ResolveTexture` on every image creation (`ImageHeap::Rebind`). | **Built but never tested.** Compare `ImageHeap::Rebind` in the sampler, and watch for missing textures. |
+| `KYTY_OFFTHREAD_READBACK=1` | A game thread that faults on GPU-written bytes waits for and copies its own readback (needs BAR readback). | Default on. |
+| `KYTY_SPEC_SRT=1/2/3` | SRT walker words that held their value are speculated. 1 guarded by a GPU compare and conditional rendering (**device lost, unsolved**), 2 dry run (counts mispredictions: 0.03%), 3 unchecked. | 3 is the default. |
+| `KYTY_WALKER_MEMO=0/1/2` | SRT walker loads read memoized clean pages straight from the backing alias, and remember pages that need the buffer path. 2 also memoizes speculated words and keeps pages across rebinds (measured no faster). | 1 is the default: 11.4 → 14 fps, then 17 with the alias memo. |
+| `KYTY_DCC_GATE=0` | Turns off the gate: image-heap DCC elements re-resolve on every draw instead of only when watched metadata or images changed. | Gate on by default: 14.0 → 15.4 fps (heap rebind 125 → 3 ms/s). |
+| `KYTY_SHADER_CODE_SYNC=1` | Reads shader call targets' code through the synchronized path instead of the backing. | Diagnostic; no fps change either way. |
+| `KYTY_EAGER_FLUSH=1` | Submits right after a dispatch writes a range the GPU thread had to wait for. | Slower (submits ×4); off. |
+| `KYTY_ASYNC_SHADERS=0`, `KYTY_ASYNC_PIPELINES=0` | Turn off asynchronous graphics shader modules and pipelines (workers compile; draws that need one are dropped until it is ready). Compute stays synchronous. | On by default. Walking with an empty cache: worst frame 2.5 s → 217 ms. |
+| `KYTY_DIRTY_ORIGIN=1` | Records write bindings and logs which cover a readback (`DirtyOrigin:` lines). | Diagnostic. |
 | `KYTY_GPU_PROFILE=1` | Logs GPU time per draw/dispatch kind and shader, from timestamps. | Diagnostic. |
-| `KYTY_PERF_LOG=1` | Logs counters every 5 s: flips, GPU-thread busy time, waits, submits, faults. | Diagnostic. |
+| `KYTY_PERF_LOG=1` | Logs counters every 5 s: flips, GPU-thread busy time, waits, submits, faults, compile time, worst frame and frames over 50/100 ms. | Diagnostic. |
 | `KYTY_HOST_PROFILE=1` | Logs per-phase GPU-thread time (`common/hostProfile.h`, `KYTY_HOST_SCOPE`). Needs `KYTY_PERF_LOG`. | Diagnostic. |
-| `KYTY_SAMPLE_THREAD=gpu` | Stack sampler for the GPU thread (`common/threadSampler.cpp`). Symbolize with `tools/requiem/symbolize.py <map> <log> <blocks>`. | **The emulator crashed twice with it enabled.** Treat as suspect. |
+| `KYTY_SAMPLE_THREAD=gpu\|busiest` | Stack sampler for the GPU thread or the busiest thread (`common/threadSampler.cpp`). Symbolize with `tools/requiem/symbolize.py <map> <log> <blocks> <thread>`; the map is the `kyty-map.zip` release asset. | Stable since the SEH guard. |
 | Earlier switches | `KYTY_NAN_TRACE_SHADER`, `KYTY_EXPORT_WATCH`, `KYTY_PROBE_CS`, `KYTY_WATCH_ADDR`, `KYTY_FULL_BARRIERS`, `KYTY_ASYNC_READBACKS`, `KYTY_RELAXED_SYNC` | `KYTY_RELAXED_SYNC` causes device lost. |
 
 ## Findings: where the GPU thread's time goes
@@ -140,6 +155,13 @@ bottleneck**. The GPU is only ~45% busy and the CPU is ~18% of 16 threads.
 - **The first BAR version used the 512 KiB download window.** Readbacks took ~30 ms each, which
   led to the page-window fix.
 
+- **Zero copy** (`KYTY_ZERO_COPY`, guest memory imported with `VK_EXT_external_memory_host`):
+  stable after 64 MiB chunked imports, but GPU time doubled over PCIe.
+- **A direct-mapped speculation stability table:** collisions reset word stability; GPU waits
+  doubled and fps fell 17.4 → 13.3. Reverted.
+- **Eager flush** (`KYTY_EAGER_FLUSH`): submits ×4 and more waits; off.
+- **Walker memo level 2:** no faster than level 1.
+
 ## Known bugs and open questions
 
 - **Guest crash after 11–16 minutes idle in the street.**
@@ -161,33 +183,30 @@ bottleneck**. The GPU is only ~45% busy and the CPU is ~18% of 16 threads.
   - The first NaN comes from a scalar load (pc 0x9c) returning 0xffffffff.
   - The V# tables it reads may be GPU-written, so the probed addresses may be stale.
 
+## What the 2026-12 profiles show
+
+- The busiest game thread spins in `PthreadYield` (96%): the GPU thread is the limit.
+- GPU thread (~820 ms/s busy): shader resource materialization ~16%, buffer/texture lookups
+  ~15%, waits for GPU-written specialization tables (`shader-scalar-read`, material keys) ~11%,
+  page protection ~5%. GPU time is ~28 ms/frame.
+- Compute queues are ~165 of the ~820 ms/s, and the hot work is stateful cache lookups, so a
+  per-queue or recorder-thread split would gain little (measured, not built).
+
 ## Suggested next steps
 
-1. **Test commit `2d7a3d8`** with precise faults, guest barriers, BAR and the image pool. Watch
-   `ReadbackProfile` `cpu-write` and the fps.
-2. **Bisect the black pavement patches** (BAR vs `KYTY_IMAGE_POOL`) and the 0x9056d1f40 crash.
-3. **Cut image churn at its source.** Find out why `FindImage` keeps creating images: descriptor
-   mismatches, or real streaming. Stop `ImageHeap::Rebind` retrying held elements on every new
-   image.
-4. **Make each readback cheaper on the GPU thread.**
-   - Option: do the BAR copy for other threads' faults off the GPU thread. This needs buffer
-     lifetime safety.
-   - Option: use a second (transfer) queue for page downloads that waits only on the writer tick.
-5. **Look for per-draw CPU savings** in `GetGraphicsPrograms` / `PrepareBindings` /
-   `ResolveTexture`. Use `KYTY_HOST_PROFILE` to measure.
+1. **Hair flicker** (see Known bugs).
+2. **Guarded speculation device lost** (`KYTY_SPEC_SRT=1`): bisect draws / dispatches / mesh.
+3. **Asynchronous compute shaders**, if compute compiles still hitch (a skipped dispatch can lose
+   data, so it needs waiting rather than skipping).
+4. **GPU-thread costs** above, a few percent each.
 
-## Queued: shader-compile stutter
+## Stutter
 
-To do once the frame-rate work is finished, in this order:
+Done: asynchronous graphics shader modules and pipelines (default on), and stutter measurement
+(PerfLog worst frame and hitches; autotest `cold_cache` and `walk` options). Remaining: compute
+shaders compile synchronously; a ~200 ms hitch while walking that is not shader compiling (left
+alone on request); read-ahead at `ShaderMapUserData` and `VK_EXT_graphics_pipeline_library` were
+not needed so far.
 
-1. **Asynchronous compilation.** A draw whose pipeline is not ready queues the compile on a worker
-   thread and is skipped until the pipeline is ready. Draws whose writes the guest reads back keep
-   waiting.
-2. **Read-ahead at shader registration.** `ShaderMapUserData` (`graphics/shader/shader.cpp`) sees a
-   shader binary as soon as the game loads it, usually during level loading. Workers translate it
-   there, and build the pipelines the persistent store saw it use in earlier sessions.
-3. **`VK_EXT_graphics_pipeline_library`.** Precompile shader stages, then link a pipeline at draw
-   time.
-
-Already done: the persistent shader store is keyed by a hash of the recompiler code, so it
-survives builds that do not change that code.
+The persistent shader store is keyed by a hash of the recompiler code, so it survives builds
+that do not change that code.
