@@ -68,6 +68,8 @@ public static class KytyInput {
 		input[0].ki.dwFlags = up ? 2u : 0u;
 		SendInput(1, input, Marshal.SizeOf(typeof(INPUT)));
 	}
+	public static void Press(ushort vk, ushort scan) { Key(vk, scan, false); }
+	public static void Release(ushort vk, ushort scan) { Key(vk, scan, true); }
 	public static void Tap(ushort vk, ushort scan) {
 		Key(vk, scan, false);
 		System.Threading.Thread.Sleep(120);
@@ -181,8 +183,26 @@ foreach ($config in $selected) {
 	$measureStart = [int]$timing.settle_until_seconds
 	$end = $measureStart + $measure
 	$shot = $false
+	# "walk": true holds W (left stick forward) through the measurement and turns the camera
+	# (H, F) every few seconds, so new scenery and shaders appear while it is measured.
+	$walk = [bool]$config.walk
+	$turns = 0
 	while (-not $crashed -and (& $elapsed) -lt $end) {
 		if ($process.HasExited) { $crashed = $true; break }
+		if ($walk -and (& $elapsed) -ge $measureStart -and -not $shot) {
+			$process.Refresh()
+			if ($process.MainWindowHandle -ne [IntPtr]::Zero) {
+				[KytyInput]::Focus($process.MainWindowHandle)
+				[KytyInput]::Press(0x57, 0x11)
+				$turns++
+				if ($turns % 3 -eq 0) {
+					$turn = if ($turns % 6 -eq 0) { @(0x46, 0x21) } else { @(0x48, 0x23) }
+					[KytyInput]::Press($turn[0], $turn[1])
+					Start-Sleep -Milliseconds 700
+					[KytyInput]::Release($turn[0], $turn[1])
+				}
+			}
+		}
 		if (-not $shot -and (& $elapsed) -ge $end - 10) {
 			$process.Refresh()
 			if ($process.MainWindowHandle -ne [IntPtr]::Zero) { [KytyInput]::Focus($process.MainWindowHandle) }
@@ -192,6 +212,7 @@ foreach ($config in $selected) {
 		}
 		Start-Sleep -Seconds 2
 	}
+	if ($walk) { [KytyInput]::Release(0x57, 0x11) }
 	$runSeconds = [int](& $elapsed)
 	$exitCode = $null
 	if ($process.HasExited) {
@@ -227,8 +248,8 @@ foreach ($config in $selected) {
 		$perfLines | Select-Object -Last $window | ForEach-Object {
 			if ($_ -match "flips ([0-9.]+)/s") { $fps += [double]$Matches[1] }
 		}
-		# Hitches over the whole run, menus and loading included.
-		foreach ($line in $perfLines) {
+		# Hitches in the measurement window (loading screens would swamp them).
+		foreach ($line in @($perfLines | Select-Object -Last $window)) {
 			if ($line -match "worst frame ([0-9.]+) ms, hitches ([0-9]+) over 50 ms, ([0-9]+) over 100 ms") {
 				$worstFrame = [math]::Max($worstFrame, [double]$Matches[1])
 				$hitches50 += [int]$Matches[2]
