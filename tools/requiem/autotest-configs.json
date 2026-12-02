@@ -8,8 +8,10 @@
   },
   "configs": [
     {
-      "name": "newgame-f9",
-      "env": {},
+      "name": "newgame-nantrace",
+      "env": {
+        "KYTY_NAN_TRACE_SHADER": "e7f6880d7b3bb9da,07aa704cbd1ebe08,c8716bc9bbe108e9"
+      },
       "backup_saves": true,
       "inputs": [
         {
@@ -51,17 +53,9 @@
         {
           "at": 58,
           "key": "Cross"
-        },
-        {
-          "at": 104,
-          "key": "F9"
-        },
-        {
-          "at": 112,
-          "key": "F9"
         }
       ],
-      "shots_every": 1,
+      "shots_every": 2,
       "shots_from": 95,
       "shots_until": 125
     }
