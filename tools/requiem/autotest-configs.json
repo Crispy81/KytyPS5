@@ -8,9 +8,9 @@
   },
   "configs": [
     {
-      "name": "newgame-extreme",
+      "name": "newgame-probe-c8716",
       "env": {
-        "KYTY_TRACE_EXTREME": "1000"
+        "KYTY_PROBE_PATHS": "c8716bc9bbe108e9|0+368:4,8+16:2"
       },
       "backup_saves": true,
       "inputs": [
@@ -49,14 +49,6 @@
         {
           "at": 70,
           "key": "Cross"
-        },
-        {
-          "at": 104,
-          "key": "F9"
-        },
-        {
-          "at": 112,
-          "key": "F9"
         }
       ],
       "shots_every": 2,

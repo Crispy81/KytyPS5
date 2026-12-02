@@ -1,3 +1,4 @@
+#include <bit>
 #include <string>
 #include <cstdlib>
 #include "graphics/host_gpu/renderer/guestSync.h"
@@ -251,9 +252,79 @@ static void CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stag
 // KYTY_PROBE_CS=<hex hash>: before each dispatch of that shader, read the guest memory its
 // scalar loads fetch (paths specific to Resident Evil Requiem's ambient probe shader) and log
 // them when any holds a NaN, to see whether the NaN is already in memory at submission.
+// KYTY_PROBE_PATHS=<hex hash>|<A>+<B>:<N>[,...]: before each dispatch of that shader, read the
+// 64-bit pointer at (user SGPR pair s0:s1) + A, then N dwords at pointer + B, and log them with
+// their GPU-written state (first 16 dispatches, then those holding NaN or infinity).
+static void ProbePaths(RenderContext& context, const HW::UserSgprInfo& sgpr, uint64_t hash) {
+	struct Path {
+		uint64_t table_offset = 0;
+		uint64_t offset       = 0;
+		uint32_t count        = 0;
+	};
+	static uint64_t           target = 0;
+	static std::vector<Path>  paths;
+	static const bool parsed = [] {
+		const char* text = std::getenv("KYTY_PROBE_PATHS");
+		if (text == nullptr) return true;
+		std::string spec(text);
+		const auto bar = spec.find('|');
+		if (bar == std::string::npos) return true;
+		target = std::strtoull(spec.substr(0, bar).c_str(), nullptr, 16);
+		for (size_t start = bar + 1; start < spec.size();) {
+			auto end = spec.find(',', start);
+			if (end == std::string::npos) end = spec.size();
+			const auto entry = spec.substr(start, end - start);
+			start = end + 1;
+			Path path;
+			char* cursor = nullptr;
+			path.table_offset = std::strtoull(entry.c_str(), &cursor, 0);
+			if (*cursor == '+') path.offset = std::strtoull(cursor + 1, &cursor, 0);
+			if (*cursor == ':') path.count = static_cast<uint32_t>(std::strtoul(cursor + 1, &cursor, 0));
+			path.count = std::clamp(path.count, 1u, 16u);
+			paths.push_back(path);
+		}
+		return true;
+	}();
+	(void)parsed;
+	if (target == 0 || hash != target) return;
+	static uint32_t dispatches = 0;
+	static uint32_t logged     = 0;
+	dispatches++;
+	const uint64_t table = sgpr.value[0] | (uint64_t {sgpr.value[1]} << 32u);
+	std::string text = fmt::format(" s0:s1={:#x}", table);
+	bool special = false;
+	for (const auto& path: paths) {
+		uint64_t pointer = 0;
+		if (!LibKernel::Memory::TryReadBacking(table + path.table_offset, &pointer, 8)) {
+			text += fmt::format(" [{:#x}]=unreadable", path.table_offset);
+			continue;
+		}
+		pointer &= 0xffffffffffffull;
+		std::array<uint32_t, 16> words {};
+		const auto address = pointer + path.offset;
+		if (!LibKernel::Memory::TryReadBacking(address, words.data(), path.count * 4u)) {
+			text += fmt::format(" [{:#x}]+{:#x}=@{:#x}:unreadable", path.table_offset, path.offset, address);
+			continue;
+		}
+		const bool gpu = context.GetBufferCache().IsRegionGpuModified(address, path.count * 4u);
+		text += fmt::format(" [{:#x}]+{:#x}=@{:#x}{}:", path.table_offset, path.offset, address,
+		                    gpu ? "(gpu)" : "");
+		for (uint32_t i = 0; i < path.count; i++) {
+			const float value = std::bit_cast<float>(words[i]);
+			special = special || std::isnan(value) || std::isinf(value);
+			text += fmt::format(" {:08x}({:g})", words[i], value);
+		}
+	}
+	if (dispatches <= 16 || (special && logged++ < 400)) {
+		LOGF("ProbePaths: shader %016" PRIx64 " dispatch=%u frame=%u special=%d%s\n", hash, dispatches,
+		     static_cast<uint32_t>(context.GetGpu().GetFrameNum()), special ? 1 : 0, text.c_str());
+	}
+}
+
 static void ProbeComputeData(RenderContext& context, const HW::CsStageRegisters& unused,
                              const HW::UserSgprInfo& sgpr, uint64_t hash) {
 	(void)unused;
+	ProbePaths(context, sgpr, hash);
 	static const uint64_t target = [] {
 		const char* text = std::getenv("KYTY_PROBE_CS");
 		return text != nullptr ? std::strtoull(text, nullptr, 16) : 0ull;
