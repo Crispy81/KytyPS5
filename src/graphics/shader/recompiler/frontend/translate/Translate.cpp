@@ -373,13 +373,13 @@ void Translator::WriteRawU32(const Decoder::Operand& operand, IR::U32 value) {
 		case Decoder::OperandKind::M0: ir.SetM0(IR::U32(value)); break;
 		case Decoder::OperandKind::ExecLo: {
 			const std::array words {value, ir.GetExecHi()};
-			ir.SetExec(ThreadBit(words));
+			ir.SetExec(ExecThreadBit(words));
 			ir.SetExecLo(MaskPixelExec(words)[0]);
 			break;
 		}
 		case Decoder::OperandKind::ExecHi: {
 			const std::array words {ir.GetExecLo(), value};
-			ir.SetExec(ThreadBit(words));
+			ir.SetExec(ExecThreadBit(words));
 			ir.SetExecHi(MaskPixelExec(words)[1]);
 			break;
 		}
@@ -621,7 +621,7 @@ void Translator::WriteU32Pair(const Decoder::Operand&       operand,
 	switch (operand.kind) {
 		case Decoder::OperandKind::ExecLo: {
 			const auto words = MaskPixelExec(value);
-			ir.SetExec(ThreadBit(value));
+			ir.SetExec(ExecThreadBit(value));
 			ir.SetExecLo(words[0]);
 			ir.SetExecHi(words[1]);
 			return;
@@ -646,6 +646,32 @@ IR::U1 Translator::ThreadBit(const std::array<IR::U32, 2>& mask) {
 	const auto bit  = ir.BitwiseAnd(lane, IR::U32(IR::Value(31u)));
 	return ir.INotEqual(ir.BitwiseAnd(ir.ShiftRightLogical(word, bit), IR::U32(IR::Value(1u))),
 	                    IR::U32(IR::Value(0u)));
+}
+
+// EXEC rebuilt from a mask word. Pixel mask words never hold helper lanes, but a word the shader
+// saved after S_WQM does on hardware; restoring it through V_WRITELANE/V_READLANE spills lost them
+// and broke derivatives in quads on triangle edges (Dead Space's black dotted mesh edges). A helper
+// lane counts as enabled when its quad has an enabled lane: helpers have no side effects, so
+// this only keeps derivatives defined.
+IR::U1 Translator::ExecThreadBit(const std::array<IR::U32, 2>& mask) {
+	const auto bit = ThreadBit(mask);
+	if (program.stage != ShaderType::Pixel) {
+		return bit;
+	}
+	const auto lane = IR::U32(ir.Emit(IR::ValueOpcode::LaneId));
+	const auto high = ir.UGreaterThan(lane, IR::U32(IR::Value(31u)));
+	const auto word = program.wave_size == 64u ? ir.Select(high, mask[1], mask[0]) : mask[0];
+	const auto quad = ir.BitwiseAnd(
+	    ir.ShiftRightLogical(word, ir.BitwiseAnd(lane, IR::U32(IR::Value(28u)))),
+	    IR::U32(IR::Value(0xfu)));
+	const auto live      = ir.Emit(IR::ValueOpcode::LiveMask);
+	const auto live_word = ir.Select(high, IR::U32(ir.CompositeExtract(live, 1)),
+	                                 IR::U32(ir.CompositeExtract(live, 0)));
+	const auto own_live  = ir.BitwiseAnd(
+	    ir.ShiftRightLogical(live_word, ir.BitwiseAnd(lane, IR::U32(IR::Value(31u)))),
+	    IR::U32(IR::Value(1u)));
+	const auto helper = ir.IEqual(own_live, IR::U32(IR::Value(0u)));
+	return ir.LogicalOr(bit, ir.LogicalAnd(helper, ir.INotEqual(quad, IR::U32(IR::Value(0u)))));
 }
 
 IR::U32 Translator::ConditionBit(const Decoder::Operand& operand) {
