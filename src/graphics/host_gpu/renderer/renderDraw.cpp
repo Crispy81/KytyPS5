@@ -835,12 +835,12 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	m_context.GetImageHeap().BeginDraw();
 	{
 		KYTY_HOST_SCOPE("draw.programs");
-		// Draws into small colour targets (exposure and luminance chains, colour-grading LUTs)
+		// Draws into colour targets up to 1024x1024 (half-res, exposure and luminance chains, LUTs)
 		// are never dropped for an asynchronous compile: games feed those values back frame
 		// after frame, so one skipped draw leaves garbage that blows the picture out for good.
 		const auto& rt0   = buffer.GetRegisters().GetRenderTarget(0);
-		const bool  small = rt0.base.addr != 0 && rt0.attrib2.width + 1u <= 512u &&
-		                   rt0.attrib2.height + 1u <= 512u;
+		const bool  small = rt0.base.addr != 0 && rt0.attrib2.width + 1u <= 1024u &&
+		                   rt0.attrib2.height + 1u <= 1024u;
 		auto&       cache = m_context.GetPipelineCache();
 		cache.SetSyncCompile(small);
 		cache.GetGraphicsPrograms(buffer, state);
