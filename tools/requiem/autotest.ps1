@@ -110,6 +110,7 @@ function Save-Screenshot([System.Diagnostics.Process] $Process, [string] $Path) 
 $KeyCodes = @{
 	"Cross" = @(0x4A, 0x24, $false); "Circle" = @(0x4C, 0x26, $false); "Square" = @(0x4B, 0x25, $false)
 	"Triangle" = @(0x49, 0x17, $false); "Options" = @(0x0D, 0x1C, $false)
+	"F9" = @(0x78, 0x43, $false)
 	"Up" = @(0x26, 0x48, $true); "Down" = @(0x28, 0x50, $true); "Left" = @(0x25, 0x4B, $true); "Right" = @(0x27, 0x4D, $true)
 }
 

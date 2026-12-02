@@ -8,10 +8,8 @@
   },
   "configs": [
     {
-      "name": "newgame",
-      "env": {
-        "KYTY_PROBE_CS": "bfe7841f1e299378"
-      },
+      "name": "newgame-f9",
+      "env": {},
       "backup_saves": true,
       "inputs": [
         {
@@ -53,11 +51,19 @@
         {
           "at": 58,
           "key": "Cross"
+        },
+        {
+          "at": 104,
+          "key": "F9"
+        },
+        {
+          "at": 112,
+          "key": "F9"
         }
       ],
-      "shots_every": 2.5,
-      "shots_from": 25,
-      "shots_until": 180
+      "shots_every": 1,
+      "shots_from": 95,
+      "shots_until": 125
     }
   ]
 }
