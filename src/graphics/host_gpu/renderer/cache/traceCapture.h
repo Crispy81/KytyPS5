@@ -18,6 +18,10 @@ namespace Libs::Graphics::TraceCapture {
 // Called when a trace is armed: starts a new numbered trace folder and resets the file cap.
 void BeginTrace() noexcept;
 
+// With the capture on, images are pictured when a pass that wrote them ends; KYTY_CAPTURE_EVERY=1
+// (or <from>-<to>, work numbers) pictures them after every draw and dispatch instead.
+[[nodiscard]] bool EveryWork(uint32_t seq) noexcept;
+
 // Whether the image format is one the capture can turn into a picture.
 [[nodiscard]] bool FormatSupported(vk::Format format, bool depth) noexcept;
 

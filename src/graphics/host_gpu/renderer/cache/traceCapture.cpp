@@ -174,6 +174,7 @@ enum class Kind { Norm, Float, Int, Depth };
 
 [[nodiscard]] uint32_t DepthTexelSize(vk::Format format) {
 	switch (format) {
+		case vk::Format::eS8Uint: return 1;
 		case vk::Format::eD16Unorm:
 		case vk::Format::eD16UnormS8Uint: return 2;
 		case vk::Format::eD32Sfloat:
@@ -187,6 +188,7 @@ enum class Kind { Norm, Float, Int, Depth };
 [[nodiscard]] double DecodeDepth(vk::Format format, const uint8_t* texel) {
 	uint32_t v = 0;
 	switch (format) {
+		case vk::Format::eS8Uint: return texel[0];
 		case vk::Format::eD16Unorm:
 		case vk::Format::eD16UnormS8Uint: {
 			uint16_t h;
@@ -239,29 +241,21 @@ void Halve(std::vector<uint8_t>& pixels, uint32_t& width, uint32_t& height, int 
 }
 
 [[nodiscard]] std::string NamePart(const std::string& label) {
-	// "snap#000123 after draw a/b" -> "000123_draw"; "stats" -> "stats".
-	std::string out;
-	int         words = 0;
-	for (size_t i = 0; i < label.size() && words < 3; i++) {
-		const char c = label[i];
+	// "snap#000123 after DrawIndex a/b" -> "000123_DrawIndex"; "stats" -> "stats".
+	std::vector<std::string> words;
+	std::string              word;
+	for (const char c: label + " ") {
 		if (c == ' ') {
-			words++;
-			continue;
-		}
-		if (words == 1) {
-			continue; // "after"
-		}
-		if (std::isalnum(static_cast<unsigned char>(c)) != 0) {
-			if (words == 2 && (out.empty() || out.back() != '_')) {
-				out += '_';
-			}
-			out += c;
+			if (!word.empty()) words.push_back(std::move(word));
+			word.clear();
+		} else if (std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '-') {
+			word += c;
 		}
 	}
-	if (out.rfind("snap", 0) == 0) {
-		out.erase(0, 4);
+	if (words.size() >= 3 && words[0].rfind("snap", 0) == 0) {
+		return words[0].substr(4) + "_" + words[2];
 	}
-	return out;
+	return words.empty() ? std::string("image") : words[0];
 }
 
 void WriteImage(uint32_t trace, const std::string& label, uint64_t frame, uint32_t id,
@@ -319,7 +313,8 @@ void WriteImage(uint32_t trace, const std::string& label, uint64_t frame, uint32
 			const auto b = std::isfinite(values[i]) ? ToByte((values[i] - low) / range) : 0;
 			rgb[i * 3] = rgb[i * 3 + 1] = rgb[i * 3 + 2] = b;
 		}
-		note = fmt::format(" depth={:.6g}..{:.6g}", low, high);
+		note = fmt::format(" {}={:.6g}..{:.6g}", format == vk::Format::eS8Uint ? "stencil" : "depth",
+		                   low, high);
 	} else {
 		// Floats above 1 are compressed so bright HDR content stays visible; NaN shows magenta and
 		// infinity cyan.
@@ -401,7 +396,9 @@ void WriteImage(uint32_t trace, const std::string& label, uint64_t frame, uint32
 	}
 	const auto dir  = Folder() / fmt::format("trace{}", trace);
 	const auto name = fmt::format("{}_f{}_id{}_{}x{}{}", NamePart(label), frame, id, width, height,
-	                              depth ? "_depth" : "");
+	                              format == vk::Format::eS8Uint ? "_stencil"
+	                              : depth                       ? "_depth"
+	                                                            : "");
 	WritePng(dir / (name + ".png"), static_cast<int>(w), static_cast<int>(h), 3, rgb);
 	g_state.files++;
 	if (!alpha.empty()) {
@@ -428,6 +425,23 @@ void BeginTrace() noexcept {
 	const auto trace = g_trace.fetch_add(1, std::memory_order_relaxed) + 1;
 	LOGF("Capture: trace %u pictures and shaders go to %s\n", trace,
 	     std::filesystem::absolute(Folder()).string().c_str());
+}
+
+bool EveryWork(uint32_t seq) noexcept {
+	static const std::pair<uint32_t, uint32_t> range = [] {
+		const char* text = Env("KYTY_CAPTURE_EVERY");
+		if (text == nullptr || text[0] == '0') {
+			return std::pair<uint32_t, uint32_t> {1, 0};
+		}
+		char*      end  = nullptr;
+		const auto from = std::strtoul(text, &end, 10);
+		if (end == nullptr || *end != '-') {
+			return std::pair<uint32_t, uint32_t> {0, UINT32_MAX};
+		}
+		return std::pair<uint32_t, uint32_t> {static_cast<uint32_t>(from),
+		                                      static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 10))};
+	}();
+	return seq >= range.first && seq <= range.second;
 }
 
 bool FormatSupported(vk::Format format, bool depth) noexcept {

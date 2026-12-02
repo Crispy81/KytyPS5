@@ -1,5 +1,6 @@
 #include <cstdlib>
 #include <unordered_map>
+#include <unordered_set>
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 
 #include "common/hostProfile.h"
@@ -86,6 +87,8 @@ std::vector<uint32_t>                                      g_work_written;
 std::vector<std::pair<std::string, std::vector<uint32_t>>> g_snapshots;
 std::mutex                                                 g_work_mutex;
 
+void NoteSampled(ImageId id);
+
 void NoteWritten(ImageId id) {
 	if (std::find(g_written.begin(), g_written.end(), id.index) == g_written.end()) {
 		g_written.push_back(id.index);
@@ -97,8 +100,24 @@ void NoteWritten(ImageId id) {
 	}
 }
 
+// Textures sampled in the traced frames, pictured once per trace at the frame end; guarded by
+// g_work_mutex.
+std::vector<uint32_t>        g_sampled;
+std::unordered_set<uint32_t> g_sampled_seen;
+// The images the previous work wrote and its label: with the capture on, an image is pictured
+// when a pass that wrote it ends (the next work no longer writes it).
+std::vector<uint32_t> g_prev_written;
+std::string           g_prev_label;
+
 std::atomic<uint32_t> g_work_seq {0};
 std::atomic<uint64_t> g_capture_skipped {0};
+
+void NoteSampled(ImageId id) {
+	std::scoped_lock lock {g_work_mutex};
+	if (g_sampled_seen.insert(id.index).second) {
+		g_sampled.push_back(id.index);
+	}
+}
 
 bool DecodeTexel(vk::Format format, const uint8_t* texel, std::array<double, 4>& out,
                  uint32_t& channels);
@@ -312,6 +331,10 @@ void LogStatistics(const std::string& label, uint64_t frame, uint32_t id, uint64
 
 void TextureCacheTraceFrames(uint32_t frames) noexcept {
 	TraceCapture::BeginTrace();
+	{
+		std::scoped_lock lock {TextureTrace::g_work_mutex};
+		TextureTrace::g_sampled_seen.clear();
+	}
 	TextureTrace::g_pending.store(frames, std::memory_order_relaxed);
 	LOGF("TextureTrace: tracing %u frames from the next frame boundary\n", frames);
 }
@@ -326,10 +349,23 @@ uint32_t TextureCacheTraceWork(const char* kind, uint64_t shader, uint64_t secon
 	}
 	const auto seq = TextureTrace::g_work_seq.fetch_add(1, std::memory_order_relaxed) + 1;
 	std::scoped_lock lock {TextureTrace::g_work_mutex};
-	if (!TextureTrace::g_work_written.empty()) {
-		TextureTrace::g_snapshots.emplace_back(
-		    fmt::format("snap#{:06} after {} {:016x}/{:016x}", seq, kind, shader, secondary),
-		    std::exchange(TextureTrace::g_work_written, {}));
+	auto  written = std::exchange(TextureTrace::g_work_written, {});
+	auto  label   = fmt::format("snap#{:06} after {} {:016x}/{:016x}", seq, kind, shader, secondary);
+	if (TraceCapture::Enabled() && !TraceCapture::EveryWork(seq)) {
+		// End of pass: the images the previous work wrote that this one does not.
+		std::vector<uint32_t> ended;
+		for (const auto index: TextureTrace::g_prev_written) {
+			if (std::find(written.begin(), written.end(), index) == written.end()) {
+				ended.push_back(index);
+			}
+		}
+		if (!ended.empty()) {
+			TextureTrace::g_snapshots.emplace_back(TextureTrace::g_prev_label, std::move(ended));
+		}
+		TextureTrace::g_prev_written = std::move(written);
+		TextureTrace::g_prev_label   = std::move(label);
+	} else if (!written.empty()) {
+		TextureTrace::g_snapshots.emplace_back(std::move(label), std::move(written));
 	}
 	return seq;
 }
@@ -1801,6 +1837,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			if (desc.type == BindingType::RenderTarget || desc.type == BindingType::Storage ||
 			    (desc.type == BindingType::DepthTarget && TraceCapture::Enabled())) {
 				TextureTrace::NoteWritten(result);
+			} else if (desc.type == BindingType::Texture && TraceCapture::Enabled()) {
+				TextureTrace::NoteSampled(result);
 			}
 			const auto detail = fmt::format("{}/{} want={} {}x{}", TextureTrace::BindingName(desc.type),
 			                                how, vk::to_string(desc.info.pixel_format),
@@ -2651,7 +2689,15 @@ void TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::str
 			default: return;
 		}
 	}
-	const uint64_t size  = uint64_t {backing.extent.width} * backing.extent.height * texel;
+	const uint64_t texels     = uint64_t {backing.extent.width} * backing.extent.height;
+	const uint64_t depth_size = texels * texel;
+	// Depth-stencil images also picture the stencil plane, copied after the depth plane.
+	const bool     stencil    = depth && capture &&
+	                     (backing.format == vk::Format::eD32SfloatS8Uint ||
+	                      backing.format == vk::Format::eD24UnormS8Uint ||
+	                      backing.format == vk::Format::eD16UnormS8Uint);
+	const uint64_t stencil_offset = (depth_size + 15) & ~uint64_t {15};
+	const uint64_t size           = stencil ? stencil_offset + texels : depth_size;
 	if (size == 0) {
 		return;
 	}
@@ -2664,13 +2710,17 @@ void TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::str
 	}
 	auto download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)
 	                    .MapDownload(size, std::max<uint64_t>(texel, 16));
-	vk::BufferImageCopy copy {};
-	copy.bufferOffset     = download.offset;
-	copy.imageSubresource = {depth ? vk::ImageAspectFlagBits::eDepth
-	                               : vk::ImageAspectFlagBits::eColor,
-	                         0, 0, 1};
-	copy.imageExtent      = {backing.extent.width, backing.extent.height, 1};
-	image.Download({&copy, 1}, download.buffer->Handle(), download.offset, size);
+	std::array<vk::BufferImageCopy, 2> copies {};
+	copies[0].bufferOffset     = download.offset;
+	copies[0].imageSubresource = {depth ? vk::ImageAspectFlagBits::eDepth
+	                                    : vk::ImageAspectFlagBits::eColor,
+	                              0, 0, 1};
+	copies[0].imageExtent      = {backing.extent.width, backing.extent.height, 1};
+	copies[1]                  = copies[0];
+	copies[1].bufferOffset     = download.offset + stencil_offset;
+	copies[1].imageSubresource.aspectMask = vk::ImageAspectFlagBits::eStencil;
+	image.Download({copies.data(), stencil ? 2u : 1u}, download.buffer->Handle(), download.offset,
+	               size);
 	vk::BufferMemoryBarrier barrier {};
 	barrier.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
 	barrier.dstAccessMask       = vk::AccessFlagBits::eHostRead;
@@ -2686,7 +2736,8 @@ void TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::str
 	m_scheduler.DeferPriorityOperation(
 	    [download = std::move(download), label, frame, index = id.index,
 	     address = image.info.data.address, format = backing.format,
-	     width = backing.extent.width, height = backing.extent.height, size, depth, picture] {
+	     width = backing.extent.width, height = backing.extent.height, size, depth, picture,
+	     depth_size, stencil, stencil_offset, texels] {
 		    download.buffer->Invalidate(download.offset, size);
 		    if (!depth) {
 			    TextureTrace::LogStatistics(label, frame, index, address, format, width, height,
@@ -2694,7 +2745,14 @@ void TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::str
 		    }
 		    if (picture) {
 			    TraceCapture::Image(label, frame, index, address, format, width, height, depth,
-			                        download.mapped, size);
+			                        download.mapped, depth_size);
+			    if (stencil) {
+				    TraceCapture::Image(label, frame, index, address, vk::Format::eS8Uint, width,
+				                        height, true, download.mapped + stencil_offset, texels);
+			    }
+			    if (size > depth_size + (stencil ? texels : 0)) {
+				    TraceCapture::Release(size - depth_size - (stencil ? texels : 0));
+			    }
 		    }
 	    });
 }
@@ -2724,6 +2782,14 @@ void TextureCache::TraceImageStatistics(uint64_t frame) {
 	}
 	for (const auto index: written) {
 		TraceSnapshotImage(ImageId {index}, frame, "stats", false);
+	}
+	std::vector<uint32_t> sampled;
+	{
+		std::scoped_lock lock {TextureTrace::g_work_mutex};
+		sampled = std::exchange(TextureTrace::g_sampled, {});
+	}
+	for (const auto index: sampled) {
+		TraceSnapshotImage(ImageId {index}, frame, "texture", false);
 	}
 	if (const auto skipped = TextureTrace::g_capture_skipped.exchange(0, std::memory_order_relaxed);
 	    skipped != 0) {
