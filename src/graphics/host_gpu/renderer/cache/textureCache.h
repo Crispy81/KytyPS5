@@ -278,7 +278,7 @@ private:
 	[[nodiscard]] bool DownloadImageMemory(ImageId id);
 	// F9 trace: reads back the colour images written this frame and logs their statistics.
 	void TraceImageStatistics(uint64_t frame);
-	void TraceSnapshotImage(ImageId id, uint64_t frame, const std::string& label, bool per_work);
+	bool TraceSnapshotImage(ImageId id, uint64_t frame, const std::string& label, bool per_work);
 	void TraceTakeSnapshots();
 	[[nodiscard]] bool DownloadQueuedImages();
 

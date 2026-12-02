@@ -2662,11 +2662,11 @@ bool TextureCache::DownloadQueuedImages() {
 	return downloaded;
 }
 
-void TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::string& label,
+bool TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::string& label,
                                       bool per_work) {
 	const auto* found = m_slot_images.try_get(id);
 	if (found == nullptr || !found->registered) {
-		return;
+		return true;
 	}
 	auto&       image   = m_slot_images[id];
 	const auto& backing = image.backing;
@@ -2675,7 +2675,7 @@ void TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::str
 	if (image.depth_id || (depth && !capture) || image.info.IsBlock() || backing.samples != 1 ||
 	    backing.image_type != vk::ImageType::e2D || backing.image == nullptr ||
 	    (per_work && !TextureTrace::SnapshotPerWork(backing.format, backing.extent.width, depth))) {
-		return;
+		return true;
 	}
 	uint64_t texel = vk::blockSize(backing.format);
 	if (depth) {
@@ -2686,7 +2686,7 @@ void TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::str
 			case vk::Format::eD32SfloatS8Uint:
 			case vk::Format::eD24UnormS8Uint:
 			case vk::Format::eX8D24UnormPack32: texel = 4; break;
-			default: return;
+			default: return true;
 		}
 	}
 	const uint64_t texels     = uint64_t {backing.extent.width} * backing.extent.height;
@@ -2699,14 +2699,14 @@ void TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::str
 	const uint64_t stencil_offset = (depth_size + 15) & ~uint64_t {15};
 	const uint64_t size           = stencil ? stencil_offset + texels : depth_size;
 	if (size == 0) {
-		return;
+		return true;
 	}
 	// Pictures only for formats the capture decodes; the budget keeps a long command buffer from
 	// holding gigabytes of readbacks.
 	const bool picture = capture && TraceCapture::FormatSupported(backing.format, depth);
 	if (picture && !TraceCapture::Reserve(size)) {
 		TextureTrace::g_capture_skipped.fetch_add(1, std::memory_order_relaxed);
-		return;
+		return false;
 	}
 	auto download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)
 	                    .MapDownload(size, std::max<uint64_t>(texel, 16));
@@ -2755,6 +2755,7 @@ void TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::str
 			    }
 		    }
 	    });
+	return true;
 }
 
 void TextureCache::TraceTakeSnapshots() {
@@ -2788,8 +2789,16 @@ void TextureCache::TraceImageStatistics(uint64_t frame) {
 		std::scoped_lock lock {TextureTrace::g_work_mutex};
 		sampled = std::exchange(TextureTrace::g_sampled, {});
 	}
+	// Textures skipped over the readback budget are tried again at the next traced frame.
+	std::vector<uint32_t> retry;
 	for (const auto index: sampled) {
-		TraceSnapshotImage(ImageId {index}, frame, "texture", false);
+		if (!TraceSnapshotImage(ImageId {index}, frame, "texture", false)) {
+			retry.push_back(index);
+		}
+	}
+	if (!retry.empty()) {
+		std::scoped_lock lock {TextureTrace::g_work_mutex};
+		TextureTrace::g_sampled.insert(TextureTrace::g_sampled.end(), retry.begin(), retry.end());
 	}
 	if (const auto skipped = TextureTrace::g_capture_skipped.exchange(0, std::memory_order_relaxed);
 	    skipped != 0) {
