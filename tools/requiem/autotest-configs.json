@@ -8,7 +8,7 @@
   },
   "configs": [
     {
-      "name": "newgame-scout",
+      "name": "newgame",
       "env": {
         "KYTY_PROBE_CS": "bfe7841f1e299378"
       },
@@ -23,29 +23,41 @@
           "key": "Cross"
         },
         {
-          "at": 34,
-          "key": "Cross"
-        },
-        {
-          "at": 40,
+          "at": 32,
           "key": "Down"
         },
         {
-          "at": 43,
+          "at": 34.5,
+          "key": "Down"
+        },
+        {
+          "at": 37,
           "key": "Cross"
         },
         {
-          "at": 48,
+          "at": 41,
+          "key": "Cross"
+        },
+        {
+          "at": 45,
+          "key": "Cross"
+        },
+        {
+          "at": 49,
           "key": "Cross"
         },
         {
           "at": 53,
           "key": "Cross"
+        },
+        {
+          "at": 58,
+          "key": "Cross"
         }
       ],
       "shots_every": 2.5,
-      "shots_from": 15,
-      "shots_until": 120
+      "shots_from": 25,
+      "shots_until": 180
     }
   ]
 }
