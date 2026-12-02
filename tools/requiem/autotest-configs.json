@@ -8,28 +8,44 @@
   },
   "configs": [
     {
-      "name": "warmup",
-      "env": {}
-    },
-    {
-      "name": "probe",
+      "name": "newgame-scout",
       "env": {
         "KYTY_PROBE_CS": "bfe7841f1e299378"
-      }
-    },
-    {
-      "name": "probe-sync",
-      "env": {
-        "KYTY_PROBE_CS": "bfe7841f1e299378",
-        "KYTY_PROBE_CS_SYNC": "1"
-      }
-    },
-    {
-      "name": "probe-nospec",
-      "env": {
-        "KYTY_PROBE_CS": "bfe7841f1e299378",
-        "KYTY_SPEC_SRT": "0"
-      }
+      },
+      "backup_saves": true,
+      "inputs": [
+        {
+          "at": 22,
+          "key": "Cross"
+        },
+        {
+          "at": 28,
+          "key": "Cross"
+        },
+        {
+          "at": 34,
+          "key": "Cross"
+        },
+        {
+          "at": 40,
+          "key": "Down"
+        },
+        {
+          "at": 43,
+          "key": "Cross"
+        },
+        {
+          "at": 48,
+          "key": "Cross"
+        },
+        {
+          "at": 53,
+          "key": "Cross"
+        }
+      ],
+      "shots_every": 2.5,
+      "shots_from": 15,
+      "shots_until": 120
     }
   ]
 }

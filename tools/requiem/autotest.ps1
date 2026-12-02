@@ -60,16 +60,22 @@ public static class KytyInput {
 		}
 		return true;
 	}
-	static void Key(ushort vk, ushort scan, bool up) {
+	static void Key(ushort vk, ushort scan, bool up, bool extended = false) {
 		var input = new INPUT[1];
 		input[0].type = 1;
 		input[0].ki.wVk = vk;
 		input[0].ki.wScan = scan;
-		input[0].ki.dwFlags = up ? 2u : 0u;
+		input[0].ki.dwFlags = (up ? 2u : 0u) | (extended ? 1u : 0u);
 		SendInput(1, input, Marshal.SizeOf(typeof(INPUT)));
 	}
 	public static void Press(ushort vk, ushort scan) { Key(vk, scan, false); }
 	public static void Release(ushort vk, ushort scan) { Key(vk, scan, true); }
+	// Holds a key for `ms` milliseconds (arrow keys are extended keys).
+	public static void Hold(ushort vk, ushort scan, bool extended, int ms) {
+		Key(vk, scan, false, extended);
+		System.Threading.Thread.Sleep(ms);
+		Key(vk, scan, true, extended);
+	}
 	public static void Tap(ushort vk, ushort scan) {
 		Key(vk, scan, false);
 		System.Threading.Thread.Sleep(120);
@@ -97,6 +103,25 @@ function Save-Screenshot([System.Diagnostics.Process] $Process, [string] $Path) 
 	} catch {
 		Write-Warning "Window capture failed: $_"
 	}
+}
+
+# Keyboard keys a config's "inputs" can name: default Kyty bindings (Cross J, Circle L,
+# Square K, Triangle I, Options Return, D-pad arrows).
+$KeyCodes = @{
+	"Cross" = @(0x4A, 0x24, $false); "Circle" = @(0x4C, 0x26, $false); "Square" = @(0x4B, 0x25, $false)
+	"Triangle" = @(0x49, 0x17, $false); "Options" = @(0x0D, 0x1C, $false)
+	"Up" = @(0x26, 0x48, $true); "Down" = @(0x28, 0x50, $true); "Left" = @(0x25, 0x4B, $true); "Right" = @(0x27, 0x4D, $true)
+}
+
+function Send-ConfigInput([System.Diagnostics.Process] $Process, $Step) {
+	$code = $KeyCodes[[string]$Step.key]
+	if ($null -eq $code) { Write-Warning "Unknown input key $($Step.key)"; return }
+	$Process.Refresh()
+	if ($Process.MainWindowHandle -eq [IntPtr]::Zero) { return }
+	[KytyInput]::Focus($Process.MainWindowHandle)
+	$ms = if ($Step.hold_ms) { [int]$Step.hold_ms } else { 120 }
+	[KytyInput]::Hold([uint16]$code[0], [uint16]$code[1], [bool]$code[2], $ms)
+	Write-Host ("  input {0} at {1}s" -f $Step.key, $Step.at)
 }
 
 function Get-Median([double[]] $Values) {
@@ -153,6 +178,19 @@ foreach ($config in $selected) {
 	$cache = Join-Path $TestDir "_PipelineCache"
 	$cacheBackup = Join-Path $TestDir "_PipelineCache.autotest-kept"
 	$cold = [bool]$config.cold_cache -and (Test-Path -LiteralPath $cache)
+	# "backup_saves": true keeps the saves (a new game autosaves over AUTO 01) and restores
+	# them after the run.
+	$saves = Join-Path $TestDir "_SaveData"
+	$savesBackup = Join-Path $TestDir "_SaveData.autotest-kept"
+	$backupSaves = [bool]$config.backup_saves -and (Test-Path -LiteralPath $saves)
+	if ($backupSaves) {
+		$savesOriginal = Join-Path $TestDir "_SaveData.autotest-original"
+		if (-not (Test-Path -LiteralPath $savesOriginal)) {
+			Copy-Item -LiteralPath $saves -Destination $savesOriginal -Recurse
+		}
+		Remove-Item -LiteralPath $savesBackup -Recurse -Force -ErrorAction SilentlyContinue
+		Copy-Item -LiteralPath $saves -Destination $savesBackup -Recurse
+	}
 	if ($cold) {
 		Remove-Item -LiteralPath $cacheBackup -Recurse -Force -ErrorAction SilentlyContinue
 		Move-Item -LiteralPath $cache -Destination $cacheBackup
@@ -166,9 +204,33 @@ foreach ($config in $selected) {
 
 	$elapsed = { ((Get-Date) - $started).TotalSeconds }
 	$crashed = $false
-	# Title and menus: tap Cross until the save loads.
+	# "inputs": [{at, key, hold_ms}] replaces the menu taps; "shots_every"/"shots_from"/
+	# "shots_until" save timed screenshots (to learn a menu path's timing).
+	$inputs = @($config.inputs | Where-Object { $null -ne $_ })
+	$nextInput = 0
+	$shotEvery = if ($config.shots_every) { [double]$config.shots_every } else { 0 }
+	$nextShot = if ($shotEvery -gt 0) { [double]$config.shots_from } else { [double]::MaxValue }
+	$shotUntil = if ($config.shots_until) { [double]$config.shots_until } else { 0 }
+	$timedShots = {
+		$now = & $elapsed
+		if ($now -ge $nextShot -and $now -le $shotUntil) {
+			Save-Screenshot $process (Join-Path $out ("t{0:000}.png" -f [int]$now))
+			# Dot-sourced, so this updates the caller's variable.
+			$nextShot = $nextShot + $shotEvery
+		}
+	}
+	# Title and menus: tap Cross until the save loads, or follow the config's inputs.
 	while ((& $elapsed) -lt [int]$timing.menu_end_seconds) {
 		if ($process.HasExited) { $crashed = $true; break }
+		if ($inputs.Count -gt 0) {
+			while ($nextInput -lt $inputs.Count -and (& $elapsed) -ge [double]$inputs[$nextInput].at) {
+				Send-ConfigInput $process $inputs[$nextInput]
+				$nextInput++
+			}
+			. $timedShots
+			Start-Sleep -Milliseconds 250
+			continue
+		}
 		if ((& $elapsed) -ge [int]$timing.menu_start_seconds) {
 			$process.Refresh()
 			if ($process.MainWindowHandle -ne [IntPtr]::Zero) {
@@ -176,6 +238,7 @@ foreach ($config in $selected) {
 				[KytyInput]::Tap(0x4A, 0x24)
 			}
 		}
+		. $timedShots
 		Start-Sleep -Seconds ([int]$timing.menu_tap_interval_seconds)
 	}
 	if (-not $crashed) { Save-Screenshot $process (Join-Path $out "menu.png") }
@@ -189,6 +252,11 @@ foreach ($config in $selected) {
 	$turns = 0
 	while (-not $crashed -and (& $elapsed) -lt $end) {
 		if ($process.HasExited) { $crashed = $true; break }
+		while ($nextInput -lt $inputs.Count -and (& $elapsed) -ge [double]$inputs[$nextInput].at) {
+			Send-ConfigInput $process $inputs[$nextInput]
+			$nextInput++
+		}
+		. $timedShots
 		if ($walk -and (& $elapsed) -ge $measureStart -and -not $shot) {
 			$process.Refresh()
 			if ($process.MainWindowHandle -ne [IntPtr]::Zero) {
@@ -225,6 +293,10 @@ foreach ($config in $selected) {
 	if ($cold) {
 		Remove-Item -LiteralPath $cache -Recurse -Force -ErrorAction SilentlyContinue
 		Move-Item -LiteralPath $cacheBackup -Destination $cache
+	}
+	if ($backupSaves) {
+		Remove-Item -LiteralPath $saves -Recurse -Force -ErrorAction SilentlyContinue
+		Move-Item -LiteralPath $savesBackup -Destination $saves
 	}
 
 	# Results: perf lines by time since start (the log has no timestamps, so PerfLog lines are
