@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>
+#include <cstring>
 #include <cstdio>
 #include <filesystem>
 #include <string_view>
@@ -16,19 +17,44 @@
 #include <vector>
 #include <magic_enum.hpp>
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#include <windows.h> // IWYU pragma: keep
+#endif
+
 using namespace Common;
 using namespace Emulator;
 
 // Performance switches measured fastest on Resident Evil Requiem (docs/requiem-handoff.md) are
-// on unless the environment already sets them; setting one to 0 turns it off. This runs before
-// other static initializers, some of which read these switches.
+// on for that game (PPSA31246 on the command line, or KYTY_REQUIEM_DEFAULTS=1) unless the
+// environment already sets them; setting one to 0 turns it off. Other games keep Kyty's normal
+// behaviour: speculation in particular can give them wrong frames. This runs before other static
+// initializers, some of which read these switches.
 #if defined(_MSC_VER)
 #pragma warning(disable : 4073)
 #pragma init_seg(lib)
 #endif
 namespace {
 struct DefaultSwitches {
+	static bool ForRequiem() {
+		if (const char* forced = std::getenv("KYTY_REQUIEM_DEFAULTS"); forced != nullptr) {
+			return *forced != '\0' && *forced != '0';
+		}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		const char* command_line = GetCommandLineA();
+		return command_line != nullptr && std::strstr(command_line, "PPSA31246") != nullptr;
+#else
+		std::FILE* file = std::fopen("/proc/self/cmdline", "rb");
+		if (file == nullptr) return false;
+		char buffer[8192] {};
+		const auto size = std::fread(buffer, 1, sizeof(buffer) - 1, file);
+		std::fclose(file);
+		return std::search(buffer, buffer + size, "PPSA31246", "PPSA31246" + 9) != buffer + size;
+#endif
+	}
 	DefaultSwitches() {
+		if (!ForRequiem()) {
+			return;
+		}
 		constexpr std::pair<const char*, const char*> defaults[] = {
 		    {"KYTY_PRECISE_FAULTS", "1"}, {"KYTY_GUEST_BARRIERS", "1"},
 		    {"KYTY_BAR_READBACK", "1"},   {"KYTY_IMAGE_POOL", "1"},
