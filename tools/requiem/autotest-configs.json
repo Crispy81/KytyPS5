@@ -63,6 +63,42 @@
 				{
 					"at": 118,
 					"key": "Cross"
+				},
+				{
+					"at": 124,
+					"key": "Cross"
+				},
+				{
+					"at": 130,
+					"key": "Cross"
+				},
+				{
+					"at": 136,
+					"key": "Cross"
+				},
+				{
+					"at": 142,
+					"key": "Cross"
+				},
+				{
+					"at": 148,
+					"key": "Cross"
+				},
+				{
+					"at": 154,
+					"key": "Cross"
+				},
+				{
+					"at": 160,
+					"key": "Cross"
+				},
+				{
+					"at": 166,
+					"key": "Cross"
+				},
+				{
+					"at": 172,
+					"key": "Cross"
 				}
 			],
 			"shots_every": 3,
