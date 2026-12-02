@@ -1,75 +1,73 @@
 {
-  "timing": {
-    "menu_start_seconds": 20,
-    "menu_tap_interval_seconds": 3,
-    "menu_end_seconds": 75,
-    "settle_until_seconds": 120,
-    "measure_seconds": 60
-  },
-  "configs": [
-    {
-      "name": "deadspace-trace",
-      "game": "D:\\*PPSA03845*;D:\\*Dead Space*;D:\\*DeadSpace*",
-      "env": {
-        "KYTY_TRACE_DRAWS": "1",
-        "KYTY_TRACE_AT": "11,46",
-        "KYTY_ASYNC_SHADERS": "0",
-        "KYTY_ASYNC_PIPELINES": "0"
-      },
-      "backup_saves": true,
-      "inputs": [
-        {
-          "at": 52,
-          "key": "Cross"
-        },
-        {
-          "at": 58,
-          "key": "Cross"
-        },
-        {
-          "at": 64,
-          "key": "Cross"
-        },
-        {
-          "at": 70,
-          "key": "Cross"
-        },
-        {
-          "at": 76,
-          "key": "Cross"
-        },
-        {
-          "at": 82,
-          "key": "Cross"
-        },
-        {
-          "at": 88,
-          "key": "Cross"
-        },
-        {
-          "at": 94,
-          "key": "Cross"
-        },
-        {
-          "at": 100,
-          "key": "Cross"
-        },
-        {
-          "at": 106,
-          "key": "Cross"
-        },
-        {
-          "at": 112,
-          "key": "Cross"
-        },
-        {
-          "at": 118,
-          "key": "Cross"
-        }
-      ],
-      "shots_every": 3,
-      "shots_from": 10,
-      "shots_until": 178
-    }
-  ]
+	"timing": {
+		"menu_start_seconds": 20,
+		"menu_tap_interval_seconds": 3,
+		"menu_end_seconds": 75,
+		"settle_until_seconds": 120,
+		"measure_seconds": 60
+	},
+	"configs": [
+		{
+			"name": "deadspace-trace",
+			"game": "D:\\*PPSA03845*;D:\\*Dead Space*;D:\\*DeadSpace*",
+			"env": {
+				"KYTY_TRACE_DRAWS": "1",
+				"KYTY_TRACE_AT": "11,46"
+			},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 52,
+					"key": "Cross"
+				},
+				{
+					"at": 58,
+					"key": "Cross"
+				},
+				{
+					"at": 64,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				},
+				{
+					"at": 76,
+					"key": "Cross"
+				},
+				{
+					"at": 82,
+					"key": "Cross"
+				},
+				{
+					"at": 88,
+					"key": "Cross"
+				},
+				{
+					"at": 94,
+					"key": "Cross"
+				},
+				{
+					"at": 100,
+					"key": "Cross"
+				},
+				{
+					"at": 106,
+					"key": "Cross"
+				},
+				{
+					"at": 112,
+					"key": "Cross"
+				},
+				{
+					"at": 118,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 3,
+			"shots_from": 10,
+			"shots_until": 178
+		}
+	]
 }
