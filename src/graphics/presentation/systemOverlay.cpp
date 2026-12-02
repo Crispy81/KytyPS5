@@ -629,7 +629,11 @@ PFN_vkVoidFunction LoadVulkanFunction(const char* name, void* user_data) {
 }
 
 void CheckVulkanResult(VkResult result) {
-	EXIT_IF(result != VK_SUCCESS);
+	// ImGui reports positive codes (such as VK_SUBOPTIMAL_KHR) too; only errors are fatal.
+	if (result < 0) {
+		EXIT("system overlay: Vulkan call failed with VkResult %d (-4 is device lost)\n",
+		     static_cast<int>(result));
+	}
 }
 
 } // namespace
