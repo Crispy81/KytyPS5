@@ -159,6 +159,11 @@ public:
 		return m_dirty_generation.load(std::memory_order_acquire);
 	}
 	[[nodiscard]] bool HasReadbackInflight(uint64_t vaddr, uint64_t size);
+	// KYTY_EAGER_FLUSH=1: ranges the GPU thread had to wait for are remembered; a dispatch that
+	// writes one again submits right after it, so its result is ready sooner when read.
+	[[nodiscard]] static bool EagerFlushEnabled();
+	void NoteGpuThreadWait(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool TakeEagerFlush() { return std::exchange(m_eager_flush_pending, false); }
 	// KYTY_WALKER_MEMO: 0 off; 1 (default) page memo, any write binding or readback start moves
 	// the dirty generation; 2 only new GPU-written bytes move it, and speculated words are
 	// memoized too (measured no faster than 1).
@@ -249,6 +254,8 @@ private:
 	std::mutex            m_inflight_mutex;
 	std::vector<Inflight> m_inflight;
 	std::atomic<uint64_t> m_dirty_generation {1};
+	RangeSet              m_eager_flush_ranges;
+	bool                  m_eager_flush_pending = false;
 	// Held shared while a game thread copies out of a buffer's mapping; erasing a buffer takes it.
 	std::shared_mutex m_readback_lifetime_mutex;
 	void ReportPreciseStats();

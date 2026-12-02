@@ -625,6 +625,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	ResetBindings();
+	if (m_context.GetBufferCache().TakeEagerFlush()) {
+		m_context.GetCommandScheduler().Flush();
+	}
 }
 
 void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
@@ -714,6 +717,9 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	ResetBindings();
+	if (m_context.GetBufferCache().TakeEagerFlush()) {
+		m_context.GetCommandScheduler().Flush();
+	}
 }
 
 } // namespace Libs::Graphics

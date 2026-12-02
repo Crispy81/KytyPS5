@@ -877,6 +877,20 @@ bool BufferCache::OffThreadReadbacks() {
 	return enabled;
 }
 
+bool BufferCache::EagerFlushEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_EAGER_FLUSH");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+
+void BufferCache::NoteGpuThreadWait(uint64_t vaddr, uint64_t size) {
+	if (EagerFlushEnabled() && size != 0) {
+		m_eager_flush_ranges.Add(vaddr, size);
+	}
+}
+
 bool BufferCache::HasReadbackInflight(uint64_t vaddr, uint64_t size) {
 	std::scoped_lock lock(m_inflight_mutex);
 	return std::ranges::any_of(m_inflight, [&](const Inflight& entry) {
@@ -1374,6 +1388,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		} else {
 			std::unique_lock modified_lock(m_gpu_modified_mutex);
 			// Rebinding an already GPU-written range changes nothing a clean-page reader saw.
+			if (!m_eager_flush_ranges.Empty() && m_eager_flush_ranges.Intersects(vaddr, size)) {
+				m_eager_flush_pending = true;
+			}
 			if (WalkerMemoLevel() < 2 || !m_gpu_modified_ranges.Contains(vaddr, size)) {
 				m_gpu_modified_ranges.Add(vaddr, size);
 				m_dirty_generation.fetch_add(1, std::memory_order_acq_rel);

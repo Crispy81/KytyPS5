@@ -19,7 +19,7 @@
       }
     },
     {
-      "name": "fast",
+      "name": "base",
       "env": {
         "KYTY_PRECISE_FAULTS": "1",
         "KYTY_GUEST_BARRIERS": "1",
@@ -30,7 +30,7 @@
       }
     },
     {
-      "name": "async",
+      "name": "eager",
       "env": {
         "KYTY_PRECISE_FAULTS": "1",
         "KYTY_GUEST_BARRIERS": "1",
@@ -38,11 +38,11 @@
         "KYTY_IMAGE_POOL": "1",
         "KYTY_OFFTHREAD_READBACK": "1",
         "KYTY_SPEC_SRT": "3",
-        "KYTY_ASYNC_PIPELINES": "1"
+        "KYTY_EAGER_FLUSH": "1"
       }
     },
     {
-      "name": "fast-b",
+      "name": "base-b",
       "env": {
         "KYTY_PRECISE_FAULTS": "1",
         "KYTY_GUEST_BARRIERS": "1",
@@ -53,7 +53,7 @@
       }
     },
     {
-      "name": "gpu-sampler",
+      "name": "eager-b",
       "env": {
         "KYTY_PRECISE_FAULTS": "1",
         "KYTY_GUEST_BARRIERS": "1",
@@ -61,8 +61,20 @@
         "KYTY_IMAGE_POOL": "1",
         "KYTY_OFFTHREAD_READBACK": "1",
         "KYTY_SPEC_SRT": "3",
-        "KYTY_HOST_PROFILE": "1",
-        "KYTY_SAMPLE_THREAD": "gpu"
+        "KYTY_EAGER_FLUSH": "1"
+      }
+    },
+    {
+      "name": "eager-prof",
+      "env": {
+        "KYTY_PRECISE_FAULTS": "1",
+        "KYTY_GUEST_BARRIERS": "1",
+        "KYTY_BAR_READBACK": "1",
+        "KYTY_IMAGE_POOL": "1",
+        "KYTY_OFFTHREAD_READBACK": "1",
+        "KYTY_SPEC_SRT": "3",
+        "KYTY_EAGER_FLUSH": "1",
+        "KYTY_HOST_PROFILE": "1"
       }
     }
   ]

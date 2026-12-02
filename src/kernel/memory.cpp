@@ -877,6 +877,7 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size, const char*
 				const char* text = std::getenv("KYTY_RELAXED_SYNC");
 				return text != nullptr && *text != '\0' && *text != '0';
 			}();
+			buffers.NoteGpuThreadWait(vaddr, size);
 			if (relaxed && std::string_view {reason} == "gpu-thread-backing-read") {
 				buffers.ReadMemoryAsync(vaddr, size);
 			} else {
