@@ -313,7 +313,7 @@ foreach ($config in $selected) {
 		continue
 	}
 	Write-Host "Game: $configGame"
-	$arguments = @("--game", "`"$configGame`"", "--hdr", "--occlusion-queries",
+	$arguments = @("--game", "`"$configGame`"", "--hdr", "--occlusion-queries", "--shader-cache",
 	               "--printf-direction", "File", "--printf-output-file", "_kyty.txt")
 	$started = Get-Date
 	$process = Start-Process -FilePath (Join-Path $TestDir "kyty_emulator.exe") -ArgumentList $arguments `
