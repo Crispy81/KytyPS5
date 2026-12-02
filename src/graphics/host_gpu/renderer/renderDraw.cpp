@@ -931,15 +931,46 @@ static void CommitIndexBuffer(vk::CommandBuffer vk_buffer, const PreparedIndexBu
 	vk_buffer.bindIndexBuffer(prepared.buffer, prepared.offset, prepared.type);
 }
 
+// KYTY_TRACE_DRAWS=1: log every draw's state while an F9 / KYTY_TRACE_AT trace runs.
+static bool TraceDrawsActive() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_TRACE_DRAWS");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled && TextureCacheTraceActive();
+}
+
 static void LogDrawStateIfNeeded(const CommandBuffer& buffer, const DrawCallInfo& draw,
                                  const DrawRenderState& state, const DrawTargets& targets,
                                  uint32_t index_type_and_size, const void* index_addr) {
-	if (!graphics_debug_dump_enabled()) {
+	const bool tracing = TraceDrawsActive();
+	if (!graphics_debug_dump_enabled() && !tracing) {
 		return;
 	}
 
-	if (!draw.indexed && !Prospero::IsRectList(buffer.GetUserConfig().GetPrimType())) {
+	if (!tracing && !draw.indexed && !Prospero::IsRectList(buffer.GetUserConfig().GetPrimType())) {
 		return;
+	}
+	if (tracing) {
+		const auto& regs = buffer.GetRegisters();
+		const auto& vp   = regs.GetScreenViewport();
+		const auto& aa   = regs.GetAaConfig();
+		LOGF("TraceDraw: %s count=%u instances=%u prim=%u vs=0x%016" PRIx64 " ps=0x%016" PRIx64
+		     " colors=%u cliprule=0x%04x rect0=(%d,%d)-(%d,%d) rect1=(%d,%d)-(%d,%d) "
+		     "rect2=(%d,%d)-(%d,%d) rect3=(%d,%d)-(%d,%d) msaa=%u samples=%u exposed=%u\n",
+		     draw.Name(), draw.index_count, draw.instance_count,
+		     static_cast<uint32_t>(buffer.GetUserConfig().GetPrimType()),
+		     state.vertex_info[0].stage.module != nullptr ? state.vertex_info[0].stage.module->info.shader_hash : 0,
+		     state.ps_active && state.ps_input_info.stage.module != nullptr
+		         ? state.ps_input_info.stage.module->info.shader_hash
+		         : 0,
+		     targets.color_count, vp.clip_rect_rule, vp.clip_rect_left[0], vp.clip_rect_top[0],
+		     vp.clip_rect_right[0], vp.clip_rect_bottom[0], vp.clip_rect_left[1], vp.clip_rect_top[1],
+		     vp.clip_rect_right[1], vp.clip_rect_bottom[1], vp.clip_rect_left[2], vp.clip_rect_top[2],
+		     vp.clip_rect_right[2], vp.clip_rect_bottom[2], vp.clip_rect_left[3], vp.clip_rect_top[3],
+		     vp.clip_rect_right[3], vp.clip_rect_bottom[3],
+		     regs.GetScanModeControl().msaa_enable ? 1u : 0u, aa.msaa_num_samples,
+		     aa.msaa_exposed_samples);
 	}
 
 	static const RenderColorInfo none {};
@@ -1468,6 +1499,7 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 		return true;
 	}
 
+	LogDrawStateIfNeeded(buffer, draw, state, m_targets, 0, nullptr);
 	const bool rect_list = Prospero::IsRectList(ucfg.GetPrimType());
 	if (rect_list && state.vertex_info[0].buffers_num == 0 &&
 	    state.vertex_info[0].stage.module->info.param_export_mask == 0 &&

@@ -158,7 +158,7 @@ function Get-Median([double[]] $Values) {
 # Every switch the branch reads; each run clears them all first so runs don't inherit settings.
 $KnownSwitches = @(
 	"KYTY_PRECISE_FAULTS", "KYTY_GUEST_BARRIERS", "KYTY_BAR_READBACK", "KYTY_BAR_VERIFY",
-	"KYTY_IMAGE_POOL", "KYTY_HELD_FILTER", "KYTY_PRECISE_STORES", "KYTY_HOT_SYSMEM", "KYTY_RESOLVE_MEMO", "KYTY_OFFTHREAD_READBACK", "KYTY_READBACK_CHANGE", "KYTY_ZERO_COPY", "KYTY_SPEC_SRT", "KYTY_WALKER_MEMO", "KYTY_DCC_GATE", "KYTY_DIRTY_ORIGIN", "KYTY_ASYNC_PIPELINES", "KYTY_EAGER_FLUSH", "KYTY_ASYNC_SHADERS", "KYTY_HIDDEN_WINDOW", "KYTY_INPUT_SCRIPT", "KYTY_TRACE_AT", "KYTY_DUMP_SHADER_IR", "KYTY_NAN_TRACE_BIG", "KYTY_TRACE_EXTREME", "KYTY_PROBE_PATHS", "KYTY_SHADER_CODE_SYNC", "KYTY_GPU_PROFILE", "KYTY_PERF_LOG", "KYTY_HOST_PROFILE",
+	"KYTY_IMAGE_POOL", "KYTY_HELD_FILTER", "KYTY_PRECISE_STORES", "KYTY_HOT_SYSMEM", "KYTY_RESOLVE_MEMO", "KYTY_OFFTHREAD_READBACK", "KYTY_READBACK_CHANGE", "KYTY_ZERO_COPY", "KYTY_SPEC_SRT", "KYTY_WALKER_MEMO", "KYTY_DCC_GATE", "KYTY_DIRTY_ORIGIN", "KYTY_ASYNC_PIPELINES", "KYTY_EAGER_FLUSH", "KYTY_ASYNC_SHADERS", "KYTY_HIDDEN_WINDOW", "KYTY_INPUT_SCRIPT", "KYTY_TRACE_AT", "KYTY_DUMP_SHADER_IR", "KYTY_NAN_TRACE_BIG", "KYTY_TRACE_EXTREME", "KYTY_PROBE_PATHS", "KYTY_TRACE_DRAWS", "KYTY_SHADER_CODE_SYNC", "KYTY_GPU_PROFILE", "KYTY_PERF_LOG", "KYTY_HOST_PROFILE",
 	"KYTY_SAMPLE_THREAD", "KYTY_NAN_TRACE_SHADER", "KYTY_EXPORT_WATCH", "KYTY_PROBE_CS", "KYTY_PROBE_CS_SYNC",
 	"KYTY_WATCH_ADDR", "KYTY_FULL_BARRIERS", "KYTY_ASYNC_READBACKS", "KYTY_RELAXED_SYNC"
 )
@@ -166,9 +166,12 @@ $KnownSwitches = @(
 # A config's "game" (a path or wildcard pattern, e.g. "D:\*PPSA03845*") overrides -Game for it.
 function Resolve-ConfigGame($Config) {
 	if (-not $Config.game) { return $Game }
-	$match = Get-Item -Path ([string]$Config.game) -ErrorAction SilentlyContinue | Select-Object -First 1
-	if ($null -eq $match) { return $null }
-	return $match.FullName
+	# Alternatives separated by ';' are tried in order.
+	foreach ($pattern in ([string]$Config.game).Split(";")) {
+		$match = Get-Item -Path $pattern.Trim() -ErrorAction SilentlyContinue | Select-Object -First 1
+		if ($null -ne $match) { return $match.FullName }
+	}
+	return $null
 }
 if (-not (Test-Path $TestDir)) { throw "Test folder not found: $TestDir (set KYTY_TEST_DIR)" }
 New-Item -ItemType Directory -Force -Path $Results | Out-Null
