@@ -11,8 +11,7 @@
 			"name": "deadspace-trace",
 			"game": "D:\\*PPSA03845*;D:\\*Dead Space*;D:\\*DeadSpace*",
 			"env": {
-				"KYTY_TRACE_DRAWS": "1",
-				"KYTY_TRACE_AT": "200,260"
+				"KYTY_DUMP_SHADER_IR": "3a640c904ac21772,e1b0c86f84a98777"
 			},
 			"backup_saves": true,
 			"inputs": [
