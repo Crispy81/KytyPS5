@@ -16,6 +16,7 @@
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/videoOut.h"
+#include "graphics/presentation/videoRecorder.h"
 #include "graphics/presentation/window/windowInternal.h"
 
 #include <algorithm>
@@ -330,6 +331,10 @@ struct Presenter::Impl {
 	Swapchain             swapchain;
 	CommandScheduler      present_scheduler;
 	FramePool             frames;
+	// After the frames and scheduler it waits on, so it is destroyed first.
+	FrameRecorder         recorder {window.graphic_ctx, present_scheduler};
+	// A new main-bus frame that the video recording has not seen yet.
+	bool                  record_main = false;
 	Common::Mutex         present_mutex;
 	std::array<Layer, 2>  layers {};
 	std::atomic<uint64_t> presented_overlay_revision {0};
@@ -1023,6 +1028,9 @@ void Presenter::Present(std::span<const Layer> layers) {
 			m_impl->frames.Release(previous.frame);
 		}
 		previous = layer;
+		if (layer.bus == 0) {
+			m_impl->record_main = true;
+		}
 	}
 	m_impl->Present();
 }
@@ -1054,6 +1062,7 @@ void Presenter::Impl::Present() {
 	if (hdr_changed || swapchain.NeedsResize()) {
 		RecoverSwapchain(Swapchain::Status::Recreate);
 	}
+	recorder.Update();
 	for (uint32_t attempt = 0; attempt < 2; attempt++) {
 		if (swapchain.ImageCount() == 0) {
 			return;
@@ -1076,7 +1085,16 @@ void Presenter::Impl::Present() {
 		}();
 		swapchain.RecordPresentCommands(command, layers[0].frame, layers[1],
 		                                draw_system_overlay);
+		int record_slot = -1;
+		if (record_main && recorder.Wanted() && layers[0].frame != nullptr) {
+			auto* frame = layers[0].frame;
+			frame->Transit(command.Handle(), vk::ImageLayout::eTransferSrcOptimal,
+			               vk::AccessFlagBits2::eTransferRead);
+			record_slot = recorder.Record(command.Handle(), frame->image);
+		}
+		record_main     = false;
 		const auto tick = swapchain.Submit(present_scheduler);
+		recorder.Submitted(record_slot, tick);
 		for (const auto& layer: layers) {
 			if (layer.frame != nullptr) {
 				layer.frame->present_tick = tick;

@@ -19,6 +19,7 @@
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/renderDoc.h"
 #include "graphics/presentation/systemOverlay.h"
+#include "graphics/presentation/videoRecorder.h"
 #include "graphics/presentation/window/hostInput.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "kytyGitVersion.h"
@@ -518,6 +519,11 @@ void WindowContext::ProcessEvent(double time_s) {
 					Controller::CycleKeyboardPlayer();
 				}
 				return;
+			case SDLK_F10:
+				if (pressed) {
+					VideoRecorderToggle();
+				}
+				return;
 			case SDLK_F9:
 				if (pressed) {
 					// Four frames: two of each in an alternating (ping-pong) pair.
@@ -923,6 +929,7 @@ static void WindowCreate(WindowContext& context) {
 			}
 		}).detach();
 	}
+	VideoRecorderStartFromEnvironment();
 	HostInputInit(context.window);
 	InitializeSystemOverlayInput(context.window);
 	context.UpdateIcon();
@@ -1065,7 +1072,8 @@ void WindowContext::UpdateTitle(uint64_t frame_num, double current_fps) {
 
 	const auto* device_name = graphic_ctx.GetPhysicalDeviceProperties().deviceName.data();
 	auto text = fmt::format(
-	    "[{} | {}] {}{}{}{}{}{}[{}] [{}], frame: {}, fps: {:.0f}", KYTY_BUILD_LABEL, build_type,
+	    "{}[{} | {}] {}{}{}{}{}{}[{}] [{}], frame: {}, fps: {:.0f}",
+	    VideoRecorderActive() ? "[REC F10] " : "", KYTY_BUILD_LABEL, build_type,
 	    (has_title ? title : ""), (has_title ? ", " : ""), (has_title_id ? title_id : ""),
 	    (has_title_id ? ", " : ""), (has_app_ver ? app_ver : ""), (has_app_ver ? " " : ""),
 	    device_name, processor_name, frame_num, current_fps);
