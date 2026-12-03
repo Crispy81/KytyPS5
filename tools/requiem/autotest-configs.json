@@ -8,8 +8,13 @@
 	},
 	"configs": [
 		{
-			"name": "hair-check-1",
-			"env": {},
+			"name": "hair-cap-trees",
+			"env": {
+				"KYTY_TRACE_AT": "64,97",
+				"KYTY_CAPTURE_EVERY": "1950-2150",
+				"KYTY_CAPTURE_BUDGET_MB": "3072",
+				"KYTY_CAPTURE_MAX": "4000"
+			},
 			"backup_saves": true,
 			"inputs": [
 				{
@@ -51,55 +56,8 @@
 			],
 			"shots_every": 1,
 			"shots_from": 50,
-			"shots_until": 130,
-			"measure_seconds": 15
-		},
-		{
-			"name": "hair-check-2",
-			"env": {},
-			"backup_saves": true,
-			"inputs": [
-				{
-					"at": 40,
-					"key": "Cross"
-				},
-				{
-					"at": 44,
-					"key": "Down"
-				},
-				{
-					"at": 46.5,
-					"key": "Down"
-				},
-				{
-					"at": 49,
-					"key": "Cross"
-				},
-				{
-					"at": 53,
-					"key": "Cross"
-				},
-				{
-					"at": 57,
-					"key": "Cross"
-				},
-				{
-					"at": 61,
-					"key": "Cross"
-				},
-				{
-					"at": 65,
-					"key": "Cross"
-				},
-				{
-					"at": 70,
-					"key": "Cross"
-				}
-			],
-			"shots_every": 1,
-			"shots_from": 50,
-			"shots_until": 130,
-			"measure_seconds": 15
+			"shots_until": 160,
+			"measure_seconds": 40
 		}
 	]
 }
