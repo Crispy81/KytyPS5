@@ -469,6 +469,46 @@ bool PipelineCache::Program::RefreshCallSource(const ShaderRecompiler::IR::SrtRu
 	return revision != call_source->revision;
 }
 
+namespace {
+
+// KYTY_TRACE_SRT=<hex hash>[,...]: during a trace, log the values the CPU walker read from guest
+// memory for those shaders' dispatches and draws (TraceSrt), which the shader sees as constants.
+void TraceSrtValues(uint64_t hash, const ShaderRecompiler::IR::ResourceSnapshot& resources) {
+	static const std::vector<uint64_t> hashes = [] {
+		std::vector<uint64_t> list;
+		if (const char* text = std::getenv("KYTY_TRACE_SRT"); text != nullptr) {
+			for (const char* cursor = text; *cursor != '\0';) {
+				char*      end   = nullptr;
+				const auto value = std::strtoull(cursor, &end, 16);
+				if (end == cursor) break;
+				list.push_back(value);
+				cursor = *end == ',' ? end + 1 : end;
+			}
+		}
+		return list;
+	}();
+	if (hashes.empty() || !TextureCacheTraceActive() ||
+	    std::ranges::find(hashes, hash) == hashes.end()) {
+		return;
+	}
+	std::string words;
+	words.reserve(resources.flattened_srt.size() * 9u);
+	for (const auto word: resources.flattened_srt) {
+		words += fmt::format(" {:08x}", word);
+	}
+	LOGF("TraceSrt shader=%016" PRIx64 " n=%zu:%s\n", hash, resources.flattened_srt.size(),
+	     words.c_str());
+	std::string reads;
+	for (const auto& [address, size]: resources.specialization_reads) {
+		reads += fmt::format(" {:x}+{:x}", address, size);
+	}
+	if (!reads.empty()) {
+		LOGF("TraceSrt shader=%016" PRIx64 " reads:%s\n", hash, reads.c_str());
+	}
+}
+
+} // namespace
+
 template <bool HasCalls>
 ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
                                                  ShaderRecompiler::IR::PushData::Window push_data) {
@@ -606,6 +646,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		entry = m_program_cache.find(m_lookup_key);
 	}
 	const auto bind = [&](const ShaderModule& module) {
+		TraceSrtValues(entry->first.hash, entry->second.resources);
 		input_info.stage = {.module = &module, .resources = &entry->second.resources};
 		module.info.bindings.AdvancePushData(push_data, module.info.stage);
 		return &module;

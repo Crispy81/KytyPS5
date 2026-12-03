@@ -8,11 +8,63 @@
 	},
 	"configs": [
 		{
-			"name": "gpu-hash",
+			"name": "srt-base",
 			"env": {
-				"KYTY_TRACE_AT": "95,98",
+				"KYTY_TRACE_AT": "96,99",
 				"KYTY_TRACE_GPU_HASH": "0x100000",
-				"KYTY_DUMP_SHADER_IR": "ffc156c90d355292"
+				"KYTY_TRACE_SRT": "ffc156c90d355292"
+			},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 1,
+			"shots_from": 94,
+			"shots_until": 104,
+			"measure_seconds": 10
+		},
+		{
+			"name": "srt-nospec",
+			"env": {
+				"KYTY_TRACE_AT": "96,99",
+				"KYTY_TRACE_GPU_HASH": "0x100000",
+				"KYTY_TRACE_SRT": "ffc156c90d355292",
+				"KYTY_SPEC_SRT": "0"
 			},
 			"backup_saves": true,
 			"inputs": [
