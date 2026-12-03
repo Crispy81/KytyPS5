@@ -1354,7 +1354,13 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		     cpu_dirty ? 1 : 0, hash);
 	}
 
-	if (!ZeroCopyEnabled() && !is_written && size <= CACHING_PAGESIZE &&
+	// KYTY_STREAM_COPY=0: small CPU-written buffers go through the buffer cache like the rest
+	// instead of a copy taken at bind time.
+	static const bool stream_copy = [] {
+		const char* text = std::getenv("KYTY_STREAM_COPY");
+		return text == nullptr || *text != '0';
+	}();
+	if (stream_copy && !ZeroCopyEnabled() && !is_written && size <= CACHING_PAGESIZE &&
 	    !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
 	    m_memory_tracker.IsRegionCpuModified(vaddr, size) &&
 	    // A CPU-dirty buffer page does not rule out a newer GPU image alias.

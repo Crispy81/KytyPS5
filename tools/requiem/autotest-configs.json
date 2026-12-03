@@ -8,10 +8,11 @@
 	},
 	"configs": [
 		{
-			"name": "hair-bufs",
+			"name": "v-base",
 			"env": {
-				"KYTY_TRACE_AT": "97",
-				"KYTY_CAPTURE_EVERY": "1950-2150"
+				"KYTY_RECORD_AT": "93",
+				"KYTY_RECORD_SECONDS": "9",
+				"KYTY_RECORD_WIDTH": "960"
 			},
 			"backup_saves": true,
 			"inputs": [
@@ -52,10 +53,228 @@
 					"key": "Cross"
 				}
 			],
-			"shots_every": 1,
-			"shots_from": 90,
-			"shots_until": 104,
-			"measure_seconds": 10
+			"shots_every": 4,
+			"shots_from": 92,
+			"shots_until": 100,
+			"measure_seconds": 1
+		},
+		{
+			"name": "v-noskip",
+			"env": {
+				"KYTY_RECORD_AT": "93",
+				"KYTY_RECORD_SECONDS": "9",
+				"KYTY_RECORD_WIDTH": "960",
+				"KYTY_INDIRECT_SKIP": "0"
+			},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 4,
+			"shots_from": 92,
+			"shots_until": 100,
+			"measure_seconds": 1
+		},
+		{
+			"name": "v-nostream",
+			"env": {
+				"KYTY_RECORD_AT": "93",
+				"KYTY_RECORD_SECONDS": "9",
+				"KYTY_RECORD_WIDTH": "960",
+				"KYTY_STREAM_COPY": "0"
+			},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 4,
+			"shots_from": 92,
+			"shots_until": 100,
+			"measure_seconds": 1
+		},
+		{
+			"name": "v-codesync",
+			"env": {
+				"KYTY_RECORD_AT": "93",
+				"KYTY_RECORD_SECONDS": "9",
+				"KYTY_RECORD_WIDTH": "960",
+				"KYTY_SHADER_CODE_SYNC": "1"
+			},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 4,
+			"shots_from": 92,
+			"shots_until": 100,
+			"measure_seconds": 1
+		},
+		{
+			"name": "v-allsafe",
+			"env": {
+				"KYTY_RECORD_AT": "93",
+				"KYTY_RECORD_SECONDS": "9",
+				"KYTY_RECORD_WIDTH": "960",
+				"KYTY_INDIRECT_SKIP": "0",
+				"KYTY_STREAM_COPY": "0",
+				"KYTY_SPEC_SRT": "0",
+				"KYTY_WALKER_MEMO": "0",
+				"KYTY_PRECISE_FAULTS": "0",
+				"KYTY_BAR_READBACK": "0",
+				"KYTY_OFFTHREAD_READBACK": "0",
+				"KYTY_IMAGE_POOL": "0",
+				"KYTY_FULL_BARRIERS": "1",
+				"KYTY_ASYNC_SHADERS": "0",
+				"KYTY_ASYNC_PIPELINES": "0"
+			},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 4,
+			"shots_from": 92,
+			"shots_until": 100,
+			"measure_seconds": 1
 		}
 	]
 }

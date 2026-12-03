@@ -711,7 +711,12 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	m_context.GetCommandScheduler().PopPendingOperations();
 	Common::LockGuard lock(m_context.GetMutex());
 	vk::DispatchIndirectCommand args {};
-	if (!m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
+	// KYTY_INDIRECT_SKIP=0: never skip an indirect dispatch from the CPU copy of its arguments.
+	static const bool indirect_skip = [] {
+		const char* text = std::getenv("KYTY_INDIRECT_SKIP");
+		return text == nullptr || *text != '0';
+	}();
+	if (indirect_skip && !m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
 	    LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args)) &&
 	    (args.x == 0 || args.y == 0 || args.z == 0)) {
 		return;
