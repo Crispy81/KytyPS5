@@ -8,12 +8,10 @@
 	},
 	"configs": [
 		{
-			"name": "flick-order",
+			"name": "hair-bufs",
 			"env": {
-				"KYTY_FRAME_DIFF": "92-103",
-				"KYTY_RECORD_AT": "93",
-				"KYTY_RECORD_SECONDS": "9",
-				"KYTY_RECORD_WIDTH": "1280"
+				"KYTY_TRACE_AT": "97",
+				"KYTY_CAPTURE_EVERY": "1950-2150"
 			},
 			"backup_saves": true,
 			"inputs": [
@@ -57,7 +55,7 @@
 			"shots_every": 1,
 			"shots_from": 90,
 			"shots_until": 104,
-			"measure_seconds": 1
+			"measure_seconds": 10
 		}
 	]
 }

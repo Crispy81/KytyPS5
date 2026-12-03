@@ -17,6 +17,8 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <vector>
+#include <xxhash.h>
 #include <immintrin.h>
 #include <array>
 #include <shared_mutex>
@@ -1334,6 +1336,23 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	KYTY_HOST_SCOPE("buf.obtain");
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
 	ApplyCpuPatches();
+	if (TextureCacheTraceActive()) {
+		// Every buffer a traced draw or dispatch binds, with a hash of the guest bytes when the
+		// CPU side is current (gpu=1: the GPU holds newer data, not hashed).
+		const bool gpu_dirty = m_memory_tracker.IsRegionGpuModified(vaddr, size);
+		const bool cpu_dirty = m_memory_tracker.IsRegionCpuModified(vaddr, size);
+		uint64_t   hash      = 0;
+		if (!gpu_dirty && size <= (8u << 20u)) {
+			std::vector<uint8_t> bytes(size);
+			if (LibKernel::Memory::CopySparseMemory(vaddr, bytes.data(), size)) {
+				hash = XXH3_64bits(bytes.data(), bytes.size());
+			}
+		}
+		LOGF("TraceBuf addr=0x%010" PRIx64 " size=0x%" PRIx64 " w=%d texel=%d gpu=%d cpu=%d "
+		     "hash=%016" PRIx64 "\n",
+		     vaddr, size, is_written ? 1 : 0, is_texel_buffer ? 1 : 0, gpu_dirty ? 1 : 0,
+		     cpu_dirty ? 1 : 0, hash);
+	}
 
 	if (!ZeroCopyEnabled() && !is_written && size <= CACHING_PAGESIZE &&
 	    !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
