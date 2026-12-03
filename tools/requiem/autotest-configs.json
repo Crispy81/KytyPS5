@@ -14,7 +14,7 @@
 		{
 			"name": "requiem-newgame-hair",
 			"env": {
-				"KYTY_TRACE_AT": "108",
+				"KYTY_TRACE_AT": "118",
 				"KYTY_TRACE_EXTREME": "1000"
 			},
 			"backup_saves": true,

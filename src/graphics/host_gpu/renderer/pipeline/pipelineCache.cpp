@@ -460,8 +460,13 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
                                                  ShaderRecompiler::IR::PushData::Window push_data) {
 	{
 		KYTY_HOST_SCOPE("prog.materialize");
-		EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources,
-		                                                    specialization));
+		// A resource table the walker cannot read (Uncharted: Legacy of Thieves) skips this work
+		// instead of stopping the emulator; the reason is logged by the materializer.
+		materialize_failed = !ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime,
+		                                                                 resources, specialization);
+		if (materialize_failed) {
+			return nullptr;
+		}
 	}
 	KYTY_HOST_SCOPE("prog.match");
 	for (auto& candidate: modules) {
@@ -606,6 +611,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			module = cached.FindModule<false>(runtime, push_data);
 		}
 		if (module != nullptr) return bind(*module);
+		if (cached.materialize_failed) return nullptr;
 	}
 
 	options.shader_hash     = params.hash;
@@ -663,13 +669,17 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		    .resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program),
 		}).first;
 		auto& program = entry->second;
-		EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
-		    program.resource_plan, runtime, program.resources, program.specialization));
+		program.materialize_failed = !ShaderRecompiler::IR::MaterializeResources(
+		    program.resource_plan, runtime, program.resources, program.specialization);
+		if (program.materialize_failed) {
+			return nullptr;
+		}
 	} else if (source_changed) {
 		entry->second.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
 		if (const auto* module = entry->second.FindModule<true>(runtime, push_data)) {
 			return bind(*module);
 		}
+		if (entry->second.materialize_failed) return nullptr;
 	}
 	if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 		if (AsyncShadersEnabled()) {
@@ -688,6 +698,9 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				                                        : program.FindModule<false>(runtime, push_data);
 				if (found != nullptr) {
 					return bind(*found);
+				}
+				if (program.materialize_failed) {
+					return nullptr;
 				}
 				if (std::chrono::steady_clock::now() >= end) {
 					return nullptr;
