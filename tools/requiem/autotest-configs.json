@@ -8,104 +8,57 @@
 	},
 	"configs": [
 		{
-			"name": "deadspace-trace",
-			"game": "D:\\*PPSA03845*;D:\\*Dead Space*;D:\\*DeadSpace*",
+			"name": "requiem-defaults",
+			"env": {}
+		},
+		{
+			"name": "requiem-newgame-hair",
 			"env": {
-				"KYTY_TRACE_DRAWS": "1",
-				"KYTY_TRACE_AT": "215"
+				"KYTY_TRACE_AT": "108",
+				"KYTY_TRACE_EXTREME": "1000"
 			},
 			"backup_saves": true,
 			"inputs": [
 				{
-					"at": 52,
+					"at": 40,
 					"key": "Cross"
 				},
 				{
-					"at": 58,
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
 					"key": "Cross"
 				},
 				{
-					"at": 64,
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
 					"key": "Cross"
 				},
 				{
 					"at": 70,
 					"key": "Cross"
-				},
-				{
-					"at": 76,
-					"key": "Cross"
-				},
-				{
-					"at": 82,
-					"key": "Cross"
-				},
-				{
-					"at": 88,
-					"key": "Cross"
-				},
-				{
-					"at": 94,
-					"key": "Cross"
-				},
-				{
-					"at": 100,
-					"key": "Cross"
-				},
-				{
-					"at": 106,
-					"key": "Cross"
-				},
-				{
-					"at": 112,
-					"key": "Cross"
-				},
-				{
-					"at": 118,
-					"key": "Cross"
-				},
-				{
-					"at": 124,
-					"key": "Cross"
-				},
-				{
-					"at": 130,
-					"key": "Cross"
-				},
-				{
-					"at": 136,
-					"key": "Cross"
-				},
-				{
-					"at": 142,
-					"key": "Cross"
-				},
-				{
-					"at": 148,
-					"key": "Cross"
-				},
-				{
-					"at": 154,
-					"key": "Cross"
-				},
-				{
-					"at": 160,
-					"key": "Cross"
-				},
-				{
-					"at": 166,
-					"key": "Cross"
-				},
-				{
-					"at": 172,
-					"key": "Cross"
 				}
 			],
-			"shots_every": 3,
-			"shots_from": 10,
-			"shots_until": 298,
-			"fresh_saves": true,
-			"measure_seconds": 180
+			"shots_every": 2,
+			"shots_from": 95,
+			"shots_until": 125
 		}
 	]
 }
