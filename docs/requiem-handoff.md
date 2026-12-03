@@ -239,3 +239,15 @@ that do not change that code.
 - Cheats N/A: the cheat file anchor matched a common instruction; every placement is now tried.
 - Green/red/white tints seen by the user came from a damaged ProfileOptions save, not the build.
 - Very large pixel shaders (~1M SPIR-V words) make first-play compiles slow: worth investigating.
+
+### Shader shrinking (paused 2026-12-03)
+
+- Done: `ForwardPredicatedValues` (ir/passes/PredicatedForwarding.cpp): -22% IR, -13% SPIR-V on
+  Dead Space's largest pixel shaders, rendering verified unchanged.
+- Next: most remaining SelectU32 conditions are `ExecThreadBit`'s LogicalOr(ThreadBit(word),
+  helper && quadAny(word)) (2345 distinct conditions in the largest shader). Wrapping the
+  ThreadBit blocks ConstantPropagation's mask-word projection, so selects that used to fold no
+  longer do (SPIR-V grew ~4% with the helper-lane fix). Teach the projection to see through it
+  (project to the ballot predicate OR helper term) or apply the helper term only where a
+  derivative/implicit-LOD sample follows.
+- Retyping whole U32 select/phi webs to F32 does not pay: registers mix int and float values.
