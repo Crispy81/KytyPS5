@@ -643,12 +643,21 @@ TextureBinding RenderExecutor::ResolveTextureUncached(
 			// MAX_MIP; dynamic-mip shaders still count mips up to LAST_LEVEL.
 			if (base_level >= physical_levels ||
 			    resource.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic) {
-				EXIT("unsupported texture mip view changes physical layout: base=%u last=%u "
-				     "max=%u extent=%ux%ux%u tile=%u\n",
-				     base_level, last_level, max_mip, width, height, depth,
-				     static_cast<uint32_t>(tile));
+				// A view past the stored levels (Uncharted: Legacy of Thieves: base 3 of a
+				// one-level 480x270 layout) samples the last stored level instead of stopping.
+				static std::mutex                   mip_logged_mutex;
+				static std::unordered_set<uint64_t> mip_logged;
+				std::scoped_lock                    lock {mip_logged_mutex};
+				if (mip_logged.size() < 256 && mip_logged.insert(address).second) {
+					LOGF("Warning: texture mip view past its stored levels clamped: addr=0x%010" PRIx64
+					     " base=%u last=%u max=%u extent=%ux%ux%u tile=%u dynamic=%d\n",
+					     address, base_level, last_level, max_mip, width, height, depth,
+					     static_cast<uint32_t>(tile),
+					     resource.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic ? 1 : 0);
+				}
 			}
-			view_levels                = physical_levels - base_level;
+			view_base                  = std::min<uint32_t>(base_level, physical_levels - 1u);
+			view_levels                = physical_levels - view_base;
 			desc.info.resources.levels = physical_levels;
 			desc.info.data.size        = 0;
 			desc.info.UpdateSize();
