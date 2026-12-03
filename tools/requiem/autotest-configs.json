@@ -11,7 +11,8 @@
 			"name": "gpu-hash",
 			"env": {
 				"KYTY_TRACE_AT": "95,98,101",
-				"KYTY_TRACE_GPU_HASH": "0x40000"
+				"KYTY_TRACE_GPU_HASH": "0x100000",
+				"KYTY_CAPTURE_MAX": "6000"
 			},
 			"backup_saves": true,
 			"inputs": [

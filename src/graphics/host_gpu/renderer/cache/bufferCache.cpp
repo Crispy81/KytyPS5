@@ -30,6 +30,7 @@
 #include <mutex>
 #include <chrono>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cinttypes>
@@ -1389,9 +1390,25 @@ void BufferCache::TraceGpuBufferHash(Buffer& buffer, uint64_t vaddr, uint64_t si
 			    std::snprintf(text, sizeof(text), " %08x", word);
 			    words += text;
 		    }
+		    // Non-zero dwords and the mean of the finite floats: a blank buffer stands out.
+		    uint64_t nonzero = 0;
+		    uint64_t finite  = 0;
+		    double   sum     = 0.0;
+		    for (uint64_t i = 0; i + 4 <= size; i += 4) {
+			    uint32_t word = 0;
+			    std::memcpy(&word, data + i, 4);
+			    nonzero += word != 0 ? 1u : 0u;
+			    float value = 0.0f;
+			    std::memcpy(&value, &word, 4);
+			    if (std::isfinite(value)) {
+				    finite++;
+				    sum += value;
+			    }
+		    }
 		    LOGF("TraceGpuBuf gseq=%u addr=0x%010" PRIx64 " size=0x%" PRIx64
-		         " w=%d hash=%016" PRIx64 " data:%s\n",
-		         seq, vaddr, size, is_written ? 1 : 0, hash, words.c_str());
+		         " w=%d hash=%016" PRIx64 " nz=%" PRIu64 "/%" PRIu64 " mean=%.6g data:%s\n",
+		         seq, vaddr, size, is_written ? 1 : 0, hash, nonzero, size / 4,
+		         finite != 0 ? sum / static_cast<double>(finite) : 0.0, words.c_str());
 	    });
 }
 
