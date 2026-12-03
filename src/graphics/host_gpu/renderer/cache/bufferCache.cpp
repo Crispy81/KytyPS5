@@ -1409,6 +1409,24 @@ void BufferCache::TraceGpuBufferHash(Buffer& buffer, uint64_t vaddr, uint64_t si
 		         " w=%d hash=%016" PRIx64 " nz=%" PRIu64 "/%" PRIu64 " mean=%.6g data:%s\n",
 		         seq, vaddr, size, is_written ? 1 : 0, hash, nonzero, size / 4,
 		         finite != 0 ? sum / static_cast<double>(finite) : 0.0, words.c_str());
+		    // Buffers of 512 KiB or more: one letter per 32 dwords, 0 all zero, 1 none zero,
+		    // m mixed, to show whether zeros come in whole waves or single lanes.
+		    if (size >= (512u << 10u)) {
+			    std::string blocks;
+			    blocks.reserve(static_cast<size_t>(size / 128u + 1u));
+			    for (uint64_t block = 0; block < size; block += 128u) {
+				    uint32_t zeros = 0;
+				    uint32_t count = 0;
+				    for (uint64_t i = block; i + 4 <= size && i < block + 128u; i += 4) {
+					    uint32_t word = 0;
+					    std::memcpy(&word, data + i, 4);
+					    zeros += word == 0 ? 1u : 0u;
+					    count++;
+				    }
+				    blocks += zeros == count ? '0' : zeros == 0 ? '1' : 'm';
+			    }
+			    LOGF("TraceGpuBuf gseq=%u blocks:%s\n", seq, blocks.c_str());
+		    }
 	    });
 }
 
