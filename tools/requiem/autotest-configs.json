@@ -8,12 +8,8 @@
 	},
 	"configs": [
 		{
-			"name": "hair-cap-a",
-			"env": {
-				"KYTY_TRACE_AT": "64,97",
-				"KYTY_CAPTURE_BUDGET_MB": "3072",
-				"KYTY_CAPTURE_MAX": "2500"
-			},
+			"name": "hair-check-1",
+			"env": {},
 			"backup_saves": true,
 			"inputs": [
 				{
@@ -55,16 +51,12 @@
 			],
 			"shots_every": 1,
 			"shots_from": 50,
-			"shots_until": 160,
-			"measure_seconds": 40
+			"shots_until": 130,
+			"measure_seconds": 15
 		},
 		{
-			"name": "hair-cap-b",
-			"env": {
-				"KYTY_TRACE_AT": "66,100",
-				"KYTY_CAPTURE_BUDGET_MB": "3072",
-				"KYTY_CAPTURE_MAX": "2500"
-			},
+			"name": "hair-check-2",
+			"env": {},
 			"backup_saves": true,
 			"inputs": [
 				{
@@ -106,8 +98,8 @@
 			],
 			"shots_every": 1,
 			"shots_from": 50,
-			"shots_until": 160,
-			"measure_seconds": 40
+			"shots_until": 130,
+			"measure_seconds": 15
 		}
 	]
 }

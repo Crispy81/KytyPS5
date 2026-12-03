@@ -489,6 +489,18 @@ TextureCache::~TextureCache() {
 	});
 }
 
+namespace {
+
+[[nodiscard]] bool IsIntegerColorFormat(vk::Format format) noexcept {
+	if (format == vk::Format::eUndefined) {
+		return false;
+	}
+	const std::string_view numeric = vk::componentNumericFormat(format, 0);
+	return numeric == "UINT" || numeric == "SINT";
+}
+
+} // namespace
+
 bool TextureCache::SameBacking(const ImageInfo& cached, const ImageInfo& requested,
                                bool exact_format) {
 	if (cached.data.address != requested.data.address) {
@@ -1752,6 +1764,31 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			} else if (image.SafeToDownload() &&
 			           BcAlias::Matches(desc.info, image.info)) {
 				block_alias = true;
+			}
+		}
+		// A colour target bound on an image first created in an integer format of the same size
+		// (a compute pass wrote it through an R32_UINT view first) is moved to the target's
+		// format, so the image no longer depends on which pass happened to touch it first.
+		// Requiem: Grace's hair (composited by integer atomics, then blended as 11_11_10 float)
+		// went dark whenever the R32_UINT image won the race.
+		if (result && desc.type == BindingType::RenderTarget) {
+			const auto& cached = m_slot_images[result];
+			if (!cached.depth_id && !cached.info.IsDepth() && !desc.info.IsDepth() &&
+			    !cached.info.IsBlock() && !desc.info.IsBlock() && cached.info.samples == 1 &&
+			    cached.backing.samples == 1 && IsIntegerColorFormat(cached.info.pixel_format) &&
+			    !IsIntegerColorFormat(desc.info.pixel_format)) {
+				auto info         = cached.info;
+				info.pixel_format = desc.info.pixel_format;
+				info.guest_format = desc.info.guest_format;
+				static std::atomic_uint32_t logged {0};
+				if (logged.fetch_add(1, std::memory_order_relaxed) < 32u) {
+					LOGF("TextureCache: colour target 0x%016" PRIx64 " %ux%u moves from %s to %s\n",
+					     info.data.address, info.extent.width, info.extent.height,
+					     vk::to_string(cached.info.pixel_format).c_str(),
+					     vk::to_string(info.pixel_format).c_str());
+				}
+				result      = ExpandImage(info, result);
+				block_alias = false;
 			}
 		}
 		desc.stamp = m_resolve_cache.Stamp(desc.info, candidates.size(), result);
