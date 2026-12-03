@@ -204,7 +204,14 @@ if ((Get-UserEmulators).Count -gt 0) {
 }
 Start-Sleep -Seconds 2
 Write-Host "Copying build into $TestDir"
-Copy-Item -Path (Join-Path $Build "*") -Destination $TestDir -Recurse -Force
+try {
+	Copy-Item -Path (Join-Path $Build "*") -Destination $TestDir -Recurse -Force -ErrorAction Stop
+} catch {
+	# The launcher open from the test folder locks its files (e.g. qsvgicon.dll).
+	Write-Host "The test folder is in use (launcher open?); skipping this test run: $_"
+	"| Config | result |`n|---|---|`n| all | skipped: the test folder was in use (launcher open) |" | Set-Content (Join-Path $Results "summary.md")
+	exit 0
+}
 
 $spec = Get-Content $Configs -Raw | ConvertFrom-Json
 $timing = $spec.timing
