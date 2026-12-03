@@ -60,6 +60,36 @@ public static class KytyInput {
 		}
 		return true;
 	}
+	// Grabs `count` client-area pictures back to back (kept in memory, saved afterwards) so
+	// consecutive presented frames can be compared; returns how many were saved.
+	public static int CaptureBurst(IntPtr hwnd, string prefix, int count) {
+		RECT rect;
+		if (!GetClientRect(hwnd, out rect)) return 0;
+		int width = rect.Right - rect.Left, height = rect.Bottom - rect.Top;
+		if (width <= 0 || height <= 0) return 0;
+		var shots = new System.Collections.Generic.List<System.Drawing.Bitmap>();
+		var times = new System.Collections.Generic.List<long>();
+		var clock = System.Diagnostics.Stopwatch.StartNew();
+		for (int i = 0; i < count; i++) {
+			var bitmap = new System.Drawing.Bitmap(width, height);
+			using (var graphics = System.Drawing.Graphics.FromImage(bitmap)) {
+				var hdc = graphics.GetHdc();
+				bool ok = PrintWindow(hwnd, hdc, 1u | 2u);
+				graphics.ReleaseHdc(hdc);
+				if (!ok) { bitmap.Dispose(); continue; }
+			}
+			shots.Add(bitmap);
+			times.Add(clock.ElapsedMilliseconds);
+		}
+		for (int i = 0; i < shots.Count; i++) {
+			using (var small = new System.Drawing.Bitmap(shots[i], width / 2, height / 2)) {
+				small.Save(prefix + "_" + i.ToString("00") + "_" + times[i].ToString("0000") + "ms.png",
+				           System.Drawing.Imaging.ImageFormat.Png);
+			}
+			shots[i].Dispose();
+		}
+		return shots.Count;
+	}
 	static void Key(ushort vk, ushort scan, bool up, bool extended = false) {
 		var input = new INPUT[1];
 		input[0].type = 1;
@@ -336,8 +366,24 @@ foreach ($config in $selected) {
 	$shotEvery = if ($config.shots_every) { [double]$config.shots_every } else { 0 }
 	$nextShot = if ($shotEvery -gt 0) { [double]$config.shots_from } else { [double]::MaxValue }
 	$shotUntil = if ($config.shots_until) { [double]$config.shots_until } else { 0 }
+	# "bursts": [seconds, ...] grab "burst_count" (default 30) pictures back to back at each
+	# time, to see whether something alternates from one presented frame to the next.
+	$bursts = [System.Collections.ArrayList]@($config.bursts | Where-Object { $null -ne $_ } | ForEach-Object { [double]$_ })
+	$burstCount = if ($config.burst_count) { [int]$config.burst_count } else { 30 }
 	$timedShots = {
 		$now = & $elapsed
+		if ($bursts.Count -gt 0 -and $now -ge $bursts[0]) {
+			$process.Refresh()
+			$hwnd = $process.MainWindowHandle
+			if ($hwnd -eq [IntPtr]::Zero) { $hwnd = [KytyInput]::FindProcessWindow($process.Id) }
+			if ($hwnd -ne [IntPtr]::Zero) {
+				try {
+					$saved = [KytyInput]::CaptureBurst($hwnd, (Join-Path $out ("burst{0:000}" -f [int]$bursts[0])), $burstCount)
+					Write-Host "Burst at $([int]$now) s: $saved pictures"
+				} catch { Write-Warning "Burst capture failed: $_" }
+			}
+			$bursts.RemoveAt(0)
+		}
 		if ($now -ge $nextShot -and $now -le $shotUntil) {
 			Save-Screenshot $process (Join-Path $out ("t{0:000}.png" -f [int]$now))
 			# Dot-sourced, so this updates the caller's variable.

@@ -8,12 +8,61 @@
 	},
 	"configs": [
 		{
-			"name": "hair-cap-trees",
+			"name": "flick-base",
+			"env": {},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 1,
+			"shots_from": 90,
+			"shots_until": 104,
+			"bursts": [
+				96,
+				99
+			],
+			"burst_count": 30,
+			"measure_seconds": 1
+		},
+		{
+			"name": "flick-nospec",
 			"env": {
-				"KYTY_TRACE_AT": "64,97",
-				"KYTY_CAPTURE_EVERY": "1950-2150",
-				"KYTY_CAPTURE_BUDGET_MB": "3072",
-				"KYTY_CAPTURE_MAX": "4000"
+				"KYTY_SPEC_SRT": "0"
 			},
 			"backup_saves": true,
 			"inputs": [
@@ -55,9 +104,448 @@
 				}
 			],
 			"shots_every": 1,
-			"shots_from": 50,
-			"shots_until": 160,
-			"measure_seconds": 40
+			"shots_from": 90,
+			"shots_until": 104,
+			"bursts": [
+				96,
+				99
+			],
+			"burst_count": 30,
+			"measure_seconds": 1
+		},
+		{
+			"name": "flick-nobarriers",
+			"env": {
+				"KYTY_GUEST_BARRIERS": "0"
+			},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 1,
+			"shots_from": 90,
+			"shots_until": 104,
+			"bursts": [
+				96,
+				99
+			],
+			"burst_count": 30,
+			"measure_seconds": 1
+		},
+		{
+			"name": "flick-fullbarriers",
+			"env": {
+				"KYTY_FULL_BARRIERS": "1"
+			},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 1,
+			"shots_from": 90,
+			"shots_until": 104,
+			"bursts": [
+				96,
+				99
+			],
+			"burst_count": 30,
+			"measure_seconds": 1
+		},
+		{
+			"name": "flick-nobar",
+			"env": {
+				"KYTY_BAR_READBACK": "0",
+				"KYTY_OFFTHREAD_READBACK": "0"
+			},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 1,
+			"shots_from": 90,
+			"shots_until": 104,
+			"bursts": [
+				96,
+				99
+			],
+			"burst_count": 30,
+			"measure_seconds": 1
+		},
+		{
+			"name": "flick-syncshaders",
+			"env": {
+				"KYTY_ASYNC_SHADERS": "0",
+				"KYTY_ASYNC_PIPELINES": "0"
+			},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 1,
+			"shots_from": 90,
+			"shots_until": 104,
+			"bursts": [
+				96,
+				99
+			],
+			"burst_count": 30,
+			"measure_seconds": 1
+		},
+		{
+			"name": "flick-nopool",
+			"env": {
+				"KYTY_IMAGE_POOL": "0"
+			},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 1,
+			"shots_from": 90,
+			"shots_until": 104,
+			"bursts": [
+				96,
+				99
+			],
+			"burst_count": 30,
+			"measure_seconds": 1
+		},
+		{
+			"name": "flick-nodcc",
+			"env": {
+				"KYTY_DCC_GATE": "0"
+			},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 1,
+			"shots_from": 90,
+			"shots_until": 104,
+			"bursts": [
+				96,
+				99
+			],
+			"burst_count": 30,
+			"measure_seconds": 1
+		},
+		{
+			"name": "flick-noprecise",
+			"env": {
+				"KYTY_PRECISE_FAULTS": "0"
+			},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 1,
+			"shots_from": 90,
+			"shots_until": 104,
+			"bursts": [
+				96,
+				99
+			],
+			"burst_count": 30,
+			"measure_seconds": 1
+		},
+		{
+			"name": "flick-nomemo",
+			"env": {
+				"KYTY_WALKER_MEMO": "0"
+			},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 1,
+			"shots_from": 90,
+			"shots_until": 104,
+			"bursts": [
+				96,
+				99
+			],
+			"burst_count": 30,
+			"measure_seconds": 1
 		}
 	]
 }
