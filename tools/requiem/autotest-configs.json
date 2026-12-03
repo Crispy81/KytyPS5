@@ -8,16 +8,56 @@
 	},
 	"configs": [
 		{
-			"name": "requiem-defaults",
-			"env": {}
+			"name": "hair-base",
+			"env": {},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 1,
+			"shots_from": 50,
+			"shots_until": 130,
+			"measure_seconds": 15
 		},
 		{
-			"name": "requiem-newgame-hair",
+			"name": "hair-nobarriers",
 			"env": {
-				"KYTY_TRACE_AT": "84,124",
-				"KYTY_TRACE_EXTREME": "1000",
-				"KYTY_CAPTURE_BUDGET_MB": "3072",
-				"KYTY_CAPTURE_MAX": "2500"
+				"KYTY_GUEST_BARRIERS": "0"
 			},
 			"backup_saves": true,
 			"inputs": [
@@ -58,9 +98,257 @@
 					"key": "Cross"
 				}
 			],
-			"shots_every": 2,
-			"shots_from": 72,
-			"shots_until": 132
+			"shots_every": 1,
+			"shots_from": 50,
+			"shots_until": 130,
+			"measure_seconds": 15
+		},
+		{
+			"name": "hair-nospec",
+			"env": {
+				"KYTY_SPEC_SRT": "0"
+			},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 1,
+			"shots_from": 50,
+			"shots_until": 130,
+			"measure_seconds": 15
+		},
+		{
+			"name": "hair-nobar",
+			"env": {
+				"KYTY_BAR_READBACK": "0",
+				"KYTY_OFFTHREAD_READBACK": "0"
+			},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 1,
+			"shots_from": 50,
+			"shots_until": 130,
+			"measure_seconds": 15
+		},
+		{
+			"name": "hair-syncshaders",
+			"env": {
+				"KYTY_ASYNC_SHADERS": "0",
+				"KYTY_ASYNC_PIPELINES": "0"
+			},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 1,
+			"shots_from": 50,
+			"shots_until": 130,
+			"measure_seconds": 15
+		},
+		{
+			"name": "hair-nopool",
+			"env": {
+				"KYTY_IMAGE_POOL": "0"
+			},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 1,
+			"shots_from": 50,
+			"shots_until": 130,
+			"measure_seconds": 15
+		},
+		{
+			"name": "hair-nodcc",
+			"env": {
+				"KYTY_DCC_GATE": "0"
+			},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 1,
+			"shots_from": 50,
+			"shots_until": 130,
+			"measure_seconds": 15
 		}
 	]
 }
