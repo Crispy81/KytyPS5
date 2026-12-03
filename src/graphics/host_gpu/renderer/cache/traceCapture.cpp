@@ -444,6 +444,24 @@ bool EveryWork(uint32_t seq) noexcept {
 	return seq >= range.first && seq <= range.second;
 }
 
+bool ShaderWanted(uint64_t shader, uint64_t secondary) noexcept {
+	static const std::vector<uint64_t> hashes = [] {
+		std::vector<uint64_t> list;
+		if (const char* text = Env("KYTY_CAPTURE_SHADERS"); text != nullptr) {
+			for (const char* cursor = text; *cursor != '\0';) {
+				char*      end   = nullptr;
+				const auto value = std::strtoull(cursor, &end, 16);
+				if (end == cursor) break;
+				list.push_back(value);
+				cursor = *end == ',' ? end + 1 : end;
+			}
+		}
+		return list;
+	}();
+	return !hashes.empty() && (std::find(hashes.begin(), hashes.end(), shader) != hashes.end() ||
+	                           std::find(hashes.begin(), hashes.end(), secondary) != hashes.end());
+}
+
 bool FormatSupported(vk::Format format, bool depth) noexcept {
 	if (depth) {
 		return DepthTexelSize(format) != 0;
