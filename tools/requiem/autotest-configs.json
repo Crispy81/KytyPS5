@@ -8,56 +8,11 @@
 	},
 	"configs": [
 		{
-			"name": "hair-base",
-			"env": {},
-			"backup_saves": true,
-			"inputs": [
-				{
-					"at": 40,
-					"key": "Cross"
-				},
-				{
-					"at": 44,
-					"key": "Down"
-				},
-				{
-					"at": 46.5,
-					"key": "Down"
-				},
-				{
-					"at": 49,
-					"key": "Cross"
-				},
-				{
-					"at": 53,
-					"key": "Cross"
-				},
-				{
-					"at": 57,
-					"key": "Cross"
-				},
-				{
-					"at": 61,
-					"key": "Cross"
-				},
-				{
-					"at": 65,
-					"key": "Cross"
-				},
-				{
-					"at": 70,
-					"key": "Cross"
-				}
-			],
-			"shots_every": 1,
-			"shots_from": 50,
-			"shots_until": 130,
-			"measure_seconds": 15
-		},
-		{
-			"name": "hair-nobarriers",
+			"name": "hair-cap-a",
 			"env": {
-				"KYTY_GUEST_BARRIERS": "0"
+				"KYTY_TRACE_AT": "64,97",
+				"KYTY_CAPTURE_BUDGET_MB": "3072",
+				"KYTY_CAPTURE_MAX": "2500"
 			},
 			"backup_saves": true,
 			"inputs": [
@@ -100,13 +55,15 @@
 			],
 			"shots_every": 1,
 			"shots_from": 50,
-			"shots_until": 130,
-			"measure_seconds": 15
+			"shots_until": 160,
+			"measure_seconds": 40
 		},
 		{
-			"name": "hair-nospec",
+			"name": "hair-cap-b",
 			"env": {
-				"KYTY_SPEC_SRT": "0"
+				"KYTY_TRACE_AT": "66,100",
+				"KYTY_CAPTURE_BUDGET_MB": "3072",
+				"KYTY_CAPTURE_MAX": "2500"
 			},
 			"backup_saves": true,
 			"inputs": [
@@ -149,206 +106,8 @@
 			],
 			"shots_every": 1,
 			"shots_from": 50,
-			"shots_until": 130,
-			"measure_seconds": 15
-		},
-		{
-			"name": "hair-nobar",
-			"env": {
-				"KYTY_BAR_READBACK": "0",
-				"KYTY_OFFTHREAD_READBACK": "0"
-			},
-			"backup_saves": true,
-			"inputs": [
-				{
-					"at": 40,
-					"key": "Cross"
-				},
-				{
-					"at": 44,
-					"key": "Down"
-				},
-				{
-					"at": 46.5,
-					"key": "Down"
-				},
-				{
-					"at": 49,
-					"key": "Cross"
-				},
-				{
-					"at": 53,
-					"key": "Cross"
-				},
-				{
-					"at": 57,
-					"key": "Cross"
-				},
-				{
-					"at": 61,
-					"key": "Cross"
-				},
-				{
-					"at": 65,
-					"key": "Cross"
-				},
-				{
-					"at": 70,
-					"key": "Cross"
-				}
-			],
-			"shots_every": 1,
-			"shots_from": 50,
-			"shots_until": 130,
-			"measure_seconds": 15
-		},
-		{
-			"name": "hair-syncshaders",
-			"env": {
-				"KYTY_ASYNC_SHADERS": "0",
-				"KYTY_ASYNC_PIPELINES": "0"
-			},
-			"backup_saves": true,
-			"inputs": [
-				{
-					"at": 40,
-					"key": "Cross"
-				},
-				{
-					"at": 44,
-					"key": "Down"
-				},
-				{
-					"at": 46.5,
-					"key": "Down"
-				},
-				{
-					"at": 49,
-					"key": "Cross"
-				},
-				{
-					"at": 53,
-					"key": "Cross"
-				},
-				{
-					"at": 57,
-					"key": "Cross"
-				},
-				{
-					"at": 61,
-					"key": "Cross"
-				},
-				{
-					"at": 65,
-					"key": "Cross"
-				},
-				{
-					"at": 70,
-					"key": "Cross"
-				}
-			],
-			"shots_every": 1,
-			"shots_from": 50,
-			"shots_until": 130,
-			"measure_seconds": 15
-		},
-		{
-			"name": "hair-nopool",
-			"env": {
-				"KYTY_IMAGE_POOL": "0"
-			},
-			"backup_saves": true,
-			"inputs": [
-				{
-					"at": 40,
-					"key": "Cross"
-				},
-				{
-					"at": 44,
-					"key": "Down"
-				},
-				{
-					"at": 46.5,
-					"key": "Down"
-				},
-				{
-					"at": 49,
-					"key": "Cross"
-				},
-				{
-					"at": 53,
-					"key": "Cross"
-				},
-				{
-					"at": 57,
-					"key": "Cross"
-				},
-				{
-					"at": 61,
-					"key": "Cross"
-				},
-				{
-					"at": 65,
-					"key": "Cross"
-				},
-				{
-					"at": 70,
-					"key": "Cross"
-				}
-			],
-			"shots_every": 1,
-			"shots_from": 50,
-			"shots_until": 130,
-			"measure_seconds": 15
-		},
-		{
-			"name": "hair-nodcc",
-			"env": {
-				"KYTY_DCC_GATE": "0"
-			},
-			"backup_saves": true,
-			"inputs": [
-				{
-					"at": 40,
-					"key": "Cross"
-				},
-				{
-					"at": 44,
-					"key": "Down"
-				},
-				{
-					"at": 46.5,
-					"key": "Down"
-				},
-				{
-					"at": 49,
-					"key": "Cross"
-				},
-				{
-					"at": 53,
-					"key": "Cross"
-				},
-				{
-					"at": 57,
-					"key": "Cross"
-				},
-				{
-					"at": 61,
-					"key": "Cross"
-				},
-				{
-					"at": 65,
-					"key": "Cross"
-				},
-				{
-					"at": 70,
-					"key": "Cross"
-				}
-			],
-			"shots_every": 1,
-			"shots_from": 50,
-			"shots_until": 130,
-			"measure_seconds": 15
+			"shots_until": 160,
+			"measure_seconds": 40
 		}
 	]
 }
