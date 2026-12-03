@@ -995,7 +995,34 @@ private:
 		}
 	}
 
+	// A word holding every live lane: the live mask itself, all ones, or combinations that keep
+	// every live lane.
+	static bool IsLiveWord(Value value) {
+		if (value.IsImmediate()) return Immediate(value, UINT32_MAX);
+		const auto* inst = value.TryInstruction();
+		if (inst == nullptr) return false;
+		const auto predicate = BallotPredicate(*inst);
+		if (IsImmediate(predicate, Type::U1)) return predicate.U1();
+		if (inst->GetOpcode() == ValueOpcode::BitwiseOr32) {
+			return IsLiveWord(Arg(*inst, 0)) || IsLiveWord(Arg(*inst, 1));
+		}
+		if (inst->GetOpcode() == ValueOpcode::BitwiseAnd32) {
+			return IsLiveWord(Arg(*inst, 0)) && IsLiveWord(Arg(*inst, 1));
+		}
+		return false;
+	}
+
 	static Value BallotPredicate(const Inst& inst) {
+		// S_WQM of the live lanes enables every running invocation: helper invocations run only
+		// in quads that hold a live lane, so whole-quad mode over the live mask is all of them.
+		if (inst.GetOpcode() == ValueOpcode::CompositeExtractU64) {
+			if (!Immediate(Arg(inst, 1), 0u)) return {};
+			const auto* wqm = Arg(inst, 0).TryInstruction();
+			if (wqm == nullptr || wqm->GetOpcode() != ValueOpcode::WqmU64) return {};
+			const auto* pair = Arg(*wqm, 0).TryInstruction();
+			if (pair == nullptr || pair->GetOpcode() != ValueOpcode::CompositeConstructU64) return {};
+			return IsLiveWord(Arg(*pair, 0)) ? Value(true) : Value {};
+		}
 		// A wave32 mask word: the ballot's first word for lanes 0-31 and its second for lanes
 		// 32-63 of a 64-lane host subgroup (Translator::WaveWord) projects like the first word.
 		if (inst.GetOpcode() == ValueOpcode::SelectU32) {
