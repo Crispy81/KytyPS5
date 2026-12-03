@@ -836,13 +836,17 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	{
 		KYTY_HOST_SCOPE("draw.programs");
 		// Draws into colour targets up to 1024x1024 (half-res, exposure and luminance chains, LUTs)
-		// are never dropped for an asynchronous compile: games feed those values back frame
-		// after frame, so one skipped draw leaves garbage that blows the picture out for good.
+		// and full-screen passes (one triangle or quad: post-processing, history and grading
+		// passes) are never dropped for an asynchronous compile: games feed those values back
+		// frame after frame, so one skipped draw leaves garbage that tints or blows the picture
+		// out for good. Only scene geometry, which merely pops in late, waits in the background.
 		const auto& rt0   = buffer.GetRegisters().GetRenderTarget(0);
 		const bool  small_target = rt0.base.addr != 0 && rt0.attrib2.width + 1u <= 1024u &&
 		                   rt0.attrib2.height + 1u <= 1024u;
+		const bool  full_screen  = draw.index_count != 0 && draw.index_count <= 6u &&
+		                         draw.instance_count <= 1u;
 		auto&       cache = m_context.GetPipelineCache();
-		cache.SetSyncCompile(small_target);
+		cache.SetSyncCompile(small_target || full_screen);
 		cache.GetGraphicsPrograms(buffer, state);
 	}
 	KYTY_HOST_SCOPE("draw.targets");
