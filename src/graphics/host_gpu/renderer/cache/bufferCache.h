@@ -229,6 +229,7 @@ private:
 	// Synchronous downloads publish before returning; asynchronous callers wait before reuse.
 	template <bool async>
 	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size);
+	void TraceGpuBufferHash(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written);
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
 	// Uploads the CPU bytes precise accesses changed. GPU thread.
 	void ApplyCpuPatches();

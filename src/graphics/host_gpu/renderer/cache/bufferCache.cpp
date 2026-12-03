@@ -30,6 +30,8 @@
 #include <mutex>
 #include <chrono>
 #include <atomic>
+#include <cstdio>
+#include <cstring>
 #include <cinttypes>
 #include <future>
 #include <cstring>
@@ -1330,6 +1332,69 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	                       vk::DependencyFlagBits::eByRegion, 1, &after, 0, nullptr, 0, nullptr);
 }
 
+// KYTY_TRACE_GPU_HASH=<max bytes>: during a trace, every bound buffer up to that size whose
+// newest bytes are only on the GPU is copied out before the work runs (in the work's own command
+// buffer, no wait) and logged when the copy completes: TraceGpuBuf with the bind's number (gseq,
+// also on the TraceBuf line), a hash and the first dwords. Shows GPU-made inputs frame by frame.
+void BufferCache::TraceGpuBufferHash(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written) {
+	static const uint64_t max_bytes = [] {
+		const char* text = std::getenv("KYTY_TRACE_GPU_HASH");
+		return text == nullptr ? 0ull : static_cast<uint64_t>(std::strtoull(text, nullptr, 0));
+	}();
+	if (max_bytes == 0 || size == 0 || size > max_bytes || !TextureCacheTraceActive() ||
+	    buffer.IsZeroCopy() || !m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
+		return;
+	}
+	static std::atomic<uint32_t> s_seq {0};
+	const auto seq      = s_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+	auto       download = m_download_buffer.MapDownload(size, 64);
+	auto&      command  = m_scheduler.Current();
+	command.EndRendering();
+	const auto              native = command.Handle();
+	vk::BufferMemoryBarrier before {};
+	before.srcAccessMask       = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	before.dstAccessMask       = vk::AccessFlagBits::eTransferRead;
+	before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	before.buffer              = buffer.Handle();
+	before.offset              = buffer.Offset(vaddr);
+	before.size                = size;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                       vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 1, &before, 0,
+	                       nullptr);
+	const vk::BufferCopy copy {buffer.Offset(vaddr), download.offset, size};
+	native.copyBuffer(buffer.Handle(), download.buffer->Handle(), 1, &copy);
+	auto after          = before;
+	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+	after.dstAccessMask = vk::AccessFlagBits::eHostRead;
+	after.buffer        = download.buffer->Handle();
+	after.offset        = download.offset;
+	after.size          = size;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                       vk::PipelineStageFlagBits::eAllCommands |
+	                           vk::PipelineStageFlagBits::eHost,
+	                       {}, 0, nullptr, 1, &after, 0, nullptr);
+	LOGF("TraceBuf gseq=%u addr=0x%010" PRIx64 " size=0x%" PRIx64 " w=%d copied\n", seq, vaddr,
+	     size, is_written ? 1 : 0);
+	m_scheduler.DeferPriorityOperation(
+	    [seq, vaddr, size, is_written, download = std::move(download)] {
+		    download.buffer->Invalidate(download.offset, size);
+		    const auto* data = download.mapped;
+		    const auto  hash = XXH3_64bits(data, size);
+		    std::string words;
+		    for (uint64_t i = 0; i + 4 <= size && i < 64; i += 4) {
+			    uint32_t word = 0;
+			    std::memcpy(&word, data + i, 4);
+			    char text[12];
+			    std::snprintf(text, sizeof(text), " %08x", word);
+			    words += text;
+		    }
+		    LOGF("TraceGpuBuf gseq=%u addr=0x%010" PRIx64 " size=0x%" PRIx64
+		         " w=%d hash=%016" PRIx64 " data:%s\n",
+		         seq, vaddr, size, is_written ? 1 : 0, hash, words.c_str());
+	    });
+}
+
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t size,
                                                        bool is_written, bool is_texel_buffer,
                                                        BufferId id) {
@@ -1396,6 +1461,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	auto& buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
+	TraceGpuBufferHash(buffer, vaddr, size, is_written);
 	if (is_written) {
 		WatchAddressLog("bind-write", vaddr, size, 0);
 		if (DirtyOriginEnabled()) {
