@@ -191,7 +191,9 @@ $KnownSwitches = @(
 	"KYTY_IMAGE_POOL", "KYTY_HELD_FILTER", "KYTY_PRECISE_STORES", "KYTY_HOT_SYSMEM", "KYTY_RESOLVE_MEMO", "KYTY_OFFTHREAD_READBACK", "KYTY_READBACK_CHANGE", "KYTY_ZERO_COPY", "KYTY_SPEC_SRT", "KYTY_WALKER_MEMO", "KYTY_DCC_GATE", "KYTY_DIRTY_ORIGIN", "KYTY_ASYNC_PIPELINES", "KYTY_EAGER_FLUSH", "KYTY_ASYNC_SHADERS", "KYTY_HIDDEN_WINDOW", "KYTY_INPUT_SCRIPT", "KYTY_TRACE_AT", "KYTY_DUMP_SHADER_IR", "KYTY_NAN_TRACE_BIG", "KYTY_TRACE_EXTREME", "KYTY_PROBE_PATHS", "KYTY_TRACE_DRAWS", "KYTY_SHADER_CODE_SYNC", "KYTY_GPU_PROFILE", "KYTY_PERF_LOG", "KYTY_HOST_PROFILE",
 	"KYTY_SAMPLE_THREAD", "KYTY_NAN_TRACE_SHADER", "KYTY_EXPORT_WATCH", "KYTY_PROBE_CS", "KYTY_PROBE_CS_SYNC",
 	"KYTY_WATCH_ADDR", "KYTY_FULL_BARRIERS", "KYTY_ASYNC_READBACKS", "KYTY_RELAXED_SYNC",
-	"KYTY_CAPTURE", "KYTY_CAPTURE_DIR", "KYTY_CAPTURE_MAX", "KYTY_CAPTURE_FULL", "KYTY_CAPTURE_BUDGET_MB"
+	"KYTY_CAPTURE", "KYTY_CAPTURE_DIR", "KYTY_CAPTURE_MAX", "KYTY_CAPTURE_FULL", "KYTY_CAPTURE_BUDGET_MB",
+	"KYTY_FRAME_DIFF", "KYTY_RECORD_AT", "KYTY_RECORD_SECONDS", "KYTY_RECORD_WIDTH", "KYTY_RECORD_QUALITY",
+	"KYTY_RECORD_DIR"
 )
 
 # A config's "game" (a path or wildcard pattern, e.g. "D:\*PPSA03845*") overrides -Game for it.
@@ -315,6 +317,10 @@ foreach ($config in $selected) {
 	$capture = Join-Path $TestDir "_capture"
 	Remove-Item -LiteralPath $capture -Recurse -Force -ErrorAction SilentlyContinue
 	$env:KYTY_CAPTURE_DIR = $capture
+	# Videos of KYTY_RECORD_AT recordings are copied into the results.
+	$videos = Join-Path $TestDir "_videos"
+	Remove-Item -LiteralPath $videos -Recurse -Force -ErrorAction SilentlyContinue
+	$env:KYTY_RECORD_DIR = $videos
 	# "cold_cache": true runs with an empty shader and pipeline cache (to measure compile
 	# stutter); the kept cache comes back afterwards.
 	$cache = Join-Path $TestDir "_PipelineCache"
@@ -517,8 +523,12 @@ foreach ($config in $selected) {
 	$perf | Set-Content (Join-Path $out "perf.txt")
 	if (Test-Path $log) {
 		# Every trace line, kept even when the full log is too large to upload.
-		Select-String -Path $log -Pattern "^(TextureTrace|TraceDraw|TraceDepth|Capture|Key:|Input script)" |
+		Select-String -Path $log -Pattern "^(TextureTrace|TraceDraw|TraceDepth|Capture|Key:|Input script|FrameDiff|Video recording)" |
 			ForEach-Object { $_.Line } | Set-Content (Join-Path $out "trace.txt")
+	}
+	if (Test-Path $videos) {
+		Get-ChildItem -LiteralPath $videos -File | Copy-Item -Destination $out -Force
+		Remove-Item -LiteralPath $videos -Recurse -Force -ErrorAction SilentlyContinue
 	}
 	if (Test-Path $capture) {
 		Compress-Archive -Path (Join-Path $capture "*") -DestinationPath (Join-Path $out "capture.zip") -Force

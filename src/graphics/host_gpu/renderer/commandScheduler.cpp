@@ -13,6 +13,12 @@
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <array>
+#include <mutex>
+#include <cinttypes>
+#include <vector>
+#include <iterator>
+#include <tuple>
+#include <chrono>
 #include <map>
 #include <atomic>
 #include <cstdlib>
@@ -582,8 +588,105 @@ void CommandScheduler::ProfileCollect(uint64_t known) {
 	m_profile_totals.clear();
 }
 
+namespace {
+
+// KYTY_FRAME_DIFF=<from>-<to> (seconds after start-up): at full speed, logs each frame's work
+// count and, against the frame before it, every draw or dispatch (kind, shaders, counts) that
+// only one of the two has. Cheap enough to leave timing alone.
+struct FrameDiff {
+	struct Work {
+		const char* kind;
+		uint64_t    shader, secondary, a, b;
+		auto operator<=>(const Work& other) const {
+			return std::tie(shader, secondary, a, b) <=>
+			       std::tie(other.shader, other.secondary, other.a, other.b);
+		}
+		bool operator==(const Work& other) const {
+			return shader == other.shader && secondary == other.secondary && a == other.a &&
+			       b == other.b;
+		}
+	};
+	double                                from = -1.0, to = -1.0;
+	std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+	std::vector<Work>                     current, previous;
+	uint64_t                              frame = 0;
+	std::mutex                            mutex;
+
+	FrameDiff() {
+		if (const char* text = std::getenv("KYTY_FRAME_DIFF"); text != nullptr && *text != '\0') {
+			char* end = nullptr;
+			from      = std::strtod(text, &end);
+			to        = *end == '-' ? std::strtod(end + 1, nullptr) : from + 5.0;
+		}
+	}
+	[[nodiscard]] bool Enabled() const { return to > 0.0; }
+	[[nodiscard]] bool InWindow() const {
+		const double t =
+		    std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+		return t >= from && t <= to;
+	}
+};
+
+FrameDiff& GetFrameDiff() {
+	static FrameDiff diff;
+	return diff;
+}
+
+} // namespace
+
+void FrameDiffBoundary() {
+	auto& diff = GetFrameDiff();
+	if (!diff.Enabled()) {
+		return;
+	}
+	std::scoped_lock lock {diff.mutex};
+	diff.frame++;
+	if (!diff.InWindow()) {
+		diff.current.clear();
+		diff.previous.clear();
+		return;
+	}
+	auto sorted = diff.current;
+	std::sort(sorted.begin(), sorted.end());
+	uint64_t hash = 1469598103934665603ull;
+	for (const auto& work: diff.current) {
+		for (const auto value: {work.shader, work.secondary, work.a, work.b}) {
+			hash = (hash ^ value) * 1099511628211ull;
+		}
+	}
+	const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - diff.start)
+	                     .count();
+	LOGF("FrameDiff frame=%" PRIu64 " t=%.3f works=%zu order_hash=%016" PRIx64 "\n", diff.frame,
+	     t, diff.current.size(), hash);
+	if (!diff.previous.empty()) {
+		std::vector<FrameDiff::Work> only_now, only_before;
+		std::set_difference(sorted.begin(), sorted.end(), diff.previous.begin(),
+		                    diff.previous.end(), std::back_inserter(only_now));
+		std::set_difference(diff.previous.begin(), diff.previous.end(), sorted.begin(),
+		                    sorted.end(), std::back_inserter(only_before));
+		size_t logged = 0;
+		for (const auto& [list, sign]: {std::pair {&only_now, '+'}, std::pair {&only_before, '-'}}) {
+			for (const auto& work: *list) {
+				if (logged++ >= 60) {
+					break;
+				}
+				LOGF("FrameDiff   %c %s shader=%016" PRIx64 " ps=%016" PRIx64 " a=%" PRIu64
+				     " b=%" PRIu64 "\n",
+				     sign, work.kind, work.shader, work.secondary, work.a, work.b);
+			}
+		}
+		LOGF("FrameDiff   (+%zu -%zu vs previous frame)\n", only_now.size(), only_before.size());
+	}
+	diff.previous = std::move(sorted);
+	diff.current.clear();
+}
+
 void CommandScheduler::TraceGpuWork(const char* kind, uint64_t shader, uint64_t secondary,
                                     uint64_t a, uint64_t b, uint64_t c) {
+	if (auto& diff = GetFrameDiff(); diff.Enabled() && diff.InWindow()) {
+		std::scoped_lock lock {diff.mutex};
+		diff.current.push_back({kind, shader, secondary, a, b});
+	}
 	if (WatchAddressTakePending()) {
 		// Names the draw or dispatch whose binding wrote the watched range.
 		LOGF("AddrWatch: by work %s shader=0x%016" PRIx64 " ps=0x%016" PRIx64 "\n", kind, shader,

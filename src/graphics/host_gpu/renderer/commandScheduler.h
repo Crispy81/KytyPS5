@@ -19,6 +19,9 @@
 
 namespace Libs::Graphics {
 
+// KYTY_FRAME_DIFF: called at every frame boundary on the GPU thread.
+void FrameDiffBoundary();
+
 class CommandScheduler {
 public:
 	CommandScheduler(RenderContext& context, GraphicContext& graphics);

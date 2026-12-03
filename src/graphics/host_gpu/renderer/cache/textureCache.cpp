@@ -2569,6 +2569,7 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 
 void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
+	FrameDiffBoundary();
 	const uint64_t   tick = m_gc_tick++;
 	if (const auto frames = TextureTrace::g_frames.load(std::memory_order_relaxed); frames != 0) {
 		TraceImageStatistics(tick);
