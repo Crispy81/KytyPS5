@@ -14,8 +14,10 @@
 		{
 			"name": "requiem-newgame-hair",
 			"env": {
-				"KYTY_TRACE_AT": "118",
-				"KYTY_TRACE_EXTREME": "1000"
+				"KYTY_TRACE_AT": "84,118",
+				"KYTY_TRACE_EXTREME": "1000",
+				"KYTY_CAPTURE_BUDGET_MB": "3072",
+				"KYTY_CAPTURE_MAX": "2500"
 			},
 			"backup_saves": true,
 			"inputs": [
@@ -57,7 +59,7 @@
 				}
 			],
 			"shots_every": 2,
-			"shots_from": 95,
+			"shots_from": 72,
 			"shots_until": 125
 		}
 	]
