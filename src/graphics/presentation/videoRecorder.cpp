@@ -259,7 +259,8 @@ public:
 		auto times_path = m_path;
 		times_path.replace_extension(".txt");
 		m_times.open(times_path, std::ios::out | std::ios::trunc);
-		m_times << "# frame  flip_ms  (frames of " << width << "x" << height << ")\n";
+		m_times << "# frame  flip_ms  (frames of " << width << "x" << height
+		        << ", steady clock at start " << NowMs() << " ms)\n";
 		const auto workers =
 		    std::clamp<uint32_t>(std::thread::hardware_concurrency() / 4u, 2u, 4u);
 		for (uint32_t i = 0; m_ok && i < workers; i++) {

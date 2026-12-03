@@ -8,62 +8,9 @@
 	},
 	"configs": [
 		{
-			"name": "flick-diff",
+			"name": "flick-order",
 			"env": {
-				"KYTY_FRAME_DIFF": "94-101"
-			},
-			"backup_saves": true,
-			"inputs": [
-				{
-					"at": 40,
-					"key": "Cross"
-				},
-				{
-					"at": 44,
-					"key": "Down"
-				},
-				{
-					"at": 46.5,
-					"key": "Down"
-				},
-				{
-					"at": 49,
-					"key": "Cross"
-				},
-				{
-					"at": 53,
-					"key": "Cross"
-				},
-				{
-					"at": 57,
-					"key": "Cross"
-				},
-				{
-					"at": 61,
-					"key": "Cross"
-				},
-				{
-					"at": 65,
-					"key": "Cross"
-				},
-				{
-					"at": 70,
-					"key": "Cross"
-				}
-			],
-			"shots_every": 1,
-			"shots_from": 90,
-			"shots_until": 104,
-			"bursts": [
-				96,
-				99
-			],
-			"burst_count": 30,
-			"measure_seconds": 1
-		},
-		{
-			"name": "flick-video",
-			"env": {
+				"KYTY_FRAME_DIFF": "92-103",
 				"KYTY_RECORD_AT": "93",
 				"KYTY_RECORD_SECONDS": "9",
 				"KYTY_RECORD_WIDTH": "1280"
@@ -110,11 +57,6 @@
 			"shots_every": 1,
 			"shots_from": 90,
 			"shots_until": 104,
-			"bursts": [
-				96,
-				99
-			],
-			"burst_count": 30,
 			"measure_seconds": 1
 		}
 	]

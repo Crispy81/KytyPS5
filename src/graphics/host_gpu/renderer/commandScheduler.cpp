@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <array>
+#include <string>
 #include <mutex>
 #include <cinttypes>
 #include <vector>
@@ -609,6 +610,8 @@ struct FrameDiff {
 	double                                from = -1.0, to = -1.0;
 	std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
 	std::vector<Work>                     current, previous;
+	// Every distinct work gets an id; each frame's order is logged as ids (FrameOrder lines).
+	std::map<Work, uint32_t> ids;
 	uint64_t                              frame = 0;
 	std::mutex                            mutex;
 
@@ -656,8 +659,30 @@ void FrameDiffBoundary() {
 	}
 	const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - diff.start)
 	                     .count();
-	LOGF("FrameDiff frame=%" PRIu64 " t=%.3f works=%zu order_hash=%016" PRIx64 "\n", diff.frame,
-	     t, diff.current.size(), hash);
+	const double clock_ms = std::chrono::duration<double, std::milli>(
+	                            std::chrono::steady_clock::now().time_since_epoch())
+	                            .count();
+	LOGF("FrameDiff frame=%" PRIu64 " t=%.3f clock_ms=%.1f works=%zu order_hash=%016" PRIx64 "\n",
+	     diff.frame, t, clock_ms, diff.current.size(), hash);
+	{
+		std::string line;
+		uint32_t    part = 0;
+		for (size_t i = 0; i < diff.current.size(); i++) {
+			const auto& work      = diff.current[i];
+			const auto [it, made] = diff.ids.try_emplace(work, static_cast<uint32_t>(diff.ids.size()));
+			if (made) {
+				LOGF("FrameKey %u %s shader=%016" PRIx64 " ps=%016" PRIx64 " a=%" PRIu64
+				     " b=%" PRIu64 "\n",
+				     it->second, work.kind, work.shader, work.secondary, work.a, work.b);
+			}
+			line += std::to_string(it->second);
+			line += ' ';
+			if ((i + 1) % 250 == 0 || i + 1 == diff.current.size()) {
+				LOGF("FrameOrder %" PRIu64 " %u: %s\n", diff.frame, part++, line.c_str());
+				line.clear();
+			}
+		}
+	}
 	if (!diff.previous.empty()) {
 		std::vector<FrameDiff::Work> only_now, only_before;
 		std::set_difference(sorted.begin(), sorted.end(), diff.previous.begin(),
