@@ -11,6 +11,7 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
+#include "graphics/shader/recompiler/ir/passes/PredicatedForwarding.h"
 #include "graphics/shader/recompiler/ir/passes/RayQueryTraversal.h"
 #include "graphics/shader/recompiler/ir/passes/ReadLaneElimination.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -596,6 +597,12 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 		IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
 		IR::RemoveIdentities(ir);
 		IR::EliminateDeadCode(ir.blocks);
+		// Predicated register round trips: about a quarter of large pixel shaders.
+		if (IR::ForwardPredicatedValues(ir.blocks) != 0) {
+			IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
+			IR::RemoveIdentities(ir);
+			IR::EliminateDeadCode(ir.blocks);
+		}
 	};
 	simplify();
 	const auto read_lane_stats = IR::EliminateReadLane(ir, ir.wave_size);
