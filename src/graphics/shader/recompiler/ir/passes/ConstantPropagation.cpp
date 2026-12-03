@@ -924,6 +924,10 @@ public:
 	explicit LaneMaskProjection(FoldWorklist& worklist): m_worklist(worklist) {}
 
 	void Fold(Inst& inst, uint32_t wave_size) {
+		if (inst.GetOpcode() == ValueOpcode::LogicalOr) {
+			FoldHelperTerm(inst, wave_size);
+			return;
+		}
 		if (inst.GetOpcode() != ValueOpcode::INotEqual32 || !Immediate(Arg(inst, 1), 0u)) return;
 		const auto* bit = Arg(inst, 0).TryInstruction();
 		if (bit == nullptr || bit->GetOpcode() != ValueOpcode::BitwiseAnd32 ||
@@ -949,6 +953,46 @@ public:
 private:
 	static bool Immediate(Value value, uint32_t expected) {
 		return IsImmediate(value, Type::U32) && value.U32() == expected;
+	}
+
+	// The word of a quad test ((word >> (lane & 28)) & 0xf) != 0, as Translator::ExecThreadBit
+	// builds it for helper lanes; empty otherwise.
+	static Value QuadAnyWord(Value value) {
+		const auto* test = value.TryInstruction();
+		if (test == nullptr || test->GetOpcode() != ValueOpcode::INotEqual32 ||
+		    !Immediate(Arg(*test, 1), 0u)) return {};
+		const auto* nibble = Arg(*test, 0).TryInstruction();
+		if (nibble == nullptr || nibble->GetOpcode() != ValueOpcode::BitwiseAnd32 ||
+		    !Immediate(Arg(*nibble, 1), 0xfu)) return {};
+		const auto* shift = Arg(*nibble, 0).TryInstruction();
+		if (shift == nullptr || shift->GetOpcode() != ValueOpcode::ShiftRightLogical32) return {};
+		const auto* index = Arg(*shift, 1).TryInstruction();
+		if (index == nullptr || index->GetOpcode() != ValueOpcode::BitwiseAnd32 ||
+		    !Immediate(Arg(*index, 1), 28u)) return {};
+		const auto* lane = Arg(*index, 0).TryInstruction();
+		if (lane == nullptr || lane->GetOpcode() != ValueOpcode::LaneId) return {};
+		return Arg(*shift, 0);
+	}
+
+	// EXEC rebuilt from a word ORs in helper lanes of active quads, since a word loses them. When
+	// the word projects to its per-lane predicate, that predicate already holds for the helpers
+	// it should, so the helper term is redundant; dropping it lets selects on EXEC fold again.
+	void FoldHelperTerm(Inst& inst, uint32_t wave_size) {
+		if (wave_size != 32u) return;
+		for (uint32_t side = 0; side < 2; ++side) {
+			const auto* helper = Arg(inst, side).TryInstruction();
+			if (helper == nullptr || helper->GetOpcode() != ValueOpcode::LogicalAnd) continue;
+			for (uint32_t arg = 0; arg < 2; ++arg) {
+				const auto word = QuadAnyWord(Arg(*helper, arg));
+				if (word.IsEmpty()) continue;
+				m_visited.clear();
+				m_grounded = false;
+				if (CanProject(word) && m_grounded) {
+					Replace(inst, Arg(inst, side ^ 1u));
+					return;
+				}
+			}
+		}
 	}
 
 	static Value BallotPredicate(const Inst& inst) {
