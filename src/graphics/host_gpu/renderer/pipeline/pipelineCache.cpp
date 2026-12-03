@@ -19,6 +19,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/recompiler/Tessellation.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/shaderCompiler.h"
@@ -27,6 +28,8 @@
 
 #include <cinttypes>
 #include <mutex>
+#include <string>
+#include <unordered_map>
 #include <thread>
 #include <type_traits>
 #include <functional>
@@ -189,6 +192,17 @@ void ValidateShaderSpirv(const char* stage, uint64_t shader_hash,
 
 // KYTY_ASYNC_PIPELINES (on; =0 turns it off): new graphics pipelines are created on worker threads, and draws that
 // need one skip until it is ready, instead of the GPU thread stalling on the driver compile.
+// Resource specialization failures skip work; the first few of each go to the log users send.
+void LogSpecializationFailure(std::string_view message) {
+	static std::mutex                               mutex;
+	static std::unordered_map<std::string, uint32_t> counts;
+	std::scoped_lock                                lock {mutex};
+	if (counts.size() < 512 && ++counts[std::string(message)] <= 3u) {
+		LOGF("Warning: shader resource specialization failed: %.*s\n",
+		     static_cast<int>(message.size()), message.data());
+	}
+}
+
 bool AsyncPipelinesEnabled() {
 	static const bool enabled = [] {
 		const char* text = std::getenv("KYTY_ASYNC_PIPELINES");
@@ -720,6 +734,7 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
       m_next_driver_cache_save(std::chrono::steady_clock::now() + DriverCacheSaveInterval) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	InitializeDriverCache();
+	ShaderRecompiler::IR::SetSpecializationFailureSink(LogSpecializationFailure);
 	WarmUp(shader_store);
 }
 

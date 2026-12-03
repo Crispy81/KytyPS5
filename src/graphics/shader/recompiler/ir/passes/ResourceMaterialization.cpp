@@ -1,7 +1,6 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
 #include "common/assert.h"
-#include "common/logging/log.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
@@ -9,6 +8,7 @@
 #include "graphics/shader/shaderBindings.h"
 
 #include <algorithm>
+#include <atomic>
 #include <string>
 #include <unordered_map>
 #include <mutex>
@@ -34,16 +34,13 @@ namespace {
 
 constexpr uint64_t AddressMask            = 0x0000ffffffffffffull;
 
+std::atomic<void (*)(std::string_view)> g_specialization_failure_sink {nullptr};
+
 bool SpecializationFail(std::string_view message) {
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
 	             static_cast<int>(message.size()), message.data());
-	// Also in the log, which is what users send; the first few of each message are enough.
-	static std::mutex                                     mutex;
-	static std::unordered_map<std::string, uint32_t>      counts;
-	std::scoped_lock                                      lock {mutex};
-	if (counts.size() < 512 && ++counts[std::string(message)] <= 3u) {
-		LOGF("Warning: shader resource specialization failed: %.*s\n",
-		     static_cast<int>(message.size()), message.data());
+	if (const auto sink = g_specialization_failure_sink.load(std::memory_order_relaxed)) {
+		sink(message);
 	}
 	return false;
 }
@@ -2222,6 +2219,10 @@ bool LoadResourcePlan(std::span<const uint8_t> bytes, ResourcePlan& plan) {
 	Reader reader {bytes};
 	IoPlan(reader, plan);
 	return reader.ok && reader.bytes.empty() && DerivePlanState(plan);
+}
+
+void SetSpecializationFailureSink(void (*sink)(std::string_view message)) {
+	g_specialization_failure_sink.store(sink, std::memory_order_relaxed);
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR
