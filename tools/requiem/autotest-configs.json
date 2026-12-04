@@ -8,56 +8,11 @@
 	},
 	"configs": [
 		{
-			"name": "spec3",
-			"env": {},
-			"backup_saves": true,
-			"inputs": [
-				{
-					"at": 40,
-					"key": "Cross"
-				},
-				{
-					"at": 44,
-					"key": "Down"
-				},
-				{
-					"at": 46.5,
-					"key": "Down"
-				},
-				{
-					"at": 49,
-					"key": "Cross"
-				},
-				{
-					"at": 53,
-					"key": "Cross"
-				},
-				{
-					"at": 57,
-					"key": "Cross"
-				},
-				{
-					"at": 61,
-					"key": "Cross"
-				},
-				{
-					"at": 65,
-					"key": "Cross"
-				},
-				{
-					"at": 70,
-					"key": "Cross"
-				}
-			],
-			"shots_every": 1,
-			"shots_from": 106,
-			"shots_until": 125,
-			"measure_seconds": 10
-		},
-		{
-			"name": "spec2",
+			"name": "ghost-cap",
 			"env": {
-				"KYTY_SPEC_SRT": "2"
+				"KYTY_CAPTURE_BUDGET_MB": "4096",
+				"KYTY_CAPTURE_MAX": "4000",
+				"KYTY_TRACE_AT": "121"
 			},
 			"backup_saves": true,
 			"inputs": [
@@ -99,157 +54,22 @@
 				}
 			],
 			"shots_every": 1,
-			"shots_from": 106,
+			"shots_from": 117,
 			"shots_until": 125,
 			"measure_seconds": 10
 		},
 		{
-			"name": "spec0",
+			"name": "street-cap",
 			"env": {
-				"KYTY_SPEC_SRT": "0"
+				"KYTY_CAPTURE_BUDGET_MB": "4096",
+				"KYTY_CAPTURE_MAX": "4000",
+				"KYTY_TRACE_AT": "126"
 			},
 			"backup_saves": true,
-			"inputs": [
-				{
-					"at": 40,
-					"key": "Cross"
-				},
-				{
-					"at": 44,
-					"key": "Down"
-				},
-				{
-					"at": 46.5,
-					"key": "Down"
-				},
-				{
-					"at": 49,
-					"key": "Cross"
-				},
-				{
-					"at": 53,
-					"key": "Cross"
-				},
-				{
-					"at": 57,
-					"key": "Cross"
-				},
-				{
-					"at": 61,
-					"key": "Cross"
-				},
-				{
-					"at": 65,
-					"key": "Cross"
-				},
-				{
-					"at": 70,
-					"key": "Cross"
-				}
-			],
-			"shots_every": 1,
-			"shots_from": 106,
-			"shots_until": 125,
-			"measure_seconds": 10
-		},
-		{
-			"name": "spec3-nomemo",
-			"env": {
-				"KYTY_WALKER_MEMO": "0"
-			},
-			"backup_saves": true,
-			"inputs": [
-				{
-					"at": 40,
-					"key": "Cross"
-				},
-				{
-					"at": 44,
-					"key": "Down"
-				},
-				{
-					"at": 46.5,
-					"key": "Down"
-				},
-				{
-					"at": 49,
-					"key": "Cross"
-				},
-				{
-					"at": 53,
-					"key": "Cross"
-				},
-				{
-					"at": 57,
-					"key": "Cross"
-				},
-				{
-					"at": 61,
-					"key": "Cross"
-				},
-				{
-					"at": 65,
-					"key": "Cross"
-				},
-				{
-					"at": 70,
-					"key": "Cross"
-				}
-			],
-			"shots_every": 1,
-			"shots_from": 106,
-			"shots_until": 125,
-			"measure_seconds": 10
-		},
-		{
-			"name": "spec0-nomemo",
-			"env": {
-				"KYTY_SPEC_SRT": "0",
-				"KYTY_WALKER_MEMO": "0"
-			},
-			"backup_saves": true,
-			"inputs": [
-				{
-					"at": 40,
-					"key": "Cross"
-				},
-				{
-					"at": 44,
-					"key": "Down"
-				},
-				{
-					"at": 46.5,
-					"key": "Down"
-				},
-				{
-					"at": 49,
-					"key": "Cross"
-				},
-				{
-					"at": 53,
-					"key": "Cross"
-				},
-				{
-					"at": 57,
-					"key": "Cross"
-				},
-				{
-					"at": 61,
-					"key": "Cross"
-				},
-				{
-					"at": 65,
-					"key": "Cross"
-				},
-				{
-					"at": 70,
-					"key": "Cross"
-				}
-			],
-			"shots_every": 1,
-			"shots_from": 106,
-			"shots_until": 125,
-			"measure_seconds": 10
+			"shots_every": 2,
+			"shots_from": 120,
+			"shots_until": 140,
+			"measure_seconds": 20
 		}
 	]
 }
