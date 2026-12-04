@@ -171,6 +171,8 @@ public:
 	// skips the download.
 	uint64_t         gpu_write_serial = 1;
 	uint64_t         raw_sync_serial  = 0;
+	// The garbage-collector frame of the last GPU write binding.
+	uint64_t         tick_gpu_written = 0;
 	// Resident image heap elements that select this image.
 	std::atomic<uint32_t> heap_refs {0};
 

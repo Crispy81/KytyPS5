@@ -54,7 +54,7 @@
 			"shots_every": 2,
 			"shots_from": 70,
 			"shots_until": 124,
-			"measure_seconds": 10
+			"measure_seconds": 150
 		},
 		{
 			"name": "ghost-cap",
