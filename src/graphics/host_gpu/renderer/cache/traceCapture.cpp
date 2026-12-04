@@ -462,6 +462,14 @@ bool ShaderWanted(uint64_t shader, uint64_t secondary) noexcept {
 	                           std::find(hashes.begin(), hashes.end(), secondary) != hashes.end());
 }
 
+bool OnlyChosenShaders() noexcept {
+	static const bool only = [] {
+		const char* text = Env("KYTY_CAPTURE_ONLY");
+		return text != nullptr && text[0] == '1' && Env("KYTY_CAPTURE_SHADERS") != nullptr;
+	}();
+	return only;
+}
+
 bool FormatSupported(vk::Format format, bool depth) noexcept {
 	if (depth) {
 		return DepthTexelSize(format) != 0;

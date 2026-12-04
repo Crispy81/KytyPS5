@@ -13,7 +13,9 @@
 				"KYTY_TRACE_AT": "96,99",
 				"KYTY_TRACE_GPU_HASH": "0x100000",
 				"KYTY_CAPTURE_MAX": "6000",
-				"KYTY_CAPTURE_SHADERS": "acc72cd3f9f8b365,729c71fb6f6e5b2f,5cd3f083df19f0aa,eeb14929363783dc,7d5d66cdcf56e66e"
+				"KYTY_CAPTURE_SHADERS": "acc72cd3f9f8b365,729c71fb6f6e5b2f,5cd3f083df19f0aa,eeb14929363783dc,7d5d66cdcf56e66e",
+				"KYTY_CAPTURE_ONLY": "1",
+				"KYTY_CAPTURE_BUDGET_MB": "2000"
 			},
 			"backup_saves": true,
 			"inputs": [

@@ -351,6 +351,13 @@ uint32_t TextureCacheTraceWork(const char* kind, uint64_t shader, uint64_t secon
 	std::scoped_lock lock {TextureTrace::g_work_mutex};
 	auto  written = std::exchange(TextureTrace::g_work_written, {});
 	auto  label   = fmt::format("snap#{:06} after {} {:016x}/{:016x}", seq, kind, shader, secondary);
+	if (TraceCapture::Enabled() && TraceCapture::OnlyChosenShaders() &&
+	    !TraceCapture::ShaderWanted(shader, secondary)) {
+		// KYTY_CAPTURE_ONLY=1: other works take no pictures, which keeps the readback budget
+		// for the chosen ones.
+		TextureTrace::g_prev_written.clear();
+		return seq;
+	}
 	if (TraceCapture::Enabled() && !TraceCapture::EveryWork(seq) &&
 	    !TraceCapture::ShaderWanted(shader, secondary)) {
 		// End of pass: the images the previous work wrote that this one does not.

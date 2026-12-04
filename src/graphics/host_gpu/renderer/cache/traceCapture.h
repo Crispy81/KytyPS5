@@ -23,6 +23,8 @@ void BeginTrace() noexcept;
 [[nodiscard]] bool EveryWork(uint32_t seq) noexcept;
 // KYTY_CAPTURE_SHADERS=<hex hash>[,...]: also pictures after every work using those shaders.
 [[nodiscard]] bool ShaderWanted(uint64_t shader, uint64_t secondary) noexcept;
+// KYTY_CAPTURE_ONLY=1 with KYTY_CAPTURE_SHADERS: no pictures of other works.
+[[nodiscard]] bool OnlyChosenShaders() noexcept;
 
 // Whether the image format is one the capture can turn into a picture.
 [[nodiscard]] bool FormatSupported(vk::Format format, bool depth) noexcept;
