@@ -8,12 +8,12 @@
 	},
 	"configs": [
 		{
-			"name": "hair-walk",
+			"name": "hair-bounds",
 			"env": {
 				"KYTY_TRACE_AT": "96",
-				"KYTY_TRACE_SRT": "bfe7841f1e299378",
+				"KYTY_TRACE_SRT": "5f5be95bca2c8c0c,bfe7841f1e299378,1d08c49328f96c98",
 				"KYTY_TRACE_GPU_HASH": "0x1000",
-				"KYTY_CAPTURE_SHADERS": "bfe7841f1e299378",
+				"KYTY_CAPTURE_SHADERS": "5f5be95bca2c8c0c,bfe7841f1e299378",
 				"KYTY_CAPTURE_ONLY": "1"
 			},
 			"backup_saves": true,
