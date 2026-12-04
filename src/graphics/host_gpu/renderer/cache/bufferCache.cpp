@@ -1430,17 +1430,24 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	// A large raw read starting at an image takes the image's GPU data too: a compute copy of a
 	// render target (such as a cubemap rendered face by face, then copied into place) reads the
 	// rendered texels, not the memory beneath them.
+	// KYTY_RAW_IMAGE_SYNC=0 turns it off.
+	static const bool raw_image_sync = [] {
+		const char* text = std::getenv("KYTY_RAW_IMAGE_SYNC");
+		return text == nullptr || *text != '0';
+	}();
 	constexpr uint64_t RAW_IMAGE_READ_MIN = 0x10000;
-	if (!is_written &&
-	    (is_texel_buffer || (size >= RAW_IMAGE_READ_MIN &&
-	                         // Image uploads and copies obtain buffers under the texture cache lock.
-	                         !m_texture_cache.m_lock.HeldByCurrentThread()))) {
-		const bool synchronized = SynchronizeBufferFromImage(buffer, vaddr, size);
+	const bool         raw = !is_texel_buffer && raw_image_sync && size >= RAW_IMAGE_READ_MIN &&
+	                 // GPU writes to the buffer range are newer than the image beneath it.
+	                 !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
+	                 // Image uploads and copies obtain buffers under the texture cache lock.
+	                 !m_texture_cache.m_lock.HeldByCurrentThread();
+	if (!is_written && (is_texel_buffer || raw)) {
+		const bool synchronized = SynchronizeBufferFromImage(buffer, vaddr, size, raw);
 		if (synchronized) {
 			static std::atomic<uint32_t> reported {0};
 			if (reported.fetch_add(1, std::memory_order_relaxed) < 32) {
 				LOGF("Image-buffer synchronization: addr=0x%016" PRIx64
-				     " size=0x%" PRIx64 "\n", vaddr, size);
+				     " size=0x%" PRIx64 " raw=%d\n", vaddr, size, raw ? 1 : 0);
 			}
 		}
 		return synchronized;

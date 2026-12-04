@@ -8,64 +8,24 @@
 	},
 	"configs": [
 		{
-			"name": "street-watch",
-			"env": {
-				"KYTY_WATCH_ADDR": "221a800000,240000"
-			},
+			"name": "street",
+			"env": {},
 			"backup_saves": true,
-			"shots_every": 2,
 			"shots_from": 120,
 			"shots_until": 140,
-			"measure_seconds": 20
+			"measure_seconds": 20,
+			"shots_every": 2
 		},
 		{
-			"name": "office",
+			"name": "street-nosync",
 			"env": {
-				"KYTY_WATCH_ADDR": "221a800000,240000"
+				"KYTY_RAW_IMAGE_SYNC": "0"
 			},
 			"backup_saves": true,
-			"inputs": [
-				{
-					"at": 40,
-					"key": "Cross"
-				},
-				{
-					"at": 44,
-					"key": "Down"
-				},
-				{
-					"at": 46.5,
-					"key": "Down"
-				},
-				{
-					"at": 49,
-					"key": "Cross"
-				},
-				{
-					"at": 53,
-					"key": "Cross"
-				},
-				{
-					"at": 57,
-					"key": "Cross"
-				},
-				{
-					"at": 61,
-					"key": "Cross"
-				},
-				{
-					"at": 65,
-					"key": "Cross"
-				},
-				{
-					"at": 70,
-					"key": "Cross"
-				}
-			],
-			"shots_every": 1,
-			"shots_from": 117,
-			"shots_until": 125,
-			"measure_seconds": 10
+			"shots_from": 120,
+			"shots_until": 140,
+			"measure_seconds": 20,
+			"shots_every": 2
 		}
 	]
 }
