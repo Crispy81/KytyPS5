@@ -7,6 +7,7 @@
 #include "graphics/shader/recompiler/ir/ResourceSnapshot.h"
 #include "graphics/shader/shaderBindings.h"
 
+#include <algorithm>
 #include <array>
 #include <span>
 #include <string>
@@ -252,6 +253,11 @@ inline const ShaderWorkgroupInputInfo* ShaderWorkgroupInput(ShaderType          
 		case ShaderType::Mesh: return &input.vertex->mesh;
 		default: return nullptr;
 	}
+}
+
+inline uint32_t ShaderWorkgroupThreads(const ShaderWorkgroupInputInfo& workgroup) {
+	return std::max(workgroup.threads_num[0], 1u) * std::max(workgroup.threads_num[1], 1u) *
+	       std::max(workgroup.threads_num[2], 1u);
 }
 
 uint32_t ShaderPixelParameterMappedLocation(const ShaderPixelInputInfo& info, uint32_t input);

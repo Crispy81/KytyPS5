@@ -1203,11 +1203,11 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 		uint32_t             total_threads = 0;
 		const auto*          workgroup = ShaderWorkgroupInput(options.stage, options.input_info);
 		if (workgroup != nullptr) {
-			total_threads = std::max(workgroup->threads_num[0], 1u) *
-			                std::max(workgroup->threads_num[1], 1u) *
-			                std::max(workgroup->threads_num[2], 1u);
-			if (options.wave_size == 64u && workgroup->host_subgroup_size == 32u &&
-			    total_threads % 64u != 0u) {
+			total_threads = ShaderWorkgroupThreads(*workgroup);
+			// Lanes past the workgroup's end (host padding to whole waves) start inactive.
+			const bool split_wave = options.wave_size == 64u && workgroup->host_subgroup_size == 32u;
+			if ((split_wave || options.stage == ShaderType::Compute) && options.wave_size != 0u &&
+			    total_threads % options.wave_size != 0u) {
 				initial_exec = entry_ir.ULessThan(builtin(IR::StageInputKind::LocalInvocationIndex),
 				                                  IR::U32(IR::Value(total_threads)));
 			}
