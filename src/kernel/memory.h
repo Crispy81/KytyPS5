@@ -150,6 +150,8 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size,
 bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value);
 // KYTY_SPEC_SRT=3: drops a word from the GPU thread's table of words read without waiting.
 void ForgetSpeculatedWalkerWord(uint64_t vaddr);
+// Trace: logs which path serves each SRT walker word on this thread while set.
+void SetWalkerTrace(bool enabled) noexcept;
 // The GPU thread reads through the backing on GPU-dirty pages when no image write-back is pending.
 // A buffer readback is needed only for GPU-written bytes in the requested range.
 void                   ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size);

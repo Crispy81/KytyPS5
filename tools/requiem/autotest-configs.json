@@ -8,9 +8,13 @@
 	},
 	"configs": [
 		{
-			"name": "hair-fixed",
+			"name": "hair-walk",
 			"env": {
-				"KYTY_TRACE_AT": "96"
+				"KYTY_TRACE_AT": "96",
+				"KYTY_TRACE_SRT": "bfe7841f1e299378",
+				"KYTY_TRACE_GPU_HASH": "0x1000",
+				"KYTY_CAPTURE_SHADERS": "bfe7841f1e299378",
+				"KYTY_CAPTURE_ONLY": "1"
 			},
 			"backup_saves": true,
 			"inputs": [
@@ -55,53 +59,6 @@
 			"shots_from": 94,
 			"shots_until": 104,
 			"measure_seconds": 10
-		},
-		{
-			"name": "perf",
-			"env": {},
-			"backup_saves": true,
-			"inputs": [
-				{
-					"at": 40,
-					"key": "Cross"
-				},
-				{
-					"at": 44,
-					"key": "Down"
-				},
-				{
-					"at": 46.5,
-					"key": "Down"
-				},
-				{
-					"at": 49,
-					"key": "Cross"
-				},
-				{
-					"at": 53,
-					"key": "Cross"
-				},
-				{
-					"at": 57,
-					"key": "Cross"
-				},
-				{
-					"at": 61,
-					"key": "Cross"
-				},
-				{
-					"at": 65,
-					"key": "Cross"
-				},
-				{
-					"at": 70,
-					"key": "Cross"
-				}
-			],
-			"shots_every": 2,
-			"shots_from": 94,
-			"shots_until": 104,
-			"measure_seconds": 40
 		}
 	]
 }

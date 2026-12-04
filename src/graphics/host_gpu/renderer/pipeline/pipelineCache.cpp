@@ -473,7 +473,7 @@ namespace {
 
 // KYTY_TRACE_SRT=<hex hash>[,...]: during a trace, log the values the CPU walker read from guest
 // memory for those shaders' dispatches and draws (TraceSrt), which the shader sees as constants.
-void TraceSrtValues(uint64_t hash, const ShaderRecompiler::IR::ResourceSnapshot& resources) {
+bool TraceSrtWanted(uint64_t hash) {
 	static const std::vector<uint64_t> hashes = [] {
 		std::vector<uint64_t> list;
 		if (const char* text = std::getenv("KYTY_TRACE_SRT"); text != nullptr) {
@@ -487,8 +487,23 @@ void TraceSrtValues(uint64_t hash, const ShaderRecompiler::IR::ResourceSnapshot&
 		}
 		return list;
 	}();
-	if (hashes.empty() || !TextureCacheTraceActive() ||
-	    std::ranges::find(hashes, hash) == hashes.end()) {
+	return !hashes.empty() && TextureCacheTraceActive() &&
+	       std::ranges::find(hashes, hash) != hashes.end();
+}
+
+// While set, the walker logs which path serves each word it reads (TraceWalk lines).
+struct WalkerTraceScope {
+	explicit WalkerTraceScope(bool enabled): active(enabled) {
+		if (active) Libs::LibKernel::Memory::SetWalkerTrace(true);
+	}
+	~WalkerTraceScope() {
+		if (active) Libs::LibKernel::Memory::SetWalkerTrace(false);
+	}
+	bool active;
+};
+
+void TraceSrtValues(uint64_t hash, const ShaderRecompiler::IR::ResourceSnapshot& resources) {
+	if (!TraceSrtWanted(hash)) {
 		return;
 	}
 	std::string words;
@@ -597,6 +612,7 @@ template <typename InputInfo>
 const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputInfo& input_info,
                                               ShaderRecompiler::IR::PushData::Window& push_data) {
 	const auto user_data = std::span(params.user_data).first(params.user_data_count);
+	const WalkerTraceScope walker_trace {TraceSrtWanted(params.hash)};
 	ShaderRecompiler::IR::SrtRuntime runtime {
 	    .user_data                  = user_data,
 	    .shader_base                = params.Base(),

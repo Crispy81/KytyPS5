@@ -824,6 +824,20 @@ namespace {
 void NoteSpeculatedWalkerWord(Graphics::BufferCache& buffers, uint64_t vaddr);
 } // namespace
 
+namespace {
+thread_local bool t_trace_walker = false;
+void TraceWalk(uint64_t vaddr, const char* path, const void* data, uint64_t size) {
+	if (!t_trace_walker || size != sizeof(uint32_t)) return;
+	uint32_t value = 0;
+	std::memcpy(&value, data, sizeof(value));
+	LOGF("TraceWalk addr=0x%" PRIx64 " path=%s value=%08x\n", vaddr, path, value);
+}
+} // namespace
+
+void SetWalkerTrace(bool enabled) noexcept {
+	t_trace_walker = enabled;
+}
+
 bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size, const char* reason) {
 	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
 		if (!Graphics::GuestGpu::IsGpuThread()) {
@@ -840,6 +854,7 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size, const char*
 			const bool dry = walker && Graphics::SpecGuard::DryRun();
 			const bool guessed = walker && buffers.TrySpeculateRead(vaddr, dry ? &guess : static_cast<uint32_t*>(data));
 			if (guessed && !dry) {
+				TraceWalk(vaddr, "guess", data, size);
 				if (Graphics::SpecGuard::Unguarded()) {
 					buffers.QueueSpeculatedCheck(vaddr);
 					if (Graphics::BufferCache::WalkerMemoLevel() >= 2) {
@@ -886,9 +901,14 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size, const char*
 			} else {
 				buffers.ReadMemory(vaddr, size, false, reason);
 			}
+			const bool read = TryReadBacking(vaddr, data, size);
+			if (read) TraceWalk(vaddr, "sync", data, size);
+			return read;
 		}
 	}
-	return TryReadBacking(vaddr, data, size);
+	const bool read = TryReadBacking(vaddr, data, size);
+	if (read) TraceWalk(vaddr, "plain", data, size);
+	return read;
 }
 
 namespace {
@@ -968,11 +988,13 @@ bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value) {
 				buffers.QueueSpeculatedCheck(vaddr);
 			}
 			*value = *reinterpret_cast<const volatile uint32_t*>(word.host);
+			TraceWalk(vaddr, "sticky", value, sizeof(*value));
 			return true;
 		}
 		return false;
 	}
 	*value = *reinterpret_cast<const volatile uint32_t*>(entry.host + (vaddr & ((uint64_t {1} << PageBits) - 1u)));
+	TraceWalk(vaddr, "clean", value, sizeof(*value));
 	return true;
 }
 

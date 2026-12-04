@@ -829,6 +829,9 @@ void BufferCache::CheckSpeculatedWords() {
 			changed.swap(m_spec_changed);
 		}
 		for (const auto vaddr: changed) {
+			if (TextureCacheTraceActive()) {
+				LOGF("TraceWalk stop addr=0x%" PRIx64 "\n", vaddr);
+			}
 			if (m_spec_guard != nullptr) {
 				m_spec_guard->Learn(vaddr, false);
 			}
