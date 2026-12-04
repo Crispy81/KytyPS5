@@ -553,6 +553,36 @@ std::atomic<uint32_t>   g_address_watch_logged {0};
 thread_local bool       g_address_watch_pending = false;
 } // namespace
 
+namespace {
+struct WatchReadBinding {
+	uint64_t vaddr = 0;
+	uint64_t size  = 0;
+	bool     gpu   = false;
+};
+thread_local WatchReadBinding g_watch_last_read;
+} // namespace
+
+// The bytes a copy into the watched range reads: where they come from and what the CPU view holds.
+static void WatchAddressLogSource() {
+	const auto source = g_watch_last_read;
+	if (source.size == 0) {
+		return;
+	}
+	const auto           size = std::min<uint64_t>(source.size, 64u << 20u);
+	std::vector<uint32_t> words(static_cast<size_t>(size / 4u));
+	uint64_t             zero = 0;
+	uint64_t             hash = 0;
+	if (!words.empty() && LibKernel::Memory::CopySparseMemory(source.vaddr, words.data(), words.size() * 4u)) {
+		zero = static_cast<uint64_t>(std::count(words.begin(), words.end(), 0u));
+		hash = XXH3_64bits(words.data(), words.size() * 4u);
+	}
+	const auto at = [&](size_t i) { return i < words.size() ? words[i] : 0u; };
+	LOGF("AddrWatch: source addr=0x%016" PRIx64 " size=0x%" PRIx64 " gpu=%d zero=%" PRIu64 "/%zu "
+	     "hash=%016" PRIx64 " head=%08x %08x %08x %08x mid=%08x %08x\n",
+	     source.vaddr, source.size, source.gpu ? 1 : 0, zero, words.size(), hash, at(0), at(1), at(2),
+	     at(3), at(words.size() / 2), at(words.size() / 2 + 1));
+}
+
 bool WatchAddressTakePending() {
 	return std::exchange(g_address_watch_pending, false);
 }
@@ -1562,6 +1592,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	KYTY_HOST_SCOPE("buf.obtain");
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
 	ApplyCpuPatches();
+	if (!is_written && g_address_watch.end != 0) {
+		g_watch_last_read = {vaddr, size, m_memory_tracker.IsRegionGpuModified(vaddr, size)};
+	}
 	if (TextureCacheTraceActive()) {
 		// Every buffer a traced draw or dispatch binds, with a hash of the guest bytes when the
 		// CPU side is current (gpu=1: the GPU holds newer data, not hashed).
@@ -1624,6 +1657,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
 	TraceGpuBufferHash(buffer, vaddr, size, is_written);
 	if (is_written) {
+		if (WatchAddressHit(vaddr, size)) {
+			WatchAddressLogSource();
+		}
 		WatchAddressLog("bind-write", vaddr, size, 0);
 		if (DirtyOriginEnabled()) {
 			if (m_bind_writes.size() > 200000) {
