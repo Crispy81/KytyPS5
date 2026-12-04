@@ -8,7 +8,7 @@
 	},
 	"configs": [
 		{
-			"name": "ghost",
+			"name": "ghost-burst",
 			"env": {},
 			"backup_saves": true,
 			"inputs": [
@@ -50,14 +50,19 @@
 				}
 			],
 			"shots_every": 1,
-			"shots_from": 98,
+			"shots_from": 118,
 			"shots_until": 126,
+			"bursts": [
+				121,
+				123
+			],
+			"burst_count": 30,
 			"measure_seconds": 10
 		},
 		{
-			"name": "ghost-nospec",
+			"name": "ghost-trace",
 			"env": {
-				"KYTY_SPEC_SRT": "0"
+				"KYTY_TRACE_AT": "122"
 			},
 			"backup_saves": true,
 			"inputs": [
@@ -99,9 +104,24 @@
 				}
 			],
 			"shots_every": 1,
-			"shots_from": 98,
+			"shots_from": 118,
 			"shots_until": 126,
 			"measure_seconds": 10
+		},
+		{
+			"name": "street-burst",
+			"env": {},
+			"backup_saves": true,
+			"shots_every": 5,
+			"shots_from": 100,
+			"shots_until": 140,
+			"bursts": [
+				125,
+				132,
+				139
+			],
+			"burst_count": 30,
+			"measure_seconds": 20
 		}
 	]
 }
