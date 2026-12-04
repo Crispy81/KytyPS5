@@ -8,13 +8,56 @@
 	},
 	"configs": [
 		{
-			"name": "hair-lanes",
+			"name": "ghost",
+			"env": {},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 1,
+			"shots_from": 98,
+			"shots_until": 126,
+			"measure_seconds": 10
+		},
+		{
+			"name": "ghost-nospec",
 			"env": {
-				"KYTY_TRACE_AT": "96",
-				"KYTY_TRACE_SRT": "5f5be95bca2c8c0c,bfe7841f1e299378,1d08c49328f96c98",
-				"KYTY_TRACE_GPU_HASH": "0x1000",
-				"KYTY_CAPTURE_SHADERS": "5f5be95bca2c8c0c,bfe7841f1e299378",
-				"KYTY_CAPTURE_ONLY": "1"
+				"KYTY_SPEC_SRT": "0"
 			},
 			"backup_saves": true,
 			"inputs": [
@@ -56,56 +99,9 @@
 				}
 			],
 			"shots_every": 1,
-			"shots_from": 94,
-			"shots_until": 104,
+			"shots_from": 98,
+			"shots_until": 126,
 			"measure_seconds": 10
-		},
-		{
-			"name": "perf",
-			"env": {},
-			"backup_saves": true,
-			"inputs": [
-				{
-					"at": 40,
-					"key": "Cross"
-				},
-				{
-					"at": 44,
-					"key": "Down"
-				},
-				{
-					"at": 46.5,
-					"key": "Down"
-				},
-				{
-					"at": 49,
-					"key": "Cross"
-				},
-				{
-					"at": 53,
-					"key": "Cross"
-				},
-				{
-					"at": 57,
-					"key": "Cross"
-				},
-				{
-					"at": 61,
-					"key": "Cross"
-				},
-				{
-					"at": 65,
-					"key": "Cross"
-				},
-				{
-					"at": 70,
-					"key": "Cross"
-				}
-			],
-			"shots_every": 2,
-			"shots_from": 94,
-			"shots_until": 104,
-			"measure_seconds": 40
 		}
 	]
 }
