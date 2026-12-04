@@ -16,6 +16,8 @@
 #include <cstdlib>
 #include <map>
 #include <atomic>
+#include <chrono>
+#include <unordered_set>
 #include <unordered_map>
 #include <future>
 #include <memory>
@@ -144,6 +146,12 @@ public:
 	[[nodiscard]] SpecGuard* GetSpecGuard() noexcept { return m_spec_guard.get(); }
 	// Reads a GPU-pending zero-copy word without waiting, when speculation allows it.
 	[[nodiscard]] bool TrySpeculateRead(uint64_t vaddr, uint32_t* value);
+	// KYTY_SPEC_SRT=3: unchecked guesses are compared with the GPU copy about once a frame, and a
+	// word whose GPU value differs from the guess stops being guessed (its reads wait again).
+	// GPU thread.
+	void QueueSpeculatedCheck(uint64_t vaddr);
+	[[nodiscard]] uint64_t SpeculatedCheckEpoch() const noexcept { return m_spec_check_epoch; }
+	void CheckSpeculatedWords();
 	// Whether a GPU-thread read of the range must wait for the GPU (zero copy has no GPU-dirty bytes
 	// to download, only pending pages).
 	[[nodiscard]] bool NeedsGpuSync(uint64_t vaddr, uint64_t size) {
@@ -248,6 +256,15 @@ private:
 		std::shared_future<void> finished;
 	};
 	std::unique_ptr<SpecGuard> m_spec_guard;
+	std::vector<uint64_t>                 m_spec_check;
+	std::unordered_set<uint64_t>          m_spec_check_seen;
+	uint64_t                              m_spec_check_epoch = 1;
+	std::chrono::steady_clock::time_point m_spec_check_time {};
+	std::chrono::steady_clock::time_point m_spec_check_log {};
+	uint64_t                              m_spec_checked = 0;
+	uint64_t                              m_spec_stopped = 0;
+	std::mutex                            m_spec_changed_mutex;
+	std::vector<uint64_t>                 m_spec_changed;
 	void ReleaseZeroCopyBuffer(BufferId id);
 	void WaitZeroCopyBuffer(BufferId id);
 	std::unordered_map<uint32_t, RangeSet> m_zc_written; // Buffer slot index -> pending writes.

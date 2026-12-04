@@ -815,8 +815,130 @@ bool BufferCache::TrySpeculateRead(uint64_t vaddr, uint32_t* value) {
 	                                  *value);
 }
 
+void BufferCache::QueueSpeculatedCheck(uint64_t vaddr) {
+	if (m_spec_check_seen.insert(vaddr).second) {
+		m_spec_check.push_back(vaddr);
+	}
+}
+
+void BufferCache::CheckSpeculatedWords() {
+	{
+		std::vector<uint64_t> changed;
+		{
+			std::scoped_lock lock {m_spec_changed_mutex};
+			changed.swap(m_spec_changed);
+		}
+		for (const auto vaddr: changed) {
+			if (m_spec_guard != nullptr) {
+				m_spec_guard->Learn(vaddr, false);
+			}
+			LibKernel::Memory::ForgetSpeculatedWalkerWord(vaddr);
+		}
+		m_spec_stopped += changed.size();
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (now - m_spec_check_log >= std::chrono::seconds {5}) {
+		if (m_spec_checked != 0 || m_spec_stopped != 0) {
+			LOGF("SpecCheck: %" PRIu64 " guessed words checked, %" PRIu64 " stopped guessing\n",
+			     m_spec_checked, m_spec_stopped);
+		}
+		m_spec_check_log = now;
+		m_spec_checked = m_spec_stopped = 0;
+	}
+	if (m_spec_check.empty() || !m_scheduler.Active() ||
+	    now - m_spec_check_time < std::chrono::milliseconds {16}) {
+		return;
+	}
+	m_spec_check_time = now;
+	++m_spec_check_epoch;
+	auto words = std::exchange(m_spec_check, {});
+	m_spec_check_seen.clear();
+	std::ranges::sort(words);
+	m_spec_checked += words.size();
+	// One copy per word into a download buffer; the comparison runs when the copy completes.
+	const auto record = [&](BufferId id, std::vector<uint64_t>& addresses) {
+		if (addresses.empty()) {
+			return;
+		}
+		auto&      buffer = m_slot_buffers[id];
+		const auto bytes  = addresses.size() * sizeof(uint32_t);
+		auto       download = m_download_buffer.MapDownload(bytes, 64);
+		std::vector<vk::BufferCopy> copies(addresses.size());
+		for (size_t i = 0; i < addresses.size(); i++) {
+			copies[i] = {addresses[i] - buffer.CpuAddress(), download.offset + i * sizeof(uint32_t),
+			             sizeof(uint32_t)};
+		}
+		auto& command = m_scheduler.Current();
+		command.EndRendering();
+		const auto              native = command.Handle();
+		vk::BufferMemoryBarrier before {};
+		before.srcAccessMask       = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+		before.dstAccessMask       = vk::AccessFlagBits::eTransferRead;
+		before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		before.buffer              = buffer.Handle();
+		before.offset              = 0;
+		before.size                = buffer.Size();
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+		                       vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 1, &before, 0,
+		                       nullptr);
+		native.copyBuffer(buffer.Handle(), download.buffer->Handle(),
+		                  static_cast<uint32_t>(copies.size()), copies.data());
+		auto after          = before;
+		after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+		after.dstAccessMask = vk::AccessFlagBits::eHostRead;
+		after.buffer        = download.buffer->Handle();
+		after.offset        = download.offset;
+		after.size          = bytes;
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+		                       vk::PipelineStageFlagBits::eAllCommands |
+		                           vk::PipelineStageFlagBits::eHost,
+		                       {}, 0, nullptr, 1, &after, 0, nullptr);
+		m_scheduler.DeferPriorityOperation(
+		    [this, addresses = std::move(addresses), download = std::move(download), bytes] {
+			    download.buffer->Invalidate(download.offset, bytes);
+			    std::vector<uint64_t> changed;
+			    for (size_t i = 0; i < addresses.size(); i++) {
+				    uint32_t gpu   = 0;
+				    uint32_t guess = 0;
+				    std::memcpy(&gpu, download.mapped + i * sizeof(uint32_t), sizeof(gpu));
+				    if (LibKernel::Memory::TryReadBacking(addresses[i], &guess, sizeof(guess)) &&
+				        guess != gpu) {
+					    changed.push_back(addresses[i]);
+				    }
+			    }
+			    if (!changed.empty()) {
+				    std::scoped_lock lock {m_spec_changed_mutex};
+				    m_spec_changed.insert(m_spec_changed.end(), changed.begin(), changed.end());
+			    }
+		    });
+		addresses = {};
+	};
+	BufferId              current {};
+	std::vector<uint64_t> group;
+	for (const auto vaddr: words) {
+		const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+		if (owner == nullptr || !*owner || !m_slot_buffers[*owner].IsInBounds(vaddr, sizeof(uint32_t)) ||
+		    !NeedsGpuSync(vaddr, sizeof(uint32_t))) {
+			continue;
+		}
+		if (*owner != current) {
+			if (current) {
+				record(current, group);
+			}
+			current = *owner;
+			group.clear();
+		}
+		group.push_back(vaddr);
+	}
+	if (current) {
+		record(current, group);
+	}
+}
+
 void BufferCache::ReleaseZeroCopyWrites() {
 	if (m_spec_guard != nullptr) {
+		CheckSpeculatedWords();
 		m_spec_guard->Poll();
 	}
 	if (m_zc_written.empty()) {

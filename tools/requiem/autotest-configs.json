@@ -57,57 +57,8 @@
 			"measure_seconds": 10
 		},
 		{
-			"name": "perf-spec1",
+			"name": "perf",
 			"env": {},
-			"backup_saves": true,
-			"inputs": [
-				{
-					"at": 40,
-					"key": "Cross"
-				},
-				{
-					"at": 44,
-					"key": "Down"
-				},
-				{
-					"at": 46.5,
-					"key": "Down"
-				},
-				{
-					"at": 49,
-					"key": "Cross"
-				},
-				{
-					"at": 53,
-					"key": "Cross"
-				},
-				{
-					"at": 57,
-					"key": "Cross"
-				},
-				{
-					"at": 61,
-					"key": "Cross"
-				},
-				{
-					"at": 65,
-					"key": "Cross"
-				},
-				{
-					"at": 70,
-					"key": "Cross"
-				}
-			],
-			"shots_every": 2,
-			"shots_from": 94,
-			"shots_until": 104,
-			"measure_seconds": 40
-		},
-		{
-			"name": "perf-spec3",
-			"env": {
-				"KYTY_SPEC_SRT": "3"
-			},
 			"backup_saves": true,
 			"inputs": [
 				{

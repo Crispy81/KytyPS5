@@ -840,8 +840,11 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size, const char*
 			const bool dry = walker && Graphics::SpecGuard::DryRun();
 			const bool guessed = walker && buffers.TrySpeculateRead(vaddr, dry ? &guess : static_cast<uint32_t*>(data));
 			if (guessed && !dry) {
-				if (Graphics::SpecGuard::Unguarded() && Graphics::BufferCache::WalkerMemoLevel() >= 2) {
-					NoteSpeculatedWalkerWord(buffers, vaddr);
+				if (Graphics::SpecGuard::Unguarded()) {
+					buffers.QueueSpeculatedCheck(vaddr);
+					if (Graphics::BufferCache::WalkerMemoLevel() >= 2) {
+						NoteSpeculatedWalkerWord(buffers, vaddr);
+					}
 				}
 				return true;
 			}
@@ -896,6 +899,7 @@ struct SpeculatedWord {
 	uint64_t generation     = 0;
 	uint64_t map_generation = 0;
 	uint64_t host           = 0;
+	uint64_t checked_epoch  = 0;
 };
 thread_local std::array<SpeculatedWord, 8192> g_speculated_words {};
 
@@ -907,10 +911,17 @@ void NoteSpeculatedWalkerWord(Graphics::BufferCache& buffers, uint64_t vaddr) {
 	const auto host = g_guest_address_space->ContiguousAlias(vaddr, sizeof(uint32_t));
 	if (host != 0) {
 		SpeculatedSlot(vaddr) = {vaddr, buffers.DirtyGeneration(),
-		                         g_guest_address_space->MapGeneration(), host};
+		                         g_guest_address_space->MapGeneration(), host,
+		                         buffers.SpeculatedCheckEpoch()};
 	}
 }
 } // namespace
+
+void ForgetSpeculatedWalkerWord(uint64_t vaddr) {
+	if (auto& word = SpeculatedSlot(vaddr); word.address == vaddr) {
+		word = {};
+	}
+}
 
 bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value) {
 	// SRT walkers load a few hundred thousand words a second, mostly from pages without GPU
@@ -950,8 +961,12 @@ bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value) {
 	}
 	if (entry.host == 0) {
 		// The speculated-word table is large; look there only off the clean-page fast path.
-		if (const auto& word = SpeculatedSlot(vaddr); word.address == vaddr &&
+		if (auto& word = SpeculatedSlot(vaddr); word.address == vaddr &&
 		    word.generation == generation && word.map_generation == map_generation) {
+			if (const auto epoch = buffers.SpeculatedCheckEpoch(); word.checked_epoch != epoch) {
+				word.checked_epoch = epoch;
+				buffers.QueueSpeculatedCheck(vaddr);
+			}
 			*value = *reinterpret_cast<const volatile uint32_t*>(word.host);
 			return true;
 		}
