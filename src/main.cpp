@@ -59,8 +59,9 @@ struct DefaultSwitches {
 		    {"KYTY_PRECISE_FAULTS", "1"}, {"KYTY_GUEST_BARRIERS", "1"},
 		    {"KYTY_BAR_READBACK", "1"},   {"KYTY_IMAGE_POOL", "1"},
 		    {"KYTY_OFFTHREAD_READBACK", "1"},
-		    // Unchecked SRT speculation: about 3 fps more, with occasional wrong frames.
-		    {"KYTY_SPEC_SRT", "3"},
+		    // Guarded SRT speculation. The unchecked mode (3) kept guessing words the GPU rewrites
+		    // every frame, which turned Grace's hair dark on alternate frames.
+		    {"KYTY_SPEC_SRT", "1"},
 		};
 		for (const auto& [name, value]: defaults) {
 			if (std::getenv(name) != nullptr) {
