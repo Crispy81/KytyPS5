@@ -356,7 +356,10 @@ foreach ($config in $selected) {
 		continue
 	}
 	Write-Host "Game: $configGame"
+	# 1920x1080 unless the config sets "screen": [width, height].
+	$screen = if ($config.screen) { @($config.screen) } else { @(1920, 1080) }
 	$arguments = @("--game", "`"$configGame`"", "--hdr", "--occlusion-queries", "--shader-cache",
+	               "--screen-width", [string]$screen[0], "--screen-height", [string]$screen[1],
 	               "--printf-direction", "File", "--printf-output-file", "_kyty.txt")
 	$started = Get-Date
 	$process = Start-Process -FilePath (Join-Path $TestDir "kyty_emulator.exe") -ArgumentList $arguments `
