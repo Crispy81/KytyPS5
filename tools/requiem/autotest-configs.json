@@ -8,14 +8,15 @@
 	},
 	"configs": [
 		{
-			"name": "hair-shadow",
+			"name": "hair-probe",
 			"env": {
 				"KYTY_TRACE_AT": "96,99",
 				"KYTY_TRACE_GPU_HASH": "0x100000",
 				"KYTY_CAPTURE_MAX": "6000",
-				"KYTY_CAPTURE_SHADERS": "ffc156c90d355292,7d5d66cdcf56e66e",
+				"KYTY_CAPTURE_SHADERS": "bfe7841f1e299378,7d5d66cdcf56e66e",
 				"KYTY_CAPTURE_ONLY": "1",
-				"KYTY_CAPTURE_BUDGET_MB": "3000"
+				"KYTY_CAPTURE_BUDGET_MB": "3000",
+				"KYTY_TRACE_SRT": "bfe7841f1e299378"
 			},
 			"backup_saves": true,
 			"inputs": [

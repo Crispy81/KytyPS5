@@ -3,6 +3,8 @@
 #include "common/hostProfile.h"
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/logging/log.h"
+#include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
@@ -18,6 +20,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdlib>
+#include <cinttypes>
 #include <iterator>
 #include <xxhash.h>
 
@@ -159,7 +162,13 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 	    m_memories, [&](const auto& candidate) { return candidate->base == request.base; });
 	// A table follows its descriptor's size, as the first program of a draw acquires it.
 	if (memory == m_memories.end() || ((*memory)->size != size && (*memory)->draw != m_draw)) {
-		if (!m_context.IsMapped(request.base, size)) return false;
+		if (!m_context.IsMapped(request.base, size)) {
+			if (TextureCacheTraceActive()) {
+				LOGF("TraceHeap acquire base=0x%" PRIx64 " size=0x%" PRIx64 " unmapped\n", request.base, size);
+			}
+			return false;
+		}
+		const bool known = memory != m_memories.end();
 		if (memory == m_memories.end()) {
 			// The guest republishes tables at new bases; a copy that idled a frame moves there,
 			// unless it buried words, which a new table resolves.
@@ -172,12 +181,25 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 			std::scoped_lock lock {m_mutex};
 			memory = m_memories.insert(m_memories.end(), std::make_unique<Memory>());
 		}
+		if (TextureCacheTraceActive()) {
+			LOGF("TraceHeap acquire base=0x%" PRIx64 " size=0x%" PRIx64 " %s tables=%zu\n",
+			     request.base, size,
+			     known ? "resized"
+			     : (*memory)->words.empty() ? "new"
+			                                : "moved",
+			     m_memories.size());
+		}
 		Resize(**memory, request.base, size);
 	}
 	// A draw refreshes a table and a view takes its changes once, so all programs of the draw see
 	// one snapshot and one set of kinds.
 	if ((*memory)->draw != m_draw) {
-		if (!Refresh(**memory)) return false;
+		if (!Refresh(**memory)) {
+			if (TextureCacheTraceActive()) {
+				LOGF("TraceHeap acquire base=0x%" PRIx64 " refresh failed\n", request.base);
+			}
+			return false;
+		}
 		(*memory)->draw = m_draw;
 	}
 	const auto root   = IR::ImageHeapResource(*request.root, 0u);
@@ -256,6 +278,11 @@ bool ImageHeap::Refresh(Memory& memory) {
 		while (first < last && words[first] == m_scratch[first]) ++first;
 		while (first < last && words[last - 1u] == m_scratch[last - 1u]) --last;
 		if (first == last) continue;
+		if (TextureCacheTraceActive()) {
+			LOGF("TraceHeap refresh base=0x%" PRIx64 " words %zu..%zu changed%s\n", memory.base,
+			     static_cast<size_t>((address - memory.base) / 4u + first),
+			     static_cast<size_t>((address - memory.base) / 4u + last), gpu_dirty ? " (gpu)" : "");
+		}
 		std::copy(m_scratch.begin() + first, m_scratch.begin() + last, words.begin() + first);
 		const auto offset = address - memory.base;
 		for (auto& view: memory.views) {
@@ -321,12 +348,21 @@ void ImageHeap::UpdateProbe(View& view, uint64_t probe) {
 	auto& dead = view.memory.dead;
 	if (const auto found = dead.find(offset); found != dead.end()) {
 		if (found->second == Hash(key.value)) {
+			if (TextureCacheTraceActive()) {
+				LOGF("TraceHeap probe base=0x%" PRIx64 " slot=%u buried\n", view.memory.base, offset);
+			}
 			Assign(view, offset, 0u);
 			return;
 		}
 		dead.erase(found);
 	}
 	const auto kind = IR::ImageHeapKind(view.root, key.value);
+	if (TextureCacheTraceActive()) {
+		const auto texture = DecodeNativeDescriptor<ShaderTextureResource>(key.value);
+		LOGF("TraceHeap probe base=0x%" PRIx64 " slot=%u kind=%u image=0x%" PRIx64 " %ux%u fmt=%u\n",
+		     view.memory.base, offset, kind, texture.Base40(), texture.Width5() + 1u,
+		     texture.Height5() + 1u, static_cast<uint32_t>(texture.Format()));
+	}
 	if (kind == 0u) {
 		Assign(view, offset, 0u);
 		return;
@@ -421,6 +457,11 @@ void ImageHeap::Repoint() {
 			for (uint64_t probe = 0; probe < view->count; ++probe) {
 				const auto  slot    = (view->first + probe * view->step) / 4u;
 				const auto& element = m_elements[view->slots[slot] & ElementMask];
+				if (element.state != State::Live && TextureCacheTraceActive()) {
+					LOGF("TraceHeap repoint base=0x%" PRIx64 " slot=%" PRIu64 " element=%u %s\n",
+					     memory->base, static_cast<uint64_t>(slot), view->slots[slot] & ElementMask,
+					     element.state == State::Buried ? "buried" : "stale");
+				}
 				if (element.state == State::Buried) {
 					memory->dead[slot] = Hash(element.key.value);
 					Assign(*view, slot, 0u);
@@ -530,7 +571,12 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		}
 		return static_cast<bool>(id);
 	});
-	bool stale = ForEachChanged([&](uint32_t index) { Mark(index, State::Stale); });
+	bool stale = ForEachChanged([&](uint32_t index) {
+		if (TextureCacheTraceActive()) {
+			LOGF("TraceHeap element=%u image changed\n", index);
+		}
+		Mark(index, State::Stale);
+	});
 	const auto resolve = [&](const Element& element) {
 		const auto& key = element.key;
 		const auto resource = IR::ImageHeapResource(
@@ -613,6 +659,13 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			m_away.emplace_back(image.serial, binding.image_id);
 		} else if (!binding.desc.info.data.Empty()) {
 			m_held.push_back({index, binding.desc.info.data});
+		}
+		if (TextureCacheTraceActive()) {
+			LOGF("TraceHeap element=%u image=0x%" PRIx64 " id=%u %s\n", index,
+			     binding.desc.info.data.address, binding.image_id.index,
+			     binding.image_id                     ? "bound"
+			     : binding.desc.info.data.Empty() ? "null"
+			                                      : "held");
 		}
 		m_writes.push_back({index, {nullptr, binding.image_view, binding.layout}});
 	}
