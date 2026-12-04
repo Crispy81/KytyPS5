@@ -8,7 +8,7 @@
 	},
 	"configs": [
 		{
-			"name": "ghost-burst",
+			"name": "spec3",
 			"env": {},
 			"backup_saves": true,
 			"inputs": [
@@ -50,19 +50,14 @@
 				}
 			],
 			"shots_every": 1,
-			"shots_from": 118,
-			"shots_until": 126,
-			"bursts": [
-				121,
-				123
-			],
-			"burst_count": 30,
+			"shots_from": 106,
+			"shots_until": 125,
 			"measure_seconds": 10
 		},
 		{
-			"name": "ghost-trace",
+			"name": "spec2",
 			"env": {
-				"KYTY_TRACE_AT": "122"
+				"KYTY_SPEC_SRT": "2"
 			},
 			"backup_saves": true,
 			"inputs": [
@@ -104,24 +99,157 @@
 				}
 			],
 			"shots_every": 1,
-			"shots_from": 118,
-			"shots_until": 126,
+			"shots_from": 106,
+			"shots_until": 125,
 			"measure_seconds": 10
 		},
 		{
-			"name": "street-burst",
-			"env": {},
+			"name": "spec0",
+			"env": {
+				"KYTY_SPEC_SRT": "0"
+			},
 			"backup_saves": true,
-			"shots_every": 5,
-			"shots_from": 100,
-			"shots_until": 140,
-			"bursts": [
-				125,
-				132,
-				139
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
 			],
-			"burst_count": 30,
-			"measure_seconds": 20
+			"shots_every": 1,
+			"shots_from": 106,
+			"shots_until": 125,
+			"measure_seconds": 10
+		},
+		{
+			"name": "spec3-nomemo",
+			"env": {
+				"KYTY_WALKER_MEMO": "0"
+			},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 1,
+			"shots_from": 106,
+			"shots_until": 125,
+			"measure_seconds": 10
+		},
+		{
+			"name": "spec0-nomemo",
+			"env": {
+				"KYTY_SPEC_SRT": "0",
+				"KYTY_WALKER_MEMO": "0"
+			},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 1,
+			"shots_from": 106,
+			"shots_until": 125,
+			"measure_seconds": 10
 		}
 	]
 }
