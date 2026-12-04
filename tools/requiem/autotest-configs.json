@@ -62,7 +62,7 @@
 				"KYTY_OVERLAY_HIDDEN": "1",
 				"KYTY_CAPTURE_BUDGET_MB": "4096",
 				"KYTY_CAPTURE_MAX": "4000",
-				"KYTY_TRACE_AT": "123"
+				"KYTY_TRACE_AT": "120,122,124"
 			},
 			"backup_saves": true,
 			"inputs": [
@@ -104,9 +104,9 @@
 				}
 			],
 			"shots_every": 1,
-			"shots_from": 121,
-			"shots_until": 124,
-			"measure_seconds": 60
+			"shots_from": 119,
+			"shots_until": 125,
+			"measure_seconds": 90
 		}
 	]
 }
