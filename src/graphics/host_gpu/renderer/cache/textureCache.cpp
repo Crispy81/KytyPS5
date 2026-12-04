@@ -2351,6 +2351,19 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 		return false;
 	}
 	ForgetColorMetadataChecks(image.info.data.address, copy_size);
+	if (raw) {
+		static std::atomic<uint32_t> reported {0};
+		if (reported.fetch_add(1, std::memory_order_relaxed) < 64) {
+			LOGF("Raw image sync: id=%u read=0x%016" PRIx64 "+0x%" PRIx64 " image size=0x%" PRIx64
+			     " %s %ux%ux%u mips=%u layers=%u copy=0x%" PRIx64 " levels=%u tiled=%d serial=%" PRIu64
+			     "\n",
+			     selected.index, vaddr, size, image.info.data.size,
+			     vk::to_string(image.info.pixel_format).c_str(), image.info.extent.width,
+			     image.info.extent.height, image.info.extent.depth, image.info.resources.levels,
+			     image.info.resources.layers, copy_size, levels, image.info.IsTiled() ? 1 : 0,
+			     image.gpu_write_serial);
+		}
+	}
 	m_texture_cache.DownloadImage(image, buffer, buf_offset, copy_size, levels);
 	image.raw_sync_serial = image.gpu_write_serial;
 	return true;
