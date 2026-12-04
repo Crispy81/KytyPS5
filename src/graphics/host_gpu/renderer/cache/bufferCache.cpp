@@ -1431,7 +1431,10 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	// render target (such as a cubemap rendered face by face, then copied into place) reads the
 	// rendered texels, not the memory beneath them.
 	constexpr uint64_t RAW_IMAGE_READ_MIN = 0x10000;
-	if (!is_written && (is_texel_buffer || size >= RAW_IMAGE_READ_MIN)) {
+	if (!is_written &&
+	    (is_texel_buffer || (size >= RAW_IMAGE_READ_MIN &&
+	                         // Image uploads and copies obtain buffers under the texture cache lock.
+	                         !m_texture_cache.m_lock.HeldByCurrentThread()))) {
 		const bool synchronized = SynchronizeBufferFromImage(buffer, vaddr, size);
 		if (synchronized) {
 			static std::atomic<uint32_t> reported {0};
