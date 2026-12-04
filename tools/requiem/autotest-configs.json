@@ -8,11 +8,23 @@
 	},
 	"configs": [
 		{
+			"name": "street-watch",
+			"env": {
+				"KYTY_WATCH_ADDR": "221a800000,1010000"
+			},
+			"backup_saves": true,
+			"shots_every": 1,
+			"shots_from": 120,
+			"shots_until": 135,
+			"measure_seconds": 30
+		},
+		{
 			"name": "ghost-cap",
 			"env": {
 				"KYTY_CAPTURE_BUDGET_MB": "4096",
 				"KYTY_CAPTURE_MAX": "4000",
-				"KYTY_TRACE_AT": "121"
+				"KYTY_TRACE_AT": "121",
+				"KYTY_WATCH_ADDR": "221a800000,1010000"
 			},
 			"backup_saves": true,
 			"inputs": [
@@ -56,20 +68,7 @@
 			"shots_every": 1,
 			"shots_from": 117,
 			"shots_until": 125,
-			"measure_seconds": 10
-		},
-		{
-			"name": "street-cap",
-			"env": {
-				"KYTY_CAPTURE_BUDGET_MB": "4096",
-				"KYTY_CAPTURE_MAX": "4000",
-				"KYTY_TRACE_AT": "126"
-			},
-			"backup_saves": true,
-			"shots_every": 2,
-			"shots_from": 120,
-			"shots_until": 140,
-			"measure_seconds": 20
+			"measure_seconds": 60
 		}
 	]
 }

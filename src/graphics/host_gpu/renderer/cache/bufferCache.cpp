@@ -568,7 +568,8 @@ void WatchAddressLog(const char* what, uint64_t vaddr, uint64_t size, uint64_t e
 	}
 	LOGF("AddrWatch: %s addr=0x%016" PRIx64 " size=0x%" PRIx64 " extra=0x%" PRIx64 "\n", what, vaddr,
 	     size, extra);
-	g_address_watch_pending = std::strcmp(what, "bind-write") == 0 || std::strcmp(what, "read") == 0;
+	g_address_watch_pending = std::strcmp(what, "bind-write") == 0 || std::strcmp(what, "read") == 0 ||
+	                          std::strncmp(what, "image-", 6) == 0;
 }
 
 namespace {

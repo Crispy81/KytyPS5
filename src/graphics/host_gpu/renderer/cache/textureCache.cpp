@@ -1342,6 +1342,7 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 	auto& destination = image.depth_id ? m_slot_images[image.depth_id] : image;
 	const auto& info        = image.info;
 	const auto  binding     = image.depth_id ? BindingType::DepthTarget : UploadBinding(image);
+	WatchAddressLog("upload", info.data.address, info.data.size, source_offset);
 	if (binding != BindingType::DepthTarget) {
 		if ((binding == BindingType::RenderTarget || binding == BindingType::VideoOut) &&
 		    (info.resources.layers == 0 || info.data.size % info.resources.layers != 0 ||
@@ -1856,6 +1857,12 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		}
 		image.tick_accessed_last = m_gc_tick;
 		TouchImage(image);
+		if (desc.type == BindingType::RenderTarget || desc.type == BindingType::Storage ||
+		    desc.type == BindingType::DepthTarget) {
+			WatchAddressLog(desc.type == BindingType::Storage ? "image-storage" : "image-target",
+			                image.info.data.address, image.info.data.size,
+			                (uint64_t {desc.view_info.base_level} << 32u) | desc.view_info.base_layer);
+		}
 		if (TextureTrace::Active()) {
 			if (desc.type == BindingType::RenderTarget || desc.type == BindingType::Storage ||
 			    (desc.type == BindingType::DepthTarget && TraceCapture::Enabled())) {

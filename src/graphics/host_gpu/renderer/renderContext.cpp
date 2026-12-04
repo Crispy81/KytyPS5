@@ -5,6 +5,7 @@
 #include "loader/x64InstructionEmulator.h"
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "libs/errno.h"
@@ -231,6 +232,7 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr,
 		}
 	}
 	if (access == PageFaultAccess::Write) {
+		WatchAddressLog("cpu-write-fault", fault_vaddr, fault_size, 0);
 		m_buffer_cache.InvalidateMemory(fault_vaddr, fault_size);
 		m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
 		m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
@@ -272,6 +274,7 @@ bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	if (!IsMapped(vaddr, size)) {
 		return false;
 	}
+	WatchAddressLog("host-write", vaddr, size, 0);
 	m_buffer_cache.InvalidateMemory(vaddr, size);
 	m_texture_cache.InvalidateMemory(vaddr, size);
 	m_image_heap.InvalidateMemory(vaddr, size);
@@ -287,6 +290,7 @@ bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {
 }
 
 void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
+	WatchAddressLog("map", vaddr, size, 0);
 	std::lock_guard lock(m_mapped_ranges_mutex);
 	m_mapped_ranges.Add(vaddr, size);
 	m_buffer_cache.QueueBdaSync(vaddr, size);
@@ -298,6 +302,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
 	}
+	WatchAddressLog("unmap", vaddr, size, 0);
 	const auto unmap = [this, vaddr, size] {
 		// Check cache ownership on the GPU thread. Guest-memory callbacks can still
 		// access a range with no cached data, so they must finish before it is unmapped.
