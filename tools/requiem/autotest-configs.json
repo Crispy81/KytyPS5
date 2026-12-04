@@ -10,13 +10,62 @@
 		{
 			"name": "street-watch",
 			"env": {
-				"KYTY_WATCH_ADDR": "221a800000,1010000"
+				"KYTY_WATCH_ADDR": "221a800000,240000"
 			},
 			"backup_saves": true,
 			"shots_every": 2,
 			"shots_from": 120,
 			"shots_until": 140,
 			"measure_seconds": 20
+		},
+		{
+			"name": "office",
+			"env": {
+				"KYTY_WATCH_ADDR": "221a800000,240000"
+			},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 1,
+			"shots_from": 117,
+			"shots_until": 125,
+			"measure_seconds": 10
 		}
 	]
 }

@@ -1427,7 +1427,11 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		    const BufferUpload upload {&buffer, copies.size()};
 		    UploadCopies({&upload, 1}, copies, total_size);
 	    });
-	if (is_texel_buffer && !is_written) {
+	// A large raw read starting at an image takes the image's GPU data too: a compute copy of a
+	// render target (such as a cubemap rendered face by face, then copied into place) reads the
+	// rendered texels, not the memory beneath them.
+	constexpr uint64_t RAW_IMAGE_READ_MIN = 0x10000;
+	if (!is_written && (is_texel_buffer || size >= RAW_IMAGE_READ_MIN)) {
 		const bool synchronized = SynchronizeBufferFromImage(buffer, vaddr, size);
 		if (synchronized) {
 			static std::atomic<uint32_t> reported {0};
