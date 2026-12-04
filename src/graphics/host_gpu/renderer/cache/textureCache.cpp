@@ -85,6 +85,9 @@ std::vector<uint32_t> g_written;
 // end; all of these are guarded by the texture cache lock.
 std::vector<uint32_t>                                      g_work_written;
 std::vector<std::pair<std::string, std::vector<uint32_t>>> g_snapshots;
+// The textures the current work samples: pictured with its output when the work's shader is one
+// of KYTY_CAPTURE_SHADERS.
+std::vector<uint32_t>                                      g_work_sampled;
 std::mutex                                                 g_work_mutex;
 
 void NoteSampled(ImageId id);
@@ -114,6 +117,10 @@ std::atomic<uint64_t> g_capture_skipped {0};
 
 void NoteSampled(ImageId id) {
 	std::scoped_lock lock {g_work_mutex};
+	if (std::find(g_work_sampled.begin(), g_work_sampled.end(), id.index) ==
+	    g_work_sampled.end()) {
+		g_work_sampled.push_back(id.index);
+	}
 	if (g_sampled_seen.insert(id.index).second) {
 		g_sampled.push_back(id.index);
 	}
@@ -350,6 +357,14 @@ uint32_t TextureCacheTraceWork(const char* kind, uint64_t shader, uint64_t secon
 	const auto seq = TextureTrace::g_work_seq.fetch_add(1, std::memory_order_relaxed) + 1;
 	std::scoped_lock lock {TextureTrace::g_work_mutex};
 	auto  written = std::exchange(TextureTrace::g_work_written, {});
+	auto  sampled = std::exchange(TextureTrace::g_work_sampled, {});
+	if (TraceCapture::Enabled() && TraceCapture::ShaderWanted(shader, secondary)) {
+		for (const auto index: sampled) {
+			if (std::find(written.begin(), written.end(), index) == written.end()) {
+				written.push_back(index);
+			}
+		}
+	}
 	auto  label   = fmt::format("snap#{:06} after {} {:016x}/{:016x}", seq, kind, shader, secondary);
 	if (TraceCapture::Enabled() && TraceCapture::OnlyChosenShaders() &&
 	    !TraceCapture::ShaderWanted(shader, secondary)) {
@@ -2700,10 +2715,17 @@ bool TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::str
 			default: return true;
 		}
 	}
-	// A volume is pictured as its slices stacked top to bottom.
+	// A volume is pictured as its slices stacked top to bottom; with the capture on, so are the
+	// layers of an array.
 	const uint32_t slices     = backing.image_type == vk::ImageType::e3D ? backing.extent.depth : 1u;
-	const uint64_t texels     = uint64_t {backing.extent.width} * backing.extent.height * slices;
+	const uint32_t layers =
+	    capture && backing.image_type == vk::ImageType::e2D ? std::max(backing.layers, 1u) : 1u;
+	const uint64_t texels =
+	    uint64_t {backing.extent.width} * backing.extent.height * slices * layers;
 	if (slices > 1 && texels * texel > (64ull << 20u)) {
+		return true;
+	}
+	if (layers > 1 && texels * texel > (160ull << 20u)) {
 		return true;
 	}
 	const uint64_t depth_size = texels * texel;
@@ -2730,7 +2752,7 @@ bool TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::str
 	copies[0].bufferOffset     = download.offset;
 	copies[0].imageSubresource = {depth ? vk::ImageAspectFlagBits::eDepth
 	                                    : vk::ImageAspectFlagBits::eColor,
-	                              0, 0, 1};
+	                              0, 0, layers};
 	copies[0].imageExtent      = {backing.extent.width, backing.extent.height, slices};
 	copies[1]                  = copies[0];
 	copies[1].bufferOffset     = download.offset + stencil_offset;
@@ -2752,9 +2774,28 @@ bool TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::str
 	m_scheduler.DeferPriorityOperation(
 	    [download = std::move(download), label, frame, index = id.index,
 	     address = image.info.data.address, format = backing.format,
-	     width = backing.extent.width, height = backing.extent.height * slices, size, depth, picture,
-	     depth_size, stencil, stencil_offset, texels] {
+	     width = backing.extent.width, height = backing.extent.height * slices * layers, size, depth,
+	     picture, depth_size, stencil, stencil_offset, texels, layers = layers * slices] {
 		    download.buffer->Invalidate(download.offset, size);
+		    if (layers > 1) {
+			    // One short hash per layer (or volume slice), to tell which ones changed.
+			    const uint64_t layer_size = depth_size / layers;
+			    std::string    hashes;
+			    for (uint32_t layer = 0; layer < layers; layer++) {
+				    const uint8_t* bytes = download.mapped + layer * layer_size;
+				    uint64_t       hash  = 0xcbf29ce484222325ull;
+				    uint64_t       set   = 0;
+				    for (uint64_t i = 0; i + 8 <= layer_size; i += 8) {
+					    uint64_t word = 0;
+					    std::memcpy(&word, bytes + i, 8);
+					    hash = (hash ^ word) * 0x100000001b3ull;
+					    set += word != 0 ? 1 : 0;
+				    }
+				    hashes += fmt::format(" {}:{:08x}/{}", layer, static_cast<uint32_t>(hash >> 32u), set);
+			    }
+			    LOGF("TraceLayers %s frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 "%s\n", label.c_str(),
+			         frame, index, address, hashes.c_str());
+		    }
 		    if (!depth) {
 			    TextureTrace::LogStatistics(label, frame, index, address, format, width, height,
 			                                download.mapped, size);
