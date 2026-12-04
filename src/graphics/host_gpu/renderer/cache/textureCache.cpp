@@ -2321,6 +2321,18 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 	// A render target left from an earlier frame may sit over memory since reused for other data.
 	if (raw && (!image.usage.render_target || image.raw_sync_serial == image.gpu_write_serial ||
 	            m_texture_cache.m_gc_tick > image.tick_gpu_written + 1)) {
+		if (image.raw_sync_serial != image.gpu_write_serial) {
+			static std::atomic<uint32_t> reported {0};
+			if (reported.fetch_add(1, std::memory_order_relaxed) < 64) {
+				LOGF("Raw image sync skipped: id=%u read=0x%016" PRIx64 "+0x%" PRIx64
+				     " image size=0x%" PRIx64 " %s %ux%u mips=%u layers=%u rt=%d age=%" PRIu64 "\n",
+				     selected.index, vaddr, size, image.info.data.size,
+				     vk::to_string(image.info.pixel_format).c_str(), image.info.extent.width,
+				     image.info.extent.height, image.info.resources.levels,
+				     image.info.resources.layers, image.usage.render_target ? 1 : 0,
+				     m_texture_cache.m_gc_tick - image.tick_gpu_written);
+			}
+		}
 		return false;
 	}
 	if (!buffer.IsInBounds(image.info.data.address, 1)) {

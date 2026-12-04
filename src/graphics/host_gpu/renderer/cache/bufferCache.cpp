@@ -1441,6 +1441,16 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	                 !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
 	                 // Image uploads and copies obtain buffers under the texture cache lock.
 	                 !m_texture_cache.m_lock.HeldByCurrentThread();
+	if (!is_written && !is_texel_buffer && raw_image_sync && size >= RAW_IMAGE_READ_MIN && !raw &&
+	    m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
+	    !m_texture_cache.m_lock.HeldByCurrentThread()) {
+		static std::atomic<uint32_t> reported {0};
+		if (reported.load(std::memory_order_relaxed) < 32 && m_texture_cache.FindImageFromRange(vaddr, size)) {
+			reported.fetch_add(1, std::memory_order_relaxed);
+			LOGF("Raw image sync skipped: read=0x%016" PRIx64 "+0x%" PRIx64 " buffer range GPU-written\n",
+			     vaddr, size);
+		}
+	}
 	if (!is_written && (is_texel_buffer || raw)) {
 		const bool synchronized = SynchronizeBufferFromImage(buffer, vaddr, size, raw);
 		if (synchronized) {
