@@ -7,6 +7,7 @@
 #include <deque>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -47,6 +48,9 @@ public:
 	[[nodiscard]] bool TrySpeculate(uint64_t vaddr, uint64_t device_address, uint32_t value);
 	// A wait that read the word: whether it kept the value it had before the wait.
 	void Learn(uint64_t vaddr, bool unchanged);
+	// KYTY_SPEC_SRT=3: a guess found wrong after the fact. The word changes now and then, so every
+	// later guess risks another wrong frame: it is never guessed again.
+	void Ban(uint64_t vaddr);
 
 	[[nodiscard]] bool HasGuard() const { return !m_entries.empty(); }
 	// Outside rendering, before the work binds anything on the compute bind point.
@@ -85,6 +89,7 @@ private:
 	vk::PipelineLayout               m_pipeline_layout = nullptr;
 	vk::Pipeline                     m_pipeline        = nullptr;
 	std::unordered_map<uint64_t, Stat> m_stats;
+	std::unordered_set<uint64_t>     m_banned; // Kept when m_stats is cleared.
 	std::vector<Entry>               m_entries;
 	std::vector<uint64_t>            m_addresses;
 	std::deque<Pending>              m_pending;

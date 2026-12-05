@@ -864,7 +864,7 @@ void BufferCache::CheckSpeculatedWords() {
 				LOGF("TraceWalk stop addr=0x%" PRIx64 "\n", vaddr);
 			}
 			if (m_spec_guard != nullptr) {
-				m_spec_guard->Learn(vaddr, false);
+				m_spec_guard->Ban(vaddr);
 			}
 			LibKernel::Memory::ForgetSpeculatedWalkerWord(vaddr);
 		}

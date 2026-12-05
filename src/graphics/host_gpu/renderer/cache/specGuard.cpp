@@ -110,7 +110,7 @@ SpecGuard::~SpecGuard() {
 bool SpecGuard::TrySpeculate(uint64_t vaddr, uint64_t device_address, uint32_t value) {
 	auto& stat = m_stats[vaddr];
 	if (stat.stable < StableNeeded || m_scheduler.CurrentTick() < stat.banned_until ||
-	    m_entries.size() >= 4096) {
+	    m_entries.size() >= 4096 || m_banned.contains(vaddr)) {
 		return false;
 	}
 	m_speculated++;
@@ -128,6 +128,11 @@ void SpecGuard::Learn(uint64_t vaddr, bool unchanged) {
 	}
 	auto& stat  = m_stats[vaddr];
 	stat.stable = unchanged ? stat.stable + 1 : 0;
+}
+
+void SpecGuard::Ban(uint64_t vaddr) {
+	m_banned.insert(vaddr);
+	m_stats[vaddr].stable = 0;
 }
 
 void SpecGuard::EmitGuard(CommandBuffer& buffer, StreamBuffer& stream) {
