@@ -53,16 +53,27 @@
 			],
 			"shots_every": 1,
 			"shots_from": 70,
-			"shots_until": 76,
+			"shots_until": 75,
 			"measure_seconds": 5
 		},
 		{
-			"name": "ghost-cap",
+			"name": "street",
+			"env": {
+				"KYTY_OVERLAY_HIDDEN": "1"
+			},
+			"backup_saves": true,
+			"shots_every": 2,
+			"shots_from": 124,
+			"shots_until": 130,
+			"measure_seconds": 10
+		},
+		{
+			"name": "ghost-122",
 			"env": {
 				"KYTY_OVERLAY_HIDDEN": "1",
 				"KYTY_CAPTURE_BUDGET_MB": "4096",
 				"KYTY_CAPTURE_MAX": "4000",
-				"KYTY_TRACE_AT": "120,122,124"
+				"KYTY_TRACE_AT": "122"
 			},
 			"backup_saves": true,
 			"inputs": [
@@ -104,9 +115,61 @@
 				}
 			],
 			"shots_every": 1,
-			"shots_from": 119,
-			"shots_until": 125,
-			"measure_seconds": 90
+			"shots_from": 121,
+			"shots_until": 123,
+			"measure_seconds": 60
+		},
+		{
+			"name": "ghost-124",
+			"env": {
+				"KYTY_OVERLAY_HIDDEN": "1",
+				"KYTY_CAPTURE_BUDGET_MB": "4096",
+				"KYTY_CAPTURE_MAX": "4000",
+				"KYTY_TRACE_AT": "123.6"
+			},
+			"backup_saves": true,
+			"inputs": [
+				{
+					"at": 40,
+					"key": "Cross"
+				},
+				{
+					"at": 44,
+					"key": "Down"
+				},
+				{
+					"at": 46.5,
+					"key": "Down"
+				},
+				{
+					"at": 49,
+					"key": "Cross"
+				},
+				{
+					"at": 53,
+					"key": "Cross"
+				},
+				{
+					"at": 57,
+					"key": "Cross"
+				},
+				{
+					"at": 61,
+					"key": "Cross"
+				},
+				{
+					"at": 65,
+					"key": "Cross"
+				},
+				{
+					"at": 70,
+					"key": "Cross"
+				}
+			],
+			"shots_every": 1,
+			"shots_from": 122,
+			"shots_until": 124,
+			"measure_seconds": 60
 		}
 	]
 }
