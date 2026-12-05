@@ -226,8 +226,8 @@ jobs:
         run: |
           if not exist autotest-results mkdir autotest-results
           echo %HEAD_SHA% %GITHUB_RUN_ID%> autotest-results\commit.txt
-          rem Burst pictures (GBs; release assets stop at 2 GiB) stay on the test PC in autotest-bursts.
-          powershell -NoProfile -ExecutionPolicy Bypass -Command "if (Test-Path autotest-bursts) { Remove-Item autotest-bursts -Recurse -Force }; Get-ChildItem autotest-results -Recurse -Filter 'burst*.png' | ForEach-Object { $d = Join-Path 'autotest-bursts' $_.Directory.Name; New-Item -ItemType Directory -Force $d | Out-Null; Move-Item -LiteralPath $_.FullName -Destination $d }"
+          rem Burst pictures and trace captures (GBs; release assets stop at 2 GiB) stay on the test PC in autotest-bursts.
+          powershell -NoProfile -ExecutionPolicy Bypass -Command "if (Test-Path autotest-bursts) { Remove-Item autotest-bursts -Recurse -Force }; Get-ChildItem autotest-results -Recurse -Include 'burst*.png','capture.zip' | ForEach-Object { $d = Join-Path 'autotest-bursts' $_.Directory.Name; New-Item -ItemType Directory -Force $d | Out-Null; Move-Item -LiteralPath $_.FullName -Destination $d }"
           powershell -NoProfile -ExecutionPolicy Bypass -Command "Compress-Archive -Path autotest-results\* -DestinationPath autotest-results.zip -Force"
           set GH=gh
           where gh >nul 2>nul || set "GH=C:\Program Files\GitHub CLI\gh.exe"

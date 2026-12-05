@@ -8,76 +8,26 @@
 	},
 	"configs": [
 		{
-			"name": "walk-default-a",
-			"env": { "KYTY_OVERLAY_HIDDEN": "1" },
+			"name": "walk-trace-a",
+			"env": {
+				"KYTY_OVERLAY_HIDDEN": "1",
+				"KYTY_TRACE_DRAWS": "1",
+				"KYTY_TRACE_AT": "125,128,131,134,137,140,143,146,149,152,155,158,161,164,167"
+			},
 			"backup_saves": true,
 			"walk": true,
-			"bursts": [125, 140, 155],
-			"burst_count": 500,
-			"measure_seconds": 45
+			"measure_seconds": 50
 		},
 		{
-			"name": "walk-rawsync0-a",
-			"env": { "KYTY_OVERLAY_HIDDEN": "1", "KYTY_RAW_IMAGE_SYNC": "0" },
+			"name": "walk-trace-b",
+			"env": {
+				"KYTY_OVERLAY_HIDDEN": "1",
+				"KYTY_TRACE_DRAWS": "1",
+				"KYTY_TRACE_AT": "125,128,131,134,137,140,143,146,149,152,155,158,161,164,167"
+			},
 			"backup_saves": true,
 			"walk": true,
-			"bursts": [125, 140, 155],
-			"burst_count": 500,
-			"measure_seconds": 45
-		},
-		{
-			"name": "walk-pool0-a",
-			"env": { "KYTY_OVERLAY_HIDDEN": "1", "KYTY_IMAGE_POOL": "0" },
-			"backup_saves": true,
-			"walk": true,
-			"bursts": [125, 140, 155],
-			"burst_count": 500,
-			"measure_seconds": 45
-		},
-		{
-			"name": "walk-guestbar0-a",
-			"env": { "KYTY_OVERLAY_HIDDEN": "1", "KYTY_GUEST_BARRIERS": "0" },
-			"backup_saves": true,
-			"walk": true,
-			"bursts": [125, 140, 155],
-			"burst_count": 500,
-			"measure_seconds": 45
-		},
-		{
-			"name": "walk-default-b",
-			"env": { "KYTY_OVERLAY_HIDDEN": "1" },
-			"backup_saves": true,
-			"walk": true,
-			"bursts": [125, 140, 155],
-			"burst_count": 500,
-			"measure_seconds": 45
-		},
-		{
-			"name": "walk-rawsync0-b",
-			"env": { "KYTY_OVERLAY_HIDDEN": "1", "KYTY_RAW_IMAGE_SYNC": "0" },
-			"backup_saves": true,
-			"walk": true,
-			"bursts": [125, 140, 155],
-			"burst_count": 500,
-			"measure_seconds": 45
-		},
-		{
-			"name": "walk-pool0-b",
-			"env": { "KYTY_OVERLAY_HIDDEN": "1", "KYTY_IMAGE_POOL": "0" },
-			"backup_saves": true,
-			"walk": true,
-			"bursts": [125, 140, 155],
-			"burst_count": 500,
-			"measure_seconds": 45
-		},
-		{
-			"name": "walk-guestbar0-b",
-			"env": { "KYTY_OVERLAY_HIDDEN": "1", "KYTY_GUEST_BARRIERS": "0" },
-			"backup_saves": true,
-			"walk": true,
-			"bursts": [125, 140, 155],
-			"burst_count": 500,
-			"measure_seconds": 45
+			"measure_seconds": 50
 		}
 	]
 }
