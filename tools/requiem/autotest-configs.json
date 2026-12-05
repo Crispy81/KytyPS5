@@ -8,26 +8,58 @@
 	},
 	"configs": [
 		{
-			"name": "walk-trace-a",
-			"env": {
-				"KYTY_OVERLAY_HIDDEN": "1",
-				"KYTY_TRACE_DRAWS": "1",
-				"KYTY_TRACE_AT": "125,128,131,134,137,140,143,146,149,152,155,158,161,164,167"
-			},
+			"name": "walk-default",
+			"env": { "KYTY_OVERLAY_HIDDEN": "1" },
 			"backup_saves": true,
 			"walk": true,
-			"measure_seconds": 50
+			"bursts": [125, 140, 155],
+			"burst_count": 500,
+			"measure_seconds": 45
 		},
 		{
-			"name": "walk-trace-b",
-			"env": {
-				"KYTY_OVERLAY_HIDDEN": "1",
-				"KYTY_TRACE_DRAWS": "1",
-				"KYTY_TRACE_AT": "125,128,131,134,137,140,143,146,149,152,155,158,161,164,167"
-			},
+			"name": "walk-precise0",
+			"env": { "KYTY_OVERLAY_HIDDEN": "1", "KYTY_PRECISE_FAULTS": "0" },
 			"backup_saves": true,
 			"walk": true,
-			"measure_seconds": 50
+			"bursts": [125, 140, 155],
+			"burst_count": 500,
+			"measure_seconds": 45
+		},
+		{
+			"name": "walk-bar0",
+			"env": { "KYTY_OVERLAY_HIDDEN": "1", "KYTY_BAR_READBACK": "0" },
+			"backup_saves": true,
+			"walk": true,
+			"bursts": [125, 140, 155],
+			"burst_count": 500,
+			"measure_seconds": 45
+		},
+		{
+			"name": "walk-offthread0",
+			"env": { "KYTY_OVERLAY_HIDDEN": "1", "KYTY_OFFTHREAD_READBACK": "0" },
+			"backup_saves": true,
+			"walk": true,
+			"bursts": [125, 140, 155],
+			"burst_count": 500,
+			"measure_seconds": 45
+		},
+		{
+			"name": "walk-async0",
+			"env": { "KYTY_OVERLAY_HIDDEN": "1", "KYTY_ASYNC_PIPELINES": "0", "KYTY_ASYNC_SHADERS": "0" },
+			"backup_saves": true,
+			"walk": true,
+			"bursts": [125, 140, 155],
+			"burst_count": 500,
+			"measure_seconds": 45
+		},
+		{
+			"name": "walk-dccgate0",
+			"env": { "KYTY_OVERLAY_HIDDEN": "1", "KYTY_DCC_GATE": "0" },
+			"backup_saves": true,
+			"walk": true,
+			"bursts": [125, 140, 155],
+			"burst_count": 500,
+			"measure_seconds": 45
 		}
 	]
 }
