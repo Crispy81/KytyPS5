@@ -8,159 +8,42 @@
 	},
 	"configs": [
 		{
-			"name": "lobby",
+			"name": "street-burst",
 			"env": {
 				"KYTY_OVERLAY_HIDDEN": "1"
 			},
 			"backup_saves": true,
-			"inputs": [
-				{
-					"at": 40,
-					"key": "Cross"
-				},
-				{
-					"at": 44,
-					"key": "Down"
-				},
-				{
-					"at": 46.5,
-					"key": "Down"
-				},
-				{
-					"at": 49,
-					"key": "Cross"
-				},
-				{
-					"at": 53,
-					"key": "Cross"
-				},
-				{
-					"at": 57,
-					"key": "Cross"
-				},
-				{
-					"at": 61,
-					"key": "Cross"
-				},
-				{
-					"at": 65,
-					"key": "Cross"
-				},
-				{
-					"at": 70,
-					"key": "Cross"
-				}
+			"bursts": [
+				126
 			],
-			"shots_every": 1,
-			"shots_from": 70,
-			"shots_until": 75,
-			"measure_seconds": 5
+			"burst_count": 30,
+			"measure_seconds": 15
 		},
 		{
-			"name": "ghost-cap",
+			"name": "street-burst-barriers",
 			"env": {
 				"KYTY_OVERLAY_HIDDEN": "1",
-				"KYTY_CAPTURE_BUDGET_MB": "4096",
-				"KYTY_CAPTURE_MAX": "4000",
-				"KYTY_TRACE_AT": "122",
-				"KYTY_CAPTURE_EVERY": "1255-1310"
+				"KYTY_FULL_BARRIERS": "1"
 			},
 			"backup_saves": true,
-			"inputs": [
-				{
-					"at": 40,
-					"key": "Cross"
-				},
-				{
-					"at": 44,
-					"key": "Down"
-				},
-				{
-					"at": 46.5,
-					"key": "Down"
-				},
-				{
-					"at": 49,
-					"key": "Cross"
-				},
-				{
-					"at": 53,
-					"key": "Cross"
-				},
-				{
-					"at": 57,
-					"key": "Cross"
-				},
-				{
-					"at": 61,
-					"key": "Cross"
-				},
-				{
-					"at": 65,
-					"key": "Cross"
-				},
-				{
-					"at": 70,
-					"key": "Cross"
-				}
+			"bursts": [
+				126
 			],
-			"shots_every": 1,
-			"shots_from": 121,
-			"shots_until": 123,
-			"measure_seconds": 60
+			"burst_count": 30,
+			"measure_seconds": 15
 		},
 		{
-			"name": "ghost-cap2",
+			"name": "street-burst-nosync",
 			"env": {
 				"KYTY_OVERLAY_HIDDEN": "1",
-				"KYTY_CAPTURE_BUDGET_MB": "4096",
-				"KYTY_CAPTURE_MAX": "4000",
-				"KYTY_TRACE_AT": "121.6",
-				"KYTY_CAPTURE_EVERY": "1255-1310"
+				"KYTY_RAW_IMAGE_SYNC": "0"
 			},
 			"backup_saves": true,
-			"inputs": [
-				{
-					"at": 40,
-					"key": "Cross"
-				},
-				{
-					"at": 44,
-					"key": "Down"
-				},
-				{
-					"at": 46.5,
-					"key": "Down"
-				},
-				{
-					"at": 49,
-					"key": "Cross"
-				},
-				{
-					"at": 53,
-					"key": "Cross"
-				},
-				{
-					"at": 57,
-					"key": "Cross"
-				},
-				{
-					"at": 61,
-					"key": "Cross"
-				},
-				{
-					"at": 65,
-					"key": "Cross"
-				},
-				{
-					"at": 70,
-					"key": "Cross"
-				}
+			"bursts": [
+				126
 			],
-			"shots_every": 1,
-			"shots_from": 121,
-			"shots_until": 123,
-			"measure_seconds": 60
+			"burst_count": 30,
+			"measure_seconds": 15
 		}
 	]
 }
