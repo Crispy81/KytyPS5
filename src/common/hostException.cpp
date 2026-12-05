@@ -92,10 +92,19 @@ bool SetGuestSignalDispatchBlocked(bool blocked) {
 
 #endif
 
+static thread_local bool t_bypass_handler = false;
+
+void BypassHandlerOnThisThread() {
+	t_bypass_handler = true;
+}
+
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 
 static LONG WINAPI ExceptionFilter(PEXCEPTION_POINTERS exception) noexcept {
 	auto* exception_record = exception->ExceptionRecord;
+	if (t_bypass_handler) {
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
 
 	if (exception_record->ExceptionCode == 0x406D1388) {
 		// 0x406D1388 only names the thread for an attached debugger.
@@ -114,6 +123,10 @@ static LONG WINAPI ExceptionFilter(PEXCEPTION_POINTERS exception) noexcept {
 		info.access_violation_vaddr = exception_record->ExceptionInformation[1];
 	} else if (exception_record->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION) {
 		info.type = ExceptionType::IllegalInstruction;
+	} else if (exception_record->ExceptionCode == EXCEPTION_SINGLE_STEP) {
+		info.type = ExceptionType::SingleStep;
+		// The trap flag stays set in the saved context; the retried code must run normally.
+		exception->ContextRecord->EFlags &= ~DWORD {0x100};
 	} else {
 		return EXCEPTION_CONTINUE_SEARCH;
 	}
@@ -146,7 +159,19 @@ static LONG WINAPI ExceptionFilter(PEXCEPTION_POINTERS exception) noexcept {
 	return EXCEPTION_CONTINUE_SEARCH;
 }
 
+bool RequestSingleStep(void* native_context) {
+	if (native_context == nullptr) {
+		return false;
+	}
+	static_cast<CONTEXT*>(native_context)->EFlags |= 0x100;
+	return true;
+}
+
 #else
+
+bool RequestSingleStep(void* /*native_context*/) {
+	return false;
+}
 
 // x86-64 page-fault error code: bit 4 = instruction fetch, bit 1 = write, otherwise a read.
 static AccessViolationType DecodeAccess(const ucontext_t* context) {

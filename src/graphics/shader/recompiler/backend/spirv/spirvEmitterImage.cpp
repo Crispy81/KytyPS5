@@ -964,6 +964,11 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 				    ? AddressU32(ctx, mem, *address, dimension_info.coordinate_components) : 0u;
 				const auto texel = StoreTexel(ctx, selected, ctx.Arg(inst, 2),
 				    candidate.numeric_class == Prospero::TextureNumericClass::Uint);
+				if (state.nan_trace && state.program.stage == ShaderType::Compute &&
+				    candidate.numeric_class != Prospero::TextureNumericClass::Uint &&
+				    candidate.numeric_class != Prospero::TextureNumericClass::Sint) {
+					EmitNanTraceExport(state, ctx.half, texel, resource);
+				}
 				EmitStorageImageWrite(state, resource, mip_lod, coord, texel, array_index, sample);
 			});
 		});

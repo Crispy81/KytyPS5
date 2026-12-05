@@ -1,3 +1,8 @@
+#include "graphics/host_gpu/renderer/guestSync.h"
+#include "common/hostProfile.h"
+#include "common/threadSampler.h"
+#include "common/threadUsage.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 
 #include "common/assert.h"
@@ -304,6 +309,7 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		return;
 	}
 
+	WatchAddressLog("cp-write-data", dst, uint64_t {dw_num} * 4u, src[0]);
 	// Completion labels can be reused immediately; memcpy may write a destination twice.
 	auto* output = reinterpret_cast<volatile uint32_t*>(dst);
 	for (uint32_t i = 0; i < dw_num; i++) {
@@ -411,6 +417,8 @@ void GuestGpu::ThreadRun(void* data) {
 	auto* gpu = static_cast<GuestGpu*>(data);
 	EXIT_IF(gpu == nullptr);
 	KYTY_PROFILER_THREAD("Thread_Gpu");
+	Common::ThreadSampler::StartForCurrentThread("gpu");
+	Common::ThreadUsage::NameCurrentThread("kyty-gpu");
 	g_gpu_state = gpu;
 	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(); processor >= 0) {
 		Log::WriteToConsoleAndLog(fmt::format(
@@ -486,6 +494,7 @@ void GuestGpu::ThreadRun(void* data) {
 		}
 
 		const bool complete = [&] {
+			KYTY_HOST_SCOPE("gpu.process");
 			Common::DebugCounters::ScopedTimer busy(
 			    Common::DebugCounters::Counter::GpuThreadBusyNs);
 			return gpu->Process(submission);
@@ -517,13 +526,19 @@ bool GuestGpu::Process(Submission& submission) {
 	bool complete = true;
 
 	switch (submission.type) {
-		case SubmissionType::Commands:
+		case SubmissionType::Commands: {
+			// Per-queue split of gpu.process, to size a per-queue command processor thread.
+			static auto* const gfx_slot     = Common::HostProfile::Register("gpu.queue.gfx");
+			static auto* const compute_slot = Common::HostProfile::Register("gpu.queue.compute");
+			const Common::HostProfile::Scope queue_scope(submission.queue_id == 0 ? gfx_slot
+			                                                                      : compute_slot);
 			complete =
 			    cp.Process(submission.execution, submission.commands) == Pm4ProcessResult::Complete;
 			if (submission.execution.MadeProgress()) {
 				cp.BufferFlush();
 			}
 			break;
+		}
 		case SubmissionType::FlipPreparation:
 			cp.PrepareCpuFlip(submission.flip_request_id);
 			break;
@@ -580,6 +595,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if (g_gpu_state != nullptr) {
 			g_gpu_state->ProcessCommands();
 		}
+		m_renderer.GetBufferCache().ReleaseZeroCopyWrites();
 		auto& cursor = execution.m_buffer_stack.back();
 		if (cursor.offset_dw == cursor.commands.size()) {
 			execution.m_buffer_stack.pop_back();
@@ -820,9 +836,11 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	                     stride_in_bytes < (indexed ? sizeof(vk::DrawIndexedIndirectCommand)
 	                                                : sizeof(vk::DrawIndirectCommand)));
 
-	const auto draw_count = count_addr == nullptr
-	                            ? max_count_or_count
-	                            : std::min(uint32_t {*count_addr}, max_count_or_count);
+	uint32_t draw_count = max_count_or_count;
+	if (count_addr != nullptr) {
+		KYTY_HOST_SCOPE("mdi.read-count");
+		draw_count = std::min(uint32_t {*count_addr}, max_count_or_count);
+	}
 	if (draw_count == 0) {
 		return;
 	}
@@ -837,6 +855,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	// from the index VGPRs and copies them only to the user SGPRs the packet patches.
 	DrawIndirectArgs records {args_addr, draw_count, stride_in_bytes};
 	if (IndirectDrawOffsets(registers, records.offsets)) {
+		KYTY_HOST_SCOPE("mdi.gpu-path");
 		if (!indexed && executor.DrawAuto(CurrentBuffer(), {.indirect = records})) {
 			return;
 		}
@@ -849,6 +868,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 		}
 	}
 
+	KYTY_HOST_SCOPE("mdi.cpu-expand");
 	const uint32_t max_indices = m_index_buffer_size != 0 ? m_index_buffer_size : UINT32_MAX;
 	for (uint32_t i = 0; i < draw_count; i++) {
 		const auto addr = args_addr + static_cast<uint64_t>(i) * stride_in_bytes;
@@ -1014,7 +1034,7 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 		// CsPartialFlush, GsPartialFlush, PsPartialFlush.
 		case 0x00000007:
 		case 0x0000000f:
-		case 0x00000010: break;
+		case 0x00000010: RequestGuestBarrier(); break;
 		// CbDbDataWritebackInvalidate, CbDataWritebackInvalidate, DbDataWritebackInvalidate,
 		// DbMetadataWritebackInvalidate, CbMetadataWritebackInvalidate.
 		case 0x00000016:
@@ -1026,6 +1046,7 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 				EXIT("unknown event type: 0x%08" PRIx32 ", 0x%08" PRIx32 "\n", event_type,
 				     event_index);
 			}
+			RequestGuestBarrier();
 			break;
 		case 0x0000000d:
 		case 0x0000000e:
@@ -1080,6 +1101,8 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 		LOGF("CommandProcessor::Flip()\n");
 	}
 	m_renderer.GetOcclusionQueries().Publish();
+	// The flip ends the frame in GPU order; the suspend point can fall a little before or after.
+	FrameDiffBoundary();
 
 	auto& command = CurrentBuffer();
 	auto  request = Sync::PrepareVideoOutFlip(command, handle, index, flip_mode, flip_arg);
@@ -1089,6 +1112,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 }
 
 void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
+	FrameDiffBoundary();
 	auto& command = CurrentBuffer();
 	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
 	GetScheduler().DeferPriorityOperation(

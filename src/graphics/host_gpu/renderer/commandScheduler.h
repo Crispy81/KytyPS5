@@ -7,6 +7,10 @@
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
 
+#include <string_view>
+#include <tuple>
+#include <map>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <queue>
@@ -14,6 +18,13 @@
 #include <vector>
 
 namespace Libs::Graphics {
+
+// KYTY_FRAME_DIFF: called at every frame boundary on the GPU thread.
+void FrameDiffBoundary();
+// KYTY_FRAME_DIFF: true inside the logging window; the number FrameDiff lines give the frame now
+// being recorded.
+[[nodiscard]] bool     FrameDiffActive();
+[[nodiscard]] uint64_t FrameDiffFrame();
 
 class CommandScheduler {
 public:
@@ -29,6 +40,8 @@ public:
 	CommandBuffer& BeginCommand();
 	uint64_t       Submit(SubmitInfo submit = {});
 	// CPU-side breadcrumbs, tagged with the command buffer's submission tick.
+	// Charges the GPU time from here to the next mark to `kind` (KYTY_GPU_PROFILE=1).
+	void ProfileMark(const char* kind, uint64_t shader = 0, uint64_t secondary = 0);
 	void TraceGpuWork(const char* kind, uint64_t shader, uint64_t secondary,
 	                  uint64_t a, uint64_t b, uint64_t c);
 	// Deferred callbacks can observe an externally owned drain, but cannot initiate shutdown:
@@ -107,6 +120,45 @@ private:
 	std::condition_variable      m_operation_available;
 	std::vector<GpuTraceEntry>    m_gpu_trace = std::vector<GpuTraceEntry>(GpuTraceCapacity);
 	uint64_t                     m_gpu_trace_count = 0;
+	// GPU busy time from per-command-buffer timestamps, logged every five seconds.
+	static constexpr uint32_t    GpuTimeSlots = 1024;
+	void                         GpuTimeBegin();
+	void                         GpuTimeEnd(uint64_t tick);
+	void                         GpuTimeCollect();
+	// KYTY_GPU_PROFILE=1: a bottom-of-pipe timestamp at each mark charges the GPU time since the
+	// previous mark to the previous mark's label.
+	struct ProfileLabel {
+		const char* kind      = nullptr;
+		uint64_t    shader    = 0;
+		uint64_t    secondary = 0;
+	};
+	struct ProfileBlock {
+		uint64_t                  tick = 0;
+		uint32_t                  used = 0;
+		std::vector<ProfileLabel> labels;
+	};
+	static constexpr uint32_t ProfileBlocks      = 64;
+	static constexpr uint32_t ProfileBlockQueries = 4096;
+	void                      ProfileBegin();
+	void                      ProfileEnd();
+	void                      ProfileSubmitted(uint64_t tick);
+	void                      ProfileCollect(uint64_t known);
+	vk::QueryPool             m_profile_pool    = nullptr;
+	int32_t                   m_profile_current = -1;
+	uint32_t                  m_profile_next    = 0;
+	std::vector<ProfileBlock> m_profile_blocks;
+	struct ProfileTotal {
+		uint64_t ns    = 0;
+		uint64_t count = 0;
+	};
+	std::map<std::tuple<std::string_view, uint64_t, uint64_t>, ProfileTotal> m_profile_totals;
+	std::chrono::steady_clock::time_point m_profile_start = std::chrono::steady_clock::now();
+	vk::QueryPool                m_gpu_time_pool = nullptr;
+	uint32_t                     m_gpu_time_slot = 0;
+	std::vector<uint64_t>        m_gpu_time_ticks = std::vector<uint64_t>(GpuTimeSlots, 0);
+	uint64_t                     m_gpu_time_busy_ns = 0;
+	uint64_t                     m_gpu_time_buffers = 0;
+	std::chrono::steady_clock::time_point m_gpu_time_start = std::chrono::steady_clock::now();
 	std::jthread                 m_priority_thread;
 	uint64_t                     m_priority_active_tick = 0; // 0 while none runs
 	OperationState               m_operation_state      = OperationState::Open;

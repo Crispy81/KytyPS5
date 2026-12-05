@@ -145,8 +145,11 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 	std::vector<uint32_t> flat;
 	const bool walked = IR::WalkSrt(source.call_targets, runtime, flat, &reads);
 	const auto read_code = [&](uint64_t address, std::span<uint32_t> words) {
-		if (runtime.read_specialization_memory == nullptr ||
-		    !runtime.read_specialization_memory(runtime.userdata, address, words)) return false;
+		const bool read = (runtime.read_code_memory != nullptr &&
+		                   runtime.read_code_memory(runtime.userdata, address, words)) ||
+		                  (runtime.read_specialization_memory != nullptr &&
+		                   runtime.read_specialization_memory(runtime.userdata, address, words));
+		if (!read) return false;
 		reads.emplace_back(address, words.size_bytes());
 		return true;
 	};

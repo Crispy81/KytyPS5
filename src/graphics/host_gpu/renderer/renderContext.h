@@ -19,8 +19,10 @@
 #include "graphics/host_gpu/renderer/resolveCache.h"
 #include "kernel/eventQueue.h"
 
+#include <array>
 #include <memory>
 #include <shared_mutex>
+#include <utility>
 #include <vector>
 
 namespace Libs::VideoOut {
@@ -57,13 +59,18 @@ public:
 	OcclusionQueries&   GetOcclusionQueries() { return m_occlusion_queries; }
 	RayTracing*         GetRayTracing() { return m_ray_tracing.get(); } // With ray queries only.
 
-	[[nodiscard]] bool HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept;
+	[[nodiscard]] bool HandleFault(PageFaultAccess access, uint64_t fault_vaddr,
+	                               void* native_context = nullptr) noexcept;
+	// Completes a precise access the calling thread's fault opened. False when none is open.
+	[[nodiscard]] bool HandleStep() noexcept;
 	[[nodiscard]] bool InvalidateMemory(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
 	void               MapMemory(uint64_t vaddr, uint64_t size);
 	void               UnmapMemory(uint64_t vaddr, uint64_t size);
 	void               PrepareBda();
 	void               RunGarbageCollector();
+	void               ReportNanTrace();
+	void               ReportExportWatch();
 
 	void AddInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id);
 	void DeleteInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id);
@@ -98,6 +105,14 @@ private:
 	bool                      m_fault_process_pending = false;
 
 	std::unique_ptr<RayTracing> m_ray_tracing;
+	// NaN trace (diagnostics): device-address buffer the instrumented shaders write, per target.
+	std::unique_ptr<Buffer>                      m_nan_trace_buffer;
+	std::array<uint64_t, 8>                      m_nan_trace_targets {};
+	std::array<std::pair<uint32_t, uint32_t>, 8> m_nan_trace_reported {};
+	uint32_t                                     m_nan_trace_count = 0;
+	std::unique_ptr<Buffer>                      m_export_watch_buffer;
+	std::vector<uint32_t>                        m_export_watch_reported;
+	uint32_t                                     m_export_watch_tick = 0;
 
 	Common::Mutex                        m_interrupt_mutex;
 	std::vector<InterruptEqRegistration> m_interrupt_eqs;

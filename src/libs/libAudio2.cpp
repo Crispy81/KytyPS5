@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <span>
 #include <utility>
 #include <vector>
@@ -158,6 +159,8 @@ static AudioOut2UserHandle  g_audioout2_next_user = 1;
 static constexpr uint32_t AUDIOOUT2_CHANNEL_PORTS_MAX = 32;
 static constexpr uint32_t AUDIOOUT2_OBJECT_PORTS_MAX  = 512;
 static constexpr uint32_t AUDIOOUT2_PORT_SLOT_BITS    = 10;
+// More latched grains than any queue depth means the guest stopped pushing; keep the newest.
+static constexpr size_t   AUDIOOUT2_LATCHED_GRAINS_MAX = 16;
 static constexpr uint32_t AUDIOOUT2_CONTEXT_SLOT_BITS = 4;
 
 struct AudioOut2PortStateEntry {
@@ -175,6 +178,8 @@ struct AudioOut2PortStateEntry {
 	SpatialAttributes      spatial;
 	bool                   attributes_locked = false;
 	std::vector<uint8_t>   pcm_data;
+	// PCM each Advance latched for its grain, oldest first, until a push plays it.
+	std::deque<std::vector<uint8_t>> latched_pcm;
 };
 
 struct AudioOut2ContextState {
@@ -373,7 +378,11 @@ static size_t audioout2_pcm_size(const AudioOut2PortStateEntry& state) {
 
 static bool audioout2_context_has_queueable_device(const AudioOut2ContextState& context) {
 	for (const auto& state: context.ports) {
-		if (state.used && !state.pcm_data.empty()) {
+		const bool has_pcm =
+		    !state.pcm_data.empty() ||
+		    std::any_of(state.latched_pcm.begin(), state.latched_pcm.end(),
+		                [](const std::vector<uint8_t>& pcm) { return !pcm.empty(); });
+		if (state.used && has_pcm) {
 			const int handle = audioout2_port_type_is_object(state.port_type)
 			                       ? context.renderer->OutputHandle()
 			                       : state.audio_handle;
@@ -386,44 +395,63 @@ static bool audioout2_context_has_queueable_device(const AudioOut2ContextState& 
 }
 
 static int audioout2_queue_context_audio(AudioOut2ContextHandle ctx, AudioOut2Submission& out,
-                                         bool blocking) {
+                                         bool blocking, uint32_t grains) {
 	Common::LockGuard submit_lock(out.mutex);
-	g_audioout2_state_mutex.Lock();
-	auto* context = audioout2_find_context_locked(ctx);
-	if (context == nullptr) {
-		g_audioout2_state_mutex.Unlock();
-		return OK;
-	}
-	auto* renderer = context->renderer.get(); // Context destruction waits for this submission.
-	out.objects.resize(context->ports.size() - context->max_ports);
-	std::array<AudioInternal::OutputParam, AUDIOOUT2_CHANNEL_PORTS_MAX + 1> params;
-	uint32_t                                                                count = 0;
-	// A port's PCM covers one grain: the push consumes it, so a port the game stops feeding
-	// falls silent.
-	for (size_t i = 0; i < context->ports.size(); ++i) {
-		auto& state = context->ports[i];
-		if (i >= context->max_ports) {
-			auto& object      = out.objects[i - context->max_ports];
-			object.attributes = state.spatial;
-			object.gain       = state.gains[0];
-			object.is_float   = state.audio_format == AudioInternal::Format::FloatMono;
-			object.pcm.swap(state.pcm_data);
-		} else if (state.audio_handle > 0 && !state.pcm_data.empty()) {
-			const auto j = count++;
-			out.pcm[j].swap(state.pcm_data);
-			out.gains[j] = state.gains;
-			params[j]    = {state.audio_handle, out.pcm[j].data(), out.gains[j].data()};
+	for (uint32_t grain = 0; grain < std::max(grains, 1u); ++grain) {
+		g_audioout2_state_mutex.Lock();
+		auto* context = audioout2_find_context_locked(ctx);
+		if (context == nullptr) {
+			g_audioout2_state_mutex.Unlock();
+			return OK;
 		}
-		state.pcm_data.clear();
-	}
-	g_audioout2_state_mutex.Unlock();
-	if (renderer) {
-		if (!renderer->Render(out.objects, out.object_mix)) return AUDIO_OUT2_ERROR_OUT_OF_RESOURCE;
-		if (!out.object_mix.empty())
-			params[count++] = {renderer->OutputHandle(), out.object_mix.data()};
-	}
-	if (count) {
-		(void)AudioInternal::AudioOutOutputs(params.data(), count, blocking);
+		auto* renderer = context->renderer.get(); // Context destruction waits for this submission.
+		out.objects.resize(context->ports.size() - context->max_ports);
+		std::array<AudioInternal::OutputParam, AUDIOOUT2_CHANNEL_PORTS_MAX + 1> params;
+		uint32_t                                                                count = 0;
+		// A port's PCM covers one grain: the push consumes it, so a port the game stops feeding
+		// falls silent. Each grain plays the PCM its advance latched; a grain latched without
+		// PCM plays the PCM set after that advance.
+		for (size_t i = 0; i < context->ports.size(); ++i) {
+			auto& state = context->ports[i];
+			if (i >= context->max_ports) {
+				auto& object = out.objects[i - context->max_ports];
+				object.pcm.clear();
+				if (grain == 0) {
+					object.attributes = state.spatial;
+					object.gain       = state.gains[0];
+					object.is_float   = state.audio_format == AudioInternal::Format::FloatMono;
+					object.pcm.swap(state.pcm_data);
+					state.pcm_data.clear();
+				}
+				continue;
+			}
+			std::vector<uint8_t> pcm;
+			if (!state.latched_pcm.empty()) {
+				pcm = std::move(state.latched_pcm.front());
+				state.latched_pcm.pop_front();
+			}
+			if (pcm.empty()) {
+				pcm = std::exchange(state.pcm_data, {});
+			}
+			if (state.audio_handle > 0 && !pcm.empty()) {
+				const auto j = count++;
+				out.pcm[j]   = std::move(pcm);
+				out.gains[j] = state.gains;
+				params[j]    = {state.audio_handle, out.pcm[j].data(), out.gains[j].data()};
+			}
+		}
+		g_audioout2_state_mutex.Unlock();
+		if (renderer && grain == 0) {
+			if (!renderer->Render(out.objects, out.object_mix)) {
+				return AUDIO_OUT2_ERROR_OUT_OF_RESOURCE;
+			}
+			if (!out.object_mix.empty()) {
+				params[count++] = {renderer->OutputHandle(), out.object_mix.data()};
+			}
+		}
+		if (count) {
+			(void)AudioInternal::AudioOutOutputs(params.data(), count, blocking);
+		}
 	}
 	return OK;
 }
@@ -574,6 +602,18 @@ int KYTY_SYSV_ABI AudioOut2ContextAdvance(AudioOut2ContextHandle ctx) {
 		return AUDIO_OUT2_ERROR_NOT_READY;
 	}
 	state->reserved++;
+	// PS5: an advance latches each channel port's current PCM for the reserved grain. A guest
+	// may set the next grain's PCM before it pushes, which must not replace the latched one.
+	for (size_t i = 0; i < state->max_ports && i < state->ports.size(); ++i) {
+		auto& port = state->ports[i];
+		if (!port.used) {
+			continue;
+		}
+		if (port.latched_pcm.size() >= AUDIOOUT2_LATCHED_GRAINS_MAX) {
+			port.latched_pcm.pop_front();
+		}
+		port.latched_pcm.push_back(std::exchange(port.pcm_data, {}));
+	}
 	for (auto& port: state->ports) {
 		port.attributes_locked = false;
 	}
@@ -604,7 +644,7 @@ int KYTY_SYSV_ABI AudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t bloc
 	const auto sleep_micros = audioout2_grain_micros(state->num_grains);
 	g_audioout2_state_mutex.Unlock();
 	if (reserved != 0) {
-		const int result = audioout2_queue_context_audio(ctx, submission, blocking != 0);
+		const int result = audioout2_queue_context_audio(ctx, submission, blocking != 0, reserved);
 		if (result != OK) return result;
 	}
 

@@ -44,6 +44,16 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	    workgroup != nullptr && program.wave_size == 64u && workgroup->host_subgroup_size == 32u
 	        ? 2u
 	        : 1u;
+	// The guest wave behind a partial workgroup still has its last lanes: EXEC can turn them on,
+	// and DPP, readlane and permutes read them. The host runs them too, starting inactive.
+	if (workgroup != nullptr && program.stage == ShaderType::Compute && state.lane_count == 1 &&
+	    !program.info.compute_derivatives && program.wave_size != 0u) {
+		const auto threads = ShaderWorkgroupThreads(*workgroup);
+		if (threads % program.wave_size != 0u) {
+			state.padded_threads = (threads + program.wave_size - 1u) / program.wave_size *
+			                       program.wave_size;
+		}
+	}
 	DefineModule(state);
 	EmitProgram(state);
 	state.builder.AddEntryPoint(ExecutionModelForStage(state.program.stage), state.main_func,

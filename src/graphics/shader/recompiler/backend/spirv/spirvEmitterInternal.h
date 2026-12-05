@@ -113,6 +113,8 @@ struct EmitterState {
 
 	uint32_t                                         lane_count              = 1;
 	uint32_t                                         lane_half               = 0;
+	// A compute workgroup that ends mid-wave runs this many host invocations (0: as declared).
+	uint32_t                                         padded_threads          = 0;
 	std::array<BufferDefinition, 4>                  storage_buffers {};
 	std::vector<uint32_t>                           memory_byte_offsets;
 	std::vector<uint32_t>                           memory_byte_sizes;
@@ -144,6 +146,16 @@ struct EmitterState {
 	uint32_t                   sampler_pointer_type                  = 0;
 	uint32_t                   main_func                             = 0;
 	uint32_t                   mesh_guest_func                       = 0;
+	// NaN trace (diagnostics): per-lane first origin index and its operand/result bits.
+	bool                                          nan_trace          = false;
+	uint64_t                                      nan_trace_address  = 0;
+	uint32_t                                      nan_trace_capacity = 0;
+	uint32_t                                      nan_first_variable = 0;
+	uint32_t                                      nan_last_variable  = 0;
+	uint32_t                                      inf_last_variable  = 0;
+	uint32_t                                      big_last_variable  = 0;
+	std::array<uint32_t, 4>                       nan_sample_variables {};
+	std::unordered_map<const IR::Inst*, uint32_t> nan_trace_index;
 	uint32_t                   mesh_allocation                       = 0;
 	std::array<uint32_t, 2>    mesh_primitive_data                   {};
 	uint32_t                   mesh_primitive_id                     = 0;
@@ -253,6 +265,21 @@ inline uint32_t Select(EmitterState& state, uint32_t type, uint32_t condition, u
 	state.builder.AddFunction(spv::OpSelect, type, result, condition, true_value, false_value);
 	return result;
 }
+
+struct ValueEmitContext;
+// NaN trace (diagnostics). Selected: the shader is a trace target (it needs device addresses).
+[[nodiscard]] bool NanTraceSelected(const EmitterState& state);
+void               DefineNanTrace(EmitterState& state);
+void               EmitNanTraceBegin(EmitterState& state);
+// Branch-free, so it is valid anywhere: reports each lane's first NaN-creating instruction.
+void               EmitNanTraceReport(EmitterState& state);
+// Branch-free: counts a NaN in an exported colour against the lane's origins.
+[[nodiscard]] bool ExportWatchSelected(const EmitterState& state);
+void               EmitExportWatch(EmitterState& state, uint32_t value, uint32_t target);
+void               EmitNanTraceExport(EmitterState& state, uint32_t half, uint32_t value,
+                                      uint32_t target);
+// Records whether this float instruction created a NaN.
+void               EmitNanTrace(ValueEmitContext& ctx, const IR::Inst& inst);
 
 struct ValueEmitContext {
 	explicit ValueEmitContext(EmitterState& state_): state(state_) {}

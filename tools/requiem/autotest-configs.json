@@ -1,0 +1,29 @@
+{
+	"timing": {
+		"menu_start_seconds": 20,
+		"menu_tap_interval_seconds": 3,
+		"menu_end_seconds": 75,
+		"settle_until_seconds": 120,
+		"measure_seconds": 60
+	},
+	"configs": [
+		{
+			"name": "walk-diff-a",
+			"env": { "KYTY_OVERLAY_HIDDEN": "1", "KYTY_FRAME_DIFF": "122-162" },
+			"backup_saves": true,
+			"walk": true,
+			"bursts": [125, 140, 155],
+			"burst_count": 500,
+			"measure_seconds": 45
+		},
+		{
+			"name": "walk-diff-b",
+			"env": { "KYTY_OVERLAY_HIDDEN": "1", "KYTY_FRAME_DIFF": "122-162" },
+			"backup_saves": true,
+			"walk": true,
+			"bursts": [125, 140, 155],
+			"burst_count": 500,
+			"measure_seconds": 45
+		}
+	]
+}

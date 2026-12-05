@@ -8,6 +8,10 @@
 #include "graphics/shader/shaderBindings.h"
 
 #include <algorithm>
+#include <atomic>
+#include <string>
+#include <unordered_map>
+#include <mutex>
 #include <array>
 #include <bit>
 #include <cstdio>
@@ -30,9 +34,14 @@ namespace {
 
 constexpr uint64_t AddressMask            = 0x0000ffffffffffffull;
 
+std::atomic<void (*)(std::string_view)> g_specialization_failure_sink {nullptr};
+
 bool SpecializationFail(std::string_view message) {
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
 	             static_cast<int>(message.size()), message.data());
+	if (const auto sink = g_specialization_failure_sink.load(std::memory_order_relaxed)) {
+		sink(message);
+	}
 	return false;
 }
 
@@ -1633,7 +1642,7 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
 	for (auto& keys: program.selector_keys) keys.resolved = false;
-	if (!program.resource_tracking_complete) return false;
+	if (!program.resource_tracking_complete) return SpecializationFail("resource tracking incomplete");
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
 		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;
 	};
@@ -1655,7 +1664,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			    !uses_workgroup_count(program.descriptor_sources[source])) continue;
 			if ((runtime.indirect_args_address & 3u) != 0u ||
 			    !ReadTable(runtime.indirect_args_address, sizeof(workgroup_counts), 0u,
-			               observed, workgroup_counts)) return false;
+			               observed, workgroup_counts)) return SpecializationFail("indirect dispatch arguments unreadable");
 			observed.workgroup_counts = workgroup_counts;
 			break;
 		}
@@ -1680,7 +1689,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	}
 	const auto evaluate = [&](uint32_t source, DescriptorValue& value) {
 		if (source >= program.descriptor_sources.size()) {
-			return false;
+			return SpecializationFail(fmt::format("descriptor source {} out of range", source));
 		}
 		if (WalkedActive(program, source)) {
 			return WalkedDescriptor(program, source, value) ||
@@ -1701,11 +1710,11 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	for (uint32_t i = 0; i < snapshot.buffers.size(); ++i) {
 		const auto base_index =
 		    i < program.info.buffers.size() ? i : specialization.buffers[i].indirect_root;
-		if (base_index >= program.info.buffers.size()) return false;
+		if (base_index >= program.info.buffers.size()) return SpecializationFail("buffer index out of range");
 		const auto& base = program.info.buffers[base_index];
 		if (i < program.info.buffers.size()) {
 			const auto* source = Source(program, base.source);
-			if (source == nullptr) return false;
+			if (source == nullptr) return SpecializationFail("buffer source missing");
 			if (source->indirect_descriptor.has_value()) {
 				snapshot.buffers[i] = {.dword_count = 4u};
 				if (WalkedActive(program, base.source)) {
@@ -1773,7 +1782,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		};
 		const auto* source = Source(program, image.source);
 		if (source == nullptr) {
-			return false;
+			return SpecializationFail("image source missing");
 		}
 		if (source->indirect_descriptor.has_value()) {
 			snapshot.images[i] = {.dword_count = 8u};
@@ -1812,11 +1821,11 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	for (uint32_t i = 0; i < snapshot.samplers.size(); ++i) {
 		const auto base_index =
 		    i < program.info.samplers.size() ? i : specialization.samplers[i].indirect_root;
-		if (base_index >= program.info.samplers.size()) return false;
+		if (base_index >= program.info.samplers.size()) return SpecializationFail("sampler index out of range");
 		if (i < program.info.samplers.size()) {
 			auto source = program.info.samplers[i].source;
 			const auto* descriptor = Source(program, source);
-			if (descriptor == nullptr) return false;
+			if (descriptor == nullptr) return SpecializationFail("sampler descriptor missing");
 			const auto* indirect = descriptor->indirect_descriptor ? &*descriptor->indirect_descriptor : nullptr;
 			if (indirect != nullptr && indirect->sources.empty()) {
 				snapshot.samplers[i] = {.dword_count = 4u};
@@ -2210,6 +2219,10 @@ bool LoadResourcePlan(std::span<const uint8_t> bytes, ResourcePlan& plan) {
 	Reader reader {bytes};
 	IoPlan(reader, plan);
 	return reader.ok && reader.bytes.empty() && DerivePlanState(plan);
+}
+
+void SetSpecializationFailureSink(void (*sink)(std::string_view message)) {
+	g_specialization_failure_sink.store(sink, std::memory_order_relaxed);
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

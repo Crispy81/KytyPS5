@@ -135,8 +135,19 @@ public:
 		}
 	}
 
+	// KYTY_HELD_FILTER=1: registrations and unregistrations, so heaps retry only the held
+	// elements whose address one of them overlaps.
+	void HeapExtentChanged() const {
+		if (heap_extent_log) {
+			std::scoped_lock lock {heap_mutex};
+			heap_extents.push_back(info.data);
+		}
+	}
+
 	static inline std::mutex              heap_mutex; // After TextureCache::m_lock.
 	static inline std::vector<HeapChange> heap_changes;
+	static inline std::vector<GuestRange> heap_extents;
+	static inline bool                    heap_extent_log = false; // Set once at heap creation.
 	static inline std::atomic<uint64_t>   serials {0};
 
 	// Unique per image, unlike ImageId: freed slots are reused.
@@ -156,6 +167,12 @@ public:
 	ImageSubresourceRange stencil_subresources;
 	uint64_t         tick_accessed_last = 0;
 	size_t           lru_id             = 0;
+	// Counts GPU write bindings; a raw buffer read already given the image's data at this count
+	// skips the download.
+	uint64_t         gpu_write_serial = 1;
+	uint64_t         raw_sync_serial  = 0;
+	// The garbage-collector frame of the last GPU write binding.
+	uint64_t         tick_gpu_written = 0;
 	// Resident image heap elements that select this image.
 	std::atomic<uint32_t> heap_refs {0};
 

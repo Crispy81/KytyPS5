@@ -7,6 +7,7 @@
 #include "graphics/shader/recompiler/ir/ResourceSnapshot.h"
 #include "graphics/shader/shaderBindings.h"
 
+#include <algorithm>
 #include <array>
 #include <span>
 #include <string>
@@ -207,6 +208,12 @@ struct ShaderPixelInputInfo {
 	uint8_t                                        target_sint_mask             = 0;
 	// CB round mode per converted export: zero adds half an LSB, one truncates.
 	uint8_t                                        target_round_mode            = 0;
+	// Exports to unsigned 10/11-bit float targets (B10G11R11), clamped to [0, max finite] as the
+	// CB clamps them on hardware (BLEND_CLAMP, or no blending): NaN and negatives become zero.
+	uint8_t                                        target_ufloat_clamp_mask     = 0;
+	// Unblended exports to UNorm targets whose CB ROUND_MODE truncates: the guest buffer format
+	// of each such export (kInvalid for none). Vulkan rounds UNorm conversions to nearest.
+	std::array<Prospero::BufferFormat, 8>          target_truncate_format       = {};
 	uint32_t                                       scratch_size_dwords          = 0;
 	// EXTRA_LDS_SIZE: LDS reserved beyond the interpolants (VGPR spills to LDS).
 	uint32_t                                       lds_size_dwords              = 0;
@@ -246,6 +253,11 @@ inline const ShaderWorkgroupInputInfo* ShaderWorkgroupInput(ShaderType          
 		case ShaderType::Mesh: return &input.vertex->mesh;
 		default: return nullptr;
 	}
+}
+
+inline uint32_t ShaderWorkgroupThreads(const ShaderWorkgroupInputInfo& workgroup) {
+	return std::max(workgroup.threads_num[0], 1u) * std::max(workgroup.threads_num[1], 1u) *
+	       std::max(workgroup.threads_num[2], 1u);
 }
 
 uint32_t ShaderPixelParameterMappedLocation(const ShaderPixelInputInfo& info, uint32_t input);

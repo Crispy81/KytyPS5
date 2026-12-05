@@ -8,14 +8,79 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdlib>
+#include <cstring>
 #include <cstdio>
 #include <filesystem>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <magic_enum.hpp>
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#include <windows.h> // IWYU pragma: keep
+#endif
+
 using namespace Common;
 using namespace Emulator;
+
+// Performance switches measured fastest on Resident Evil Requiem (docs/requiem-handoff.md) are
+// on for that game (PPSA31246 on the command line, or KYTY_REQUIEM_DEFAULTS=1) unless the
+// environment already sets them; setting one to 0 turns it off. Other games keep Kyty's normal
+// behaviour: speculation in particular can give them wrong frames. This runs before other static
+// initializers, some of which read these switches.
+#if defined(_MSC_VER)
+#pragma warning(disable : 4073)
+#pragma init_seg(lib)
+#endif
+namespace {
+struct DefaultSwitches {
+	static bool ForRequiem() {
+		if (const char* forced = std::getenv("KYTY_REQUIEM_DEFAULTS"); forced != nullptr) {
+			return *forced != '\0' && *forced != '0';
+		}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		const char* command_line = GetCommandLineA();
+		return command_line != nullptr && std::strstr(command_line, "PPSA31246") != nullptr;
+#else
+		std::FILE* file = std::fopen("/proc/self/cmdline", "rb");
+		if (file == nullptr) return false;
+		char buffer[8192] {};
+		const auto size = std::fread(buffer, 1, sizeof(buffer) - 1, file);
+		std::fclose(file);
+		return std::search(buffer, buffer + size, "PPSA31246", "PPSA31246" + 9) != buffer + size;
+#endif
+	}
+	DefaultSwitches() {
+		if (!ForRequiem()) {
+			return;
+		}
+		constexpr std::pair<const char*, const char*> defaults[] = {
+		    {"KYTY_PRECISE_FAULTS", "1"}, {"KYTY_GUEST_BARRIERS", "1"},
+		    {"KYTY_BAR_READBACK", "1"},   {"KYTY_IMAGE_POOL", "1"},
+		    {"KYTY_OFFTHREAD_READBACK", "1"},
+		    // Unchecked SRT speculation: about 3 fps more. Guesses are checked against the GPU copy
+		    // about once a frame, and words that change stop being guessed.
+		    {"KYTY_SPEC_SRT", "3"},
+		};
+		for (const auto& [name, value]: defaults) {
+			if (std::getenv(name) != nullptr) {
+				continue;
+			}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+			_putenv_s(name, value);
+#else
+			setenv(name, value, 0);
+#endif
+		}
+	}
+};
+#if defined(_MSC_VER)
+const DefaultSwitches g_default_switches;
+#else
+__attribute__((init_priority(101))) const DefaultSwitches g_default_switches;
+#endif
+} // namespace
 
 static void PrintUsage() {
 	::printf("%s, %s, ver = %s, git = %s, date = %s\n",

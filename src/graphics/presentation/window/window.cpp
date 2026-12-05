@@ -11,18 +11,24 @@
 #include "common/threads.h"
 #include "common/timer.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/presentation/cheatsOverlay.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/renderDoc.h"
 #include "graphics/presentation/systemOverlay.h"
+#include "graphics/presentation/videoRecorder.h"
 #include "graphics/presentation/window/hostInput.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "kytyGitVersion.h"
 #include "libs/controller.h"
 #include "loader/systemContent.h"
 
+#include <chrono>
+#include <thread>
+#include <algorithm>
 #include <SDL3/SDL.h>
 #include <cstdlib>
 #include <filesystem>
@@ -483,7 +489,26 @@ void WindowContext::ProcessEvent(double time_s) {
 	auto* event = &game.event;
 	if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {
 		const bool pressed = event->type == SDL_EVENT_KEY_DOWN && event->key.repeat == 0;
+		// The cheat panel's keys stay out of the game while it shows.
+		if (CheatsPanelVisible() && event->key.key != SDLK_F3) {
+			if (pressed ? CheatsPanelKey(static_cast<int32_t>(event->key.key))
+			            : (event->key.key >= SDLK_0 && event->key.key <= SDLK_9) ||
+			                  event->key.key == SDLK_PAGEUP || event->key.key == SDLK_PAGEDOWN ||
+			                  event->key.key == SDLK_UP || event->key.key == SDLK_DOWN ||
+			                  event->key.key == SDLK_RETURN || event->key.key == SDLK_KP_ENTER ||
+			                  event->key.key == SDLK_SPACE) {
+				return;
+			}
+		}
+		if (pressed && event->key.key >= SDLK_F1 && event->key.key <= SDLK_F12) {
+			LOGF("Key: F%d pressed\n", static_cast<int>(event->key.key - SDLK_F1) + 1);
+		}
 		switch (event->key.key) {
+			case SDLK_F3:
+				if (pressed) {
+					ToggleCheatsPanel();
+				}
+				return;
 			case SDLK_F7:
 				if (pressed) {
 					HostInputToggleMouseToJoystick();
@@ -492,6 +517,17 @@ void WindowContext::ProcessEvent(double time_s) {
 			case SDLK_F8:
 				if (pressed) {
 					Controller::CycleKeyboardPlayer();
+				}
+				return;
+			case SDLK_F10:
+				if (pressed) {
+					VideoRecorderToggle();
+				}
+				return;
+			case SDLK_F9:
+				if (pressed) {
+					// Four frames: two of each in an alternating (ping-pong) pair.
+					TextureCacheTraceFrames(4);
 				}
 				return;
 #if defined(__APPLE__)
@@ -512,6 +548,10 @@ void WindowContext::ProcessEvent(double time_s) {
 				return;
 			default: break;
 		}
+	}
+	if ((event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event->type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
+	    CheatsPanelGamepadButton(event->gbutton.button, event->gbutton.down)) {
+		return;
 	}
 	if (ProcessSystemOverlayInput(*event)) {
 		return;
@@ -773,7 +813,11 @@ void WindowContext::Run() {
 			title_time   = now;
 			title_frames = frames;
 		}
-		const auto wait_ms = static_cast<int>(title_interval_ms - (now - title_time));
+		auto wait_ms = static_cast<int>(title_interval_ms - (now - title_time));
+		// The cheat panel's L3+R3 hold fires on time even without new events.
+		if (const int poll_ms = CheatsPanelPoll(); poll_ms >= 0) {
+			wait_ms = std::min(wait_ms, std::max(poll_ms, 1));
+		}
 		if (!HostInputWaitEvent(&loop.event, wait_ms)) {
 			continue;
 		}
@@ -827,6 +871,20 @@ static void WindowCreate(WindowContext& context) {
 		window_flags |= static_cast<uint32_t>(SDL_WINDOW_BORDERLESS);
 	}
 #endif
+	// KYTY_HIDDEN_WINDOW=1 (unattended test runs): the window opens beyond the left edge of every
+	// display, never takes focus and stays off the task bar; it still renders and can be captured.
+	// KYTY_HIDDEN_WINDOW=2 (watched test runs): the same, but centred on screen and kept above
+	// other windows, so the run can be watched without it taking the keyboard.
+	const char* hidden_text = std::getenv("KYTY_HIDDEN_WINDOW");
+	const bool  watched     = hidden_text != nullptr && hidden_text[0] == '2';
+	const bool  hidden      = hidden_text != nullptr && *hidden_text != '\0' && *hidden_text != '0' &&
+	                          !watched;
+	if (hidden || watched) {
+		window_flags |= static_cast<uint32_t>(SDL_WINDOW_NOT_FOCUSABLE | SDL_WINDOW_UTILITY);
+	}
+	if (watched) {
+		window_flags |= static_cast<uint32_t>(SDL_WINDOW_ALWAYS_ON_TOP);
+	}
 	context.window = SDL_CreateWindow(KYTY_SDL_WINDOW_CAPTION, width, height, window_flags);
 
 	if (context.window == nullptr) {
@@ -834,7 +892,44 @@ static void WindowCreate(WindowContext& context) {
 	}
 
 	RefreshDisplayLuminance(context.window);
-	SDL_SetWindowPosition(context.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+	if (hidden) {
+		int left = 0;
+		int display_count = 0;
+		if (SDL_DisplayID* displays = SDL_GetDisplays(&display_count); displays != nullptr) {
+			for (int i = 0; i < display_count; i++) {
+				SDL_Rect bounds {};
+				if (SDL_GetDisplayBounds(displays[i], &bounds)) {
+					left = std::min(left, bounds.x);
+				}
+			}
+			SDL_free(displays);
+		}
+		SDL_SetWindowPosition(context.window, left - width - 256, 0);
+		LOGF("Window: hidden at x=%d\n", left - width - 256);
+	} else {
+		SDL_SetWindowPosition(context.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+	}
+	// KYTY_TRACE_AT=<seconds>[,<seconds>...]: arm the F9 texture-cache trace at those times after
+	// start-up, for runs without a keyboard.
+	if (const char* trace_at = std::getenv("KYTY_TRACE_AT"); trace_at != nullptr && *trace_at != '\0') {
+		std::vector<double> times;
+		for (const char* cursor = trace_at; *cursor != '\0';) {
+			char* end = nullptr;
+			const double at = std::strtod(cursor, &end);
+			if (end == cursor) break;
+			times.push_back(at);
+			cursor = *end == ',' ? end + 1 : end;
+		}
+		std::thread([times] {
+			const auto start = std::chrono::steady_clock::now();
+			for (const auto at: times) {
+				std::this_thread::sleep_until(start + std::chrono::duration<double>(at));
+				LOGF("Trace: arming four frames at %.1f s\n", at);
+				TextureCacheTraceFrames(4);
+			}
+		}).detach();
+	}
+	VideoRecorderStartFromEnvironment();
 	HostInputInit(context.window);
 	InitializeSystemOverlayInput(context.window);
 	context.UpdateIcon();
@@ -977,7 +1072,8 @@ void WindowContext::UpdateTitle(uint64_t frame_num, double current_fps) {
 
 	const auto* device_name = graphic_ctx.GetPhysicalDeviceProperties().deviceName.data();
 	auto text = fmt::format(
-	    "[{} | {}] {}{}{}{}{}{}[{}] [{}], frame: {}, fps: {:.0f}", KYTY_BUILD_LABEL, build_type,
+	    "{}[{} | {}] {}{}{}{}{}{}[{}] [{}], frame: {}, fps: {:.0f}",
+	    VideoRecorderActive() ? "[REC F10] " : "", KYTY_BUILD_LABEL, build_type,
 	    (has_title ? title : ""), (has_title ? ", " : ""), (has_title_id ? title_id : ""),
 	    (has_title_id ? ", " : ""), (has_app_ver ? app_ver : ""), (has_app_ver ? " " : ""),
 	    device_name, processor_name, frame_num, current_fps);

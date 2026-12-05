@@ -1,12 +1,22 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 
 #include "common/assert.h"
+#include "common/hostException.h"
+#include "loader/x64InstructionEmulator.h"
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/presentation/videoOut.h"
+#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "libs/errno.h"
 
 #include <algorithm>
+#include <bit>
+#include <cinttypes>
+#include <cstdlib>
+#include <fmt/format.h>
+#include <string>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -21,6 +31,129 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	if (graphics.ray_query_enabled) {
 		m_ray_tracing = std::make_unique<RayTracing>(*this);
+	}
+	if (const char* text = std::getenv("KYTY_EXPORT_WATCH"); text != nullptr && *text != '\0' &&
+	    *text != '0') {
+		constexpr uint32_t words = ShaderRecompiler::Spirv::ExportWatchWords *
+		                           ShaderRecompiler::Spirv::ExportWatchMaxSlots;
+		m_export_watch_buffer = std::make_unique<Buffer>(
+		    graphics, m_command_scheduler, MemoryUsage::Download, 0,
+		    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress,
+		    uint64_t {words} * 4u);
+		auto* data = reinterpret_cast<uint32_t*>(m_export_watch_buffer->Mapped().data());
+		std::fill_n(data, words, 0u);
+		m_export_watch_buffer->Flush(0, uint64_t {words} * 4u);
+		m_export_watch_reported.assign(ShaderRecompiler::Spirv::ExportWatchMaxSlots, 0u);
+		ShaderRecompiler::Spirv::SetExportWatchAddress(m_export_watch_buffer->BufferDeviceAddress());
+		LOGF("ExportWatch: enabled\n");
+	}
+	// KYTY_NAN_TRACE_SHADER=<hex hash>[,<hex hash>...] instruments those mesh and pixel shaders
+	// to find the instruction that first creates a NaN.
+	if (const char* text = std::getenv("KYTY_NAN_TRACE_SHADER"); text != nullptr) {
+		ShaderRecompiler::Spirv::NanTraceTarget target {};
+		uint32_t                                count = 0;
+		for (const char* cursor = text; *cursor != '\0' && count < target.shader_hashes.size();) {
+			char*      end  = nullptr;
+			const auto hash = std::strtoull(cursor, &end, 16);
+			if (end == cursor) {
+				break;
+			}
+			if (hash != 0) {
+				target.shader_hashes[count++] = hash;
+			}
+			cursor = *end == ',' ? end + 1 : end;
+		}
+		if (count != 0) {
+			constexpr uint32_t capacity = 32768;
+			const auto region_words = ShaderRecompiler::Spirv::NanTraceRegionWords(capacity);
+			const auto words        = region_words * count;
+			m_nan_trace_buffer      = std::make_unique<Buffer>(
+			    graphics, m_command_scheduler, MemoryUsage::Download, 0,
+			    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress,
+			    uint64_t {words} * 4u);
+			auto* data = reinterpret_cast<uint32_t*>(m_nan_trace_buffer->Mapped().data());
+			std::fill_n(data, words, 0u);
+			for (uint32_t region = 0; region < count; region++) {
+				data[region * region_words] = UINT32_MAX;
+			}
+			m_nan_trace_buffer->Flush(0, uint64_t {words} * 4u);
+			target.buffer_address = m_nan_trace_buffer->BufferDeviceAddress();
+			target.capacity       = capacity;
+			m_nan_trace_targets   = target.shader_hashes;
+			m_nan_trace_count     = count;
+			ShaderRecompiler::Spirv::SetNanTraceTarget(target);
+			for (uint32_t region = 0; region < count; region++) {
+				LOGF("NanTrace: region %u traces shader %016" PRIx64 "\n", region,
+				     target.shader_hashes[region]);
+			}
+		}
+	}
+}
+
+void RenderContext::ReportExportWatch() {
+	if (m_export_watch_buffer == nullptr || (++m_export_watch_tick % 120u) != 0u) {
+		return;
+	}
+	using ShaderRecompiler::Spirv::ExportWatchWords;
+	m_export_watch_buffer->Invalidate(0, m_export_watch_buffer->Size());
+	const auto* base = reinterpret_cast<const uint32_t*>(m_export_watch_buffer->Mapped().data());
+	for (uint32_t slot = 0; slot < ShaderRecompiler::Spirv::ExportWatchMaxSlots; slot++) {
+		const auto* data = base + slot * ExportWatchWords;
+		const auto  bad  = data[1] + data[2] + data[3];
+		if (bad == 0 || bad == m_export_watch_reported[slot]) {
+			continue;
+		}
+		m_export_watch_reported[slot] = bad;
+		LOGF("ExportWatch: shader %016" PRIx64 " exports=%u inf=%u nan=%u over_64512=%u "
+		     "bad_mrt_mask=0x%x\n",
+		     ShaderRecompiler::Spirv::ExportWatchShader(slot), data[0], data[1], data[2], data[3],
+		     data[4]);
+	}
+}
+
+void RenderContext::ReportNanTrace() {
+	if (m_nan_trace_buffer == nullptr) {
+		return;
+	}
+	constexpr uint32_t header       = ShaderRecompiler::Spirv::NanTraceHeaderWords;
+	constexpr uint32_t capacity     = 32768;
+	const auto         region_words = ShaderRecompiler::Spirv::NanTraceRegionWords(capacity);
+	m_nan_trace_buffer->Invalidate(0, m_nan_trace_buffer->Size());
+	const auto* base = reinterpret_cast<const uint32_t*>(m_nan_trace_buffer->Mapped().data());
+	for (uint32_t region = 0; region < m_nan_trace_count; region++) {
+		const auto* data      = base + region * region_words;
+		const auto  lanes     = data[1];
+		const auto  heartbeat = data[8];
+		auto&       reported  = m_nan_trace_reported[region];
+		// Log new origins, and the first time a traced shader reports at all.
+		if (lanes == reported.first && (heartbeat == 0 || reported.second != 0)) {
+			continue;
+		}
+		reported = {lanes, heartbeat};
+		const auto top = [&](uint32_t table) {
+			std::vector<std::pair<uint32_t, uint32_t>> histogram;
+			const auto base = header + table * (capacity + 1u);
+			for (uint32_t slot = 0; slot <= capacity; slot++) {
+				if (data[base + slot] != 0) {
+					histogram.emplace_back(data[base + slot], slot);
+				}
+			}
+			std::sort(histogram.rbegin(), histogram.rend());
+			std::string text;
+			for (size_t i = 0; i < std::min<size_t>(histogram.size(), 10); i++) {
+				text += fmt::format(" {}x{}", histogram[i].second, histogram[i].first);
+			}
+			return text;
+		};
+		const auto as_float = [](uint32_t bits) { return std::bit_cast<float>(bits); };
+		LOGF("NanTrace: shader %016" PRIx64 " reports=%u with_origin=%u first_index=%u origins:%s | "
+		     "sample index=%u inputs=%g,%g,%g (0x%08x,0x%08x,0x%08x) result=0x%08x | "
+		     "nan_exports=%u (mrt mask 0x%x) latest_origin:%s first_origin:%s | inf_exports=%u "
+		     "(mrt mask 0x%x) inf_origin:%s | exports=%u negative=%u (min %g) over_64512=%u (max %g) big_origin:%s\n",
+		     m_nan_trace_targets[region], heartbeat, lanes, data[0], top(0).c_str(), data[3],
+		     as_float(data[4]), as_float(data[5]), as_float(data[6]), data[4], data[5], data[6],
+		     data[7], data[9], data[12], top(1).c_str(), top(2).c_str(), data[11], data[13],
+		     top(3).c_str(), data[19], data[14], as_float(data[18]), data[16], as_float(data[17]), top(4).c_str());
 	}
 }
 
@@ -59,7 +192,12 @@ VideoOut::VideoOutDriver& RenderContext::GetVideoOut() const {
 	return *m_video_out;
 }
 
-bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept {
+bool RenderContext::HandleStep() noexcept {
+	return m_buffer_cache.EndPreciseAccess();
+}
+
+bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr,
+                                void* native_context) noexcept {
 	// The host reports the faulting byte, not the instruction's access width. Both caches
 	// resolve its page; guessing a width can cross the end of a valid guest mapping.
 	constexpr uint64_t fault_size = 1;
@@ -70,12 +208,46 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	if (WaitWriteBacks(fault_vaddr, fault_size)) {
 		return true;
 	}
+	// KYTY_PRECISE_FAULTS=1: an access to bytes the GPU did not write runs with its page open
+	// for one instruction, rather than waiting on the GPU for the page's other bytes.
+	if (native_context != nullptr && access != PageFaultAccess::Execute &&
+	    !GuestGpu::IsGpuThread() && BufferCache::PreciseFaultsEnabled()) {
+		const bool is_write = access == PageFaultAccess::Write;
+		if (is_write) {
+			m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
+			m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
+		}
+		uint32_t store_width = 0;
+		bool     write_only  = false;
+		if (is_write &&
+		    !(Loader::X64InstructionEmulator::DecodeStore(native_context, store_width, write_only) &&
+		      write_only)) {
+			store_width = 0;
+		}
+		if (m_buffer_cache.BeginPreciseAccess(fault_vaddr, is_write, store_width)) {
+			if (Common::HostException::RequestSingleStep(native_context)) {
+				return true;
+			}
+			(void)m_buffer_cache.EndPreciseAccess();
+		}
+	}
 	if (access == PageFaultAccess::Write) {
+		WatchAddressLog("cpu-write-fault", fault_vaddr, fault_size, 0);
 		m_buffer_cache.InvalidateMemory(fault_vaddr, fault_size);
 		m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
 		m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
 	} else {
-		m_buffer_cache.ReadMemory(fault_vaddr, fault_size);
+		static const bool async_readbacks = [] {
+			const char* text  = std::getenv("KYTY_ASYNC_READBACKS");
+			const char* relax = std::getenv("KYTY_RELAXED_SYNC");
+			return (text != nullptr && *text != '\0' && *text != '0') ||
+			       (relax != nullptr && *relax != '\0' && *relax != '0');
+		}();
+		if (async_readbacks && !GuestGpu::IsGpuThread()) {
+			m_buffer_cache.ReadMemoryAsync(fault_vaddr, fault_size);
+		} else {
+			m_buffer_cache.ReadMemory(fault_vaddr, fault_size, false, "fault");
+		}
 	}
 	return true;
 }
@@ -102,6 +274,7 @@ bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	if (!IsMapped(vaddr, size)) {
 		return false;
 	}
+	WatchAddressLog("host-write", vaddr, size, 0);
 	m_buffer_cache.InvalidateMemory(vaddr, size);
 	m_texture_cache.InvalidateMemory(vaddr, size);
 	m_image_heap.InvalidateMemory(vaddr, size);
@@ -117,6 +290,7 @@ bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {
 }
 
 void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
+	WatchAddressLog("map", vaddr, size, 0);
 	std::lock_guard lock(m_mapped_ranges_mutex);
 	m_mapped_ranges.Add(vaddr, size);
 	m_buffer_cache.QueueBdaSync(vaddr, size);
@@ -128,6 +302,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
 	}
+	WatchAddressLog("unmap", vaddr, size, 0);
 	const auto unmap = [this, vaddr, size] {
 		// Check cache ownership on the GPU thread. Guest-memory callbacks can still
 		// access a range with no cached data, so they must finish before it is unmapped.
@@ -140,6 +315,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 			m_command_scheduler.WaitPriorityOperations(tick);
 		}
 		m_buffer_cache.InvalidateMemory(vaddr, size);
+		m_buffer_cache.UnmapZeroCopy(vaddr, size);
 		m_texture_cache.UnmapMemory(vaddr, size);
 		m_image_heap.UnmapMemory(vaddr, size);
 		std::lock_guard lock(m_mapped_ranges_mutex);
@@ -165,6 +341,8 @@ void RenderContext::PrepareBda() {
 }
 
 void RenderContext::RunGarbageCollector() {
+	ReportNanTrace();
+	ReportExportWatch();
 	if (m_fault_process_pending) {
 		m_fault_process_pending = false;
 		m_buffer_cache.ProcessFaultBuffer();

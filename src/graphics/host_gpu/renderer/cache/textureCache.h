@@ -18,11 +18,22 @@
 #include <bitset>
 #include <map>
 #include <mutex>
+#include <string>
 #include <type_traits>
 #include <unordered_set>
 #include <vector>
 
 namespace Libs::Graphics {
+
+// Logs every texture-cache lookup, guest upload and free, and every draw and dispatch, for whole
+// frames starting at the next frame boundary.
+void TextureCacheTraceFrames(uint32_t frames) noexcept;
+// True while the F9 trace is recording a frame.
+bool TextureCacheTraceActive() noexcept;
+// Marks the end of a traced draw or dispatch; the images it wrote are snapshotted next.
+// Returns the work's sequence number in the trace (0 when no trace runs).
+uint32_t TextureCacheTraceWork(const char* kind, uint64_t shader, uint64_t secondary);
+
 
 struct GraphicContext;
 class Buffer;
@@ -265,6 +276,10 @@ private:
 	void ValidateImageDesc(const ImageDesc& desc) const;
 
 	[[nodiscard]] bool DownloadImageMemory(ImageId id);
+	// F9 trace: reads back the colour images written this frame and logs their statistics.
+	void TraceImageStatistics(uint64_t frame);
+	bool TraceSnapshotImage(ImageId id, uint64_t frame, const std::string& label, bool per_work);
+	void TraceTakeSnapshots();
 	[[nodiscard]] bool DownloadQueuedImages();
 
 	GraphicContext&                                   m_graphics;

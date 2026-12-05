@@ -9,6 +9,7 @@
 #include "gpu_blit_shaders/gpu_imgui_hdr_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/presentation/ddsImage.h"
+#include "graphics/presentation/cheatsOverlay.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/splashAnimation.h"
 #include "graphics/presentation/window/hostInput.h"
@@ -628,7 +629,11 @@ PFN_vkVoidFunction LoadVulkanFunction(const char* name, void* user_data) {
 }
 
 void CheckVulkanResult(VkResult result) {
-	EXIT_IF(result != VK_SUCCESS);
+	// ImGui reports positive codes (such as VK_SUBOPTIMAL_KHR) too; only errors are fatal.
+	if (result < 0) {
+		EXIT("system overlay: Vulkan call failed with VkResult %d (-4 is device lost)\n",
+		     static_cast<int>(result));
+	}
 }
 
 } // namespace
@@ -711,10 +716,10 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
 	const bool splash        = g_splash_active.load(std::memory_order_acquire);
 	const auto cursor        = GetHostInputTouchPadVisualState();
 	return {core.active || dialog.active || system.active || trophy_active || splash ||
-	            cursor.enabled,
+	            cursor.enabled || CheatsPanelVisible(),
 	        core.revision + dialog.revision + system.revision + (trophy_active ? 1u : 0u) +
 	            (splash ? 2u : 0u) + static_cast<decltype(core.revision)>(cursor.revision) +
-	            PerformanceOverlayRevision()};
+	            PerformanceOverlayRevision() + CheatsPanelRevision()};
 }
 
 bool ProcessSystemOverlayInput(const SDL_Event& event) {
@@ -911,6 +916,7 @@ struct SystemOverlay::Impl {
 		io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
 		io.BackendPlatformName = "Kyty system overlay input";
 		AddSystemFontFallbacks(io);
+		LoadCheatsPanelFonts(io);
 		ImGui::StyleColorsDark();
 		auto& style          = ImGui::GetStyle();
 		style.WindowRounding = 10.0f;
@@ -1837,7 +1843,8 @@ struct SystemOverlay::Impl {
 		const auto now = Clock::now();
 		if (!has_overlay && !g_trophy_notification_active.load(std::memory_order_acquire) &&
 		    !g_splash_active.load(std::memory_order_acquire) &&
-		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled()) {
+		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled() &&
+		    !CheatsPanelVisible()) {
 			return false;
 		}
 		const auto prepared_session = snapshot.session;
@@ -1869,6 +1876,7 @@ struct SystemOverlay::Impl {
 		ImGui::NewFrame();
 		DrawSplash(frame_extent);
 		const float performance_bottom = DrawPerformanceOverlay(graphics, frame_extent);
+		DrawCheatsPanel(frame_extent);
 		GetOverlaySnapshot(&snapshot);
 		if (has_overlay && snapshot.session == prepared_session) {
 			if (snapshot.session.kind == OverlayKind::Dialog) {

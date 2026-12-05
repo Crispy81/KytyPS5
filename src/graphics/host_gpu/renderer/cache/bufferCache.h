@@ -11,14 +11,31 @@
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 
+#include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <map>
+#include <atomic>
+#include <chrono>
+#include <unordered_set>
+#include <unordered_map>
+#include <future>
+#include <memory>
+#include <shared_mutex>
 #include <mutex>
 #include <span>
 #include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
+
+class SpecGuard;
+
+// KYTY_WATCH_ADDR=<hex address>[,<hex size>]: log GPU writes, fills, copies and CP writes that
+// touch the range, with the guest frame, to see who writes it and in what order.
+[[nodiscard]] bool WatchAddressHit(uint64_t vaddr, uint64_t size);
+void               WatchAddressLog(const char* what, uint64_t vaddr, uint64_t size, uint64_t extra);
+[[nodiscard]] bool WatchAddressTakePending();
 
 struct GraphicContext;
 class CommandScheduler;
@@ -53,7 +70,8 @@ public:
 	KYTY_CLASS_NO_COPY(BufferCache);
 
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
-	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
+	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false,
+	                                  const char* reason = "other");
 	// Ends the draw window, whose draws share the stream copies of CPU-written ranges.
 	void                   EndDrawWindow() noexcept { m_draw_window++; }
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
@@ -89,12 +107,84 @@ public:
 	// until a GPU write or download.
 	void               MarkColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys);
 	[[nodiscard]] bool IsColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys) const;
+	// Color metadata an image heap applies clears from on each draw. Its generation moves when a
+	// GPU write, download or write-back may have changed one of these ranges' clear state.
+	void WatchColorMetadata(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] uint64_t WatchedColorMetadataGeneration() const {
+		return m_watched_metadata_generation.load(std::memory_order_acquire);
+	}
 	void               ProcessFaultBuffer();
 	// Uploads the CPU-dirty bytes of the queued ranges `mapped` covers behind one barrier pair.
 	void SynchronizeBda(const RangeSet& mapped);
 	// Queue after the range's state change becomes visible, or a drain could consume it first.
 	void               QueueBdaSync(uint64_t vaddr, uint64_t size);
+	// Diagnostic: treat a range as CPU-written, so its next use uploads it again.
+	void ForceCpuResync(uint64_t vaddr, uint64_t size);
+	// Experimental (KYTY_ASYNC_READBACKS=1): a guest CPU read of GPU-written memory starts
+	// the download and returns at once with the bytes already in memory.
+	void ReadMemoryAsync(uint64_t vaddr, uint64_t size);
+	// KYTY_PRECISE_FAULTS=1: a guest access that faults on bytes the GPU did not write, in a page
+	// it did, runs with the page opened for one instruction instead of a readback. The bytes it
+	// changed reach the GPU copy before the next GPU use. Any thread; false falls back.
+	// KYTY_BAR_READBACK: on the GPU thread, reads [vaddr, vaddr+size) with GPU-written bytes
+	// taken from mapped VRAM, leaving all tracking as it is. False when the bytes are not in one
+	// mapped buffer.
+	[[nodiscard]] bool TryReadMappedBytes(uint64_t vaddr, void* data, uint64_t size);
+	// `store_width` > 0: the faulting instruction only writes that many bytes at the fault, so it
+	// may overwrite GPU-written bytes without a readback.
+	[[nodiscard]] bool BeginPreciseAccess(uint64_t fault_vaddr, bool is_write,
+	                                      uint32_t store_width = 0);
+	// Ends this thread's precise access, if one is open. False when none is.
+	[[nodiscard]] bool EndPreciseAccess();
+	[[nodiscard]] static bool PreciseFaultsEnabled();
+	// KYTY_ZERO_COPY: buffers import guest memory, so the GPU reads and writes guest bytes in place.
+	[[nodiscard]] bool ZeroCopyEnabled() const;
+	void               UnmapZeroCopy(uint64_t vaddr, uint64_t size);
+	// GPU thread, often: opens the pages of zero-copy writes that completed.
+	void ReleaseZeroCopyWrites();
+	// KYTY_SPEC_SRT: guarded speculation of SRT walker reads (null when off).
+	[[nodiscard]] SpecGuard* GetSpecGuard() noexcept { return m_spec_guard.get(); }
+	// Reads a GPU-pending zero-copy word without waiting, when speculation allows it.
+	[[nodiscard]] bool TrySpeculateRead(uint64_t vaddr, uint32_t* value);
+	// KYTY_SPEC_SRT=3: unchecked guesses are compared with the GPU copy about once a frame, and a
+	// word whose GPU value differs from the guess stops being guessed (its reads wait again).
+	// GPU thread.
+	void QueueSpeculatedCheck(uint64_t vaddr);
+	[[nodiscard]] uint64_t SpeculatedCheckEpoch() const noexcept { return m_spec_check_epoch; }
+	void CheckSpeculatedWords();
+	// Whether a GPU-thread read of the range must wait for the GPU (zero copy has no GPU-dirty bytes
+	// to download, only pending pages).
+	[[nodiscard]] bool NeedsGpuSync(uint64_t vaddr, uint64_t size) {
+		return HasGpuDirtyBytes(vaddr, size) ||
+		       (ZeroCopyEnabled() && m_memory_tracker.IsRegionGpuModified(vaddr, size));
+	}
+	// Waits until off-thread readbacks over the range have written their bytes to guest memory.
+	void WaitReadbacksPublished(uint64_t vaddr, uint64_t size) { WaitInflightPublished(vaddr, size); }
+	// Changes whenever a range gains GPU-written bytes, so a range seen clean (no NeedsGpuSync, no
+	// readback in flight) stays clean while it holds: readbacks only start over GPU-written
+	// bytes, and their windows publish only those.
+	[[nodiscard]] uint64_t DirtyGeneration() const {
+		return m_dirty_generation.load(std::memory_order_acquire);
+	}
+	[[nodiscard]] bool HasReadbackInflight(uint64_t vaddr, uint64_t size);
+	// KYTY_EAGER_FLUSH=1: ranges the GPU thread had to wait for are remembered; a dispatch that
+	// writes one again submits right after it, so its result is ready sooner when read.
+	[[nodiscard]] static bool EagerFlushEnabled();
+	void NoteGpuThreadWait(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool TakeEagerFlush() { return std::exchange(m_eager_flush_pending, false); }
+	// KYTY_WALKER_MEMO: 0 off; 1 (default) page memo, any write binding or readback start moves
+	// the dirty generation; 2 only new GPU-written bytes move it, and speculated words are
+	// memoized too (measured no faster than 1).
+	[[nodiscard]] static int WalkerMemoLevel() {
+		static const int level = [] {
+			const char* text = std::getenv("KYTY_WALKER_MEMO");
+			return text == nullptr || *text == '\0' ? 1 : std::clamp(std::atoi(text), 0, 2);
+		}();
+		return level;
+	}
 	void               RunGarbageCollector();
+	// Work recording now carries the writes of the buffers bound for writing since the last call.
+	void CommitWriteTicks(uint64_t tick);
 
 private:
 	friend struct BufferCacheTestAccess;
@@ -143,11 +233,51 @@ private:
 	                                     bool is_written, bool is_texel_buffer);
 	void UploadCopies(std::span<const BufferUpload> uploads, std::span<vk::BufferCopy> copies,
 	                  uint64_t total_size);
-	[[nodiscard]] bool SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uint64_t size,
+	                                              bool raw);
 	// Synchronous downloads publish before returning; asynchronous callers wait before reuse.
 	template <bool async>
 	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size);
+	void TraceGpuBufferHash(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written);
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
+	// Uploads the CPU bytes precise accesses changed. GPU thread.
+	void ApplyCpuPatches();
+	void MigrateHotBuffers();
+	[[nodiscard]] static bool OffThreadReadbacks();
+	bool ReadMemoryOffThread(uint64_t vaddr, uint64_t size, bool is_write, const char* reason,
+	                         bool& profile_dirty);
+	void WaitInflightPublished(uint64_t vaddr, uint64_t size);
+
+	// KYTY_OFFTHREAD_READBACK: pages a game thread is reading back. Others wait for it to finish;
+	// the GPU thread waits only until its bytes are published.
+	struct Inflight {
+		uint64_t                 start = 0;
+		uint64_t                 end   = 0;
+		std::shared_future<void> published;
+		std::shared_future<void> finished;
+	};
+	std::unique_ptr<SpecGuard> m_spec_guard;
+	std::vector<uint64_t>                 m_spec_check;
+	std::unordered_set<uint64_t>          m_spec_check_seen;
+	uint64_t                              m_spec_check_epoch = 1;
+	std::chrono::steady_clock::time_point m_spec_check_time {};
+	std::chrono::steady_clock::time_point m_spec_check_log {};
+	uint64_t                              m_spec_checked = 0;
+	uint64_t                              m_spec_stopped = 0;
+	std::mutex                            m_spec_changed_mutex;
+	std::vector<uint64_t>                 m_spec_changed;
+	void ReleaseZeroCopyBuffer(BufferId id);
+	void WaitZeroCopyBuffer(BufferId id);
+	std::unordered_map<uint32_t, RangeSet> m_zc_written; // Buffer slot index -> pending writes.
+	uint64_t                               m_zc_known_tick = 0;
+	std::mutex            m_inflight_mutex;
+	std::vector<Inflight> m_inflight;
+	std::atomic<uint64_t> m_dirty_generation {1};
+	RangeSet              m_eager_flush_ranges;
+	bool                  m_eager_flush_pending = false;
+	// Held shared while a game thread copies out of a buffer's mapping; erasing a buffer takes it.
+	std::shared_mutex m_readback_lifetime_mutex;
+	void ReportPreciseStats();
 
 	GraphicContext&                                   m_graphics;
 	CommandScheduler&                                 m_scheduler;
@@ -159,8 +289,37 @@ private:
 	BufferMap                                         m_buffers;
 	PageTable                                         m_page_table;
 	RangeSet                                          m_gpu_modified_ranges;
+	// The GPU thread writes m_gpu_modified_ranges under the exclusive lock and reads it without;
+	// other threads read under the shared lock.
+	mutable std::shared_mutex                         m_gpu_modified_mutex;
+	std::mutex                                        m_cpu_patch_mutex;
+	RangeSet                                          m_cpu_patches;
+	std::atomic_bool                                  m_cpu_patches_pending {false};
+	std::vector<BufferId>                             m_pending_write_buffers;
+	std::mutex                                        m_precise_budget_mutex;
+	std::unordered_map<uint64_t, uint32_t>            m_precise_budget;
+	uint64_t                                          m_precise_budget_epoch = 0;
+	// KYTY_HOT_SYSMEM: buffers read back since the last garbage collection, and whether
+	// CreateBuffer places the next buffer in cached system memory.
+	std::vector<BufferId>                             m_readback_buffers;
+	bool                                              m_create_host_cached = false;
+	std::unordered_map<uint64_t, uint32_t>            m_precise_store_budget; // Under the mutex.
+	uint64_t                                          m_precise_store_epoch = 0;
+	// Diagnostics: GPU write bindings by start address (end, count, last shader-bound tick).
+	struct BindWrite {
+		uint64_t end   = 0;
+		uint64_t count = 0;
+		uint64_t tick  = 0;
+	};
+	std::map<uint64_t, BindWrite> m_bind_writes;
+	static bool                   DirtyOriginEnabled();
+	void                          LogDirtyOrigin(const char* reason, uint64_t vaddr);
+	void                          LogDirtyOriginAlways(const char* reason, uint64_t vaddr);
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
+	std::mutex                                        m_watched_metadata_mutex;
+	RangeSet                                          m_watched_metadata;
+	std::atomic<uint64_t>                             m_watched_metadata_generation {1};
 	MemoryTracker                                     m_memory_tracker;
 	std::mutex                                        m_bda_sync_mutex;
 	RangeSet                                          m_bda_sync;
@@ -171,6 +330,7 @@ private:
 	std::array<StreamCopy, 1u << STREAM_COPY_BITS>    m_stream_copies {};
 	uint64_t                                          m_draw_window = 0;
 	TextureCache&                                     m_texture_cache;
+	PageManager&                                      m_page_manager;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t m_trigger_gc_memory  = 1ull * 1024 * 1024 * 1024;
 	uint64_t m_critical_gc_memory = 2ull * 1024 * 1024 * 1024;
