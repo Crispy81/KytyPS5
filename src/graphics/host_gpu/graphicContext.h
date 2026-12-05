@@ -124,7 +124,10 @@ struct GraphicContext {
 		bool     device_local = false;
 	};
 	[[nodiscard]] uint32_t GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS> heaps) const;
-	[[nodiscard]] bool     CreateImage(const vk::ImageCreateInfo& info, VulkanImage& image);
+	// `reusable`: the caller overwrites every texel before reading any (KYTY_IMAGE_POOL may then hand
+	// it an image that still holds another image's contents).
+	[[nodiscard]] bool     CreateImage(const vk::ImageCreateInfo& info, VulkanImage& image,
+	                                   bool reusable = false);
 	void                   DeleteImage(VulkanImage& image);
 
 	uint32_t screen_width  = 0;

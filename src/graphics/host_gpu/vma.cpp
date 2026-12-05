@@ -237,7 +237,8 @@ void TrimImagePool(VmaAllocator allocator, ImagePool& pool, std::chrono::seconds
 
 } // namespace
 
-bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image) {
+bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image,
+                                 bool reusable) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
 
@@ -250,12 +251,16 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		image.samples    = static_cast<uint32_t>(image_info.samples);
 		image.usage      = image_info.usage;
 		image.flags      = image_info.flags;
-		// A reused image keeps old contents; starting from UNDEFINED discards them.
+		// A reused image keeps its old texels: UNDEFINED drops only the layout, not the bytes.
 		image.state      = {.layout = image_info.initialLayout};
 		image.subresource_states.clear();
 	};
 
-	const auto key = ImagePoolEnabled() ? ImagePoolKey(image_info) : std::string {};
+	// Only images whose every texel is written first are pooled (both ways): a new allocation
+	// reads as zeros, a reused one as another image's leftovers. Render targets and depth that
+	// start from that memory (compressed surfaces are not uploaded) showed the old image's
+	// pixels, and the culling built on them made objects vanish for a frame.
+	const auto key = ImagePoolEnabled() && reusable ? ImagePoolKey(image_info) : std::string {};
 	if (!key.empty()) {
 		auto&            pool = GetImagePool();
 		std::scoped_lock lock(pool.mutex);
