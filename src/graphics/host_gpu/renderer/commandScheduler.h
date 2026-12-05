@@ -21,6 +21,10 @@ namespace Libs::Graphics {
 
 // KYTY_FRAME_DIFF: called at every frame boundary on the GPU thread.
 void FrameDiffBoundary();
+// KYTY_FRAME_DIFF: true inside the logging window; the number FrameDiff lines give the frame now
+// being recorded.
+[[nodiscard]] bool     FrameDiffActive();
+[[nodiscard]] uint64_t FrameDiffFrame();
 
 class CommandScheduler {
 public:

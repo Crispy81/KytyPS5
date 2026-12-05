@@ -637,6 +637,17 @@ FrameDiff& GetFrameDiff() {
 
 } // namespace
 
+bool FrameDiffActive() {
+	auto& diff = GetFrameDiff();
+	return diff.Enabled() && diff.InWindow();
+}
+
+uint64_t FrameDiffFrame() {
+	auto&            diff = GetFrameDiff();
+	std::scoped_lock lock {diff.mutex};
+	return diff.frame + 1;
+}
+
 void FrameDiffBoundary() {
 	auto& diff = GetFrameDiff();
 	if (!diff.Enabled()) {

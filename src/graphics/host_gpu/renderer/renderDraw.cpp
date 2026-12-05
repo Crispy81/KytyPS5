@@ -830,6 +830,18 @@ static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
 	return false;
 }
 
+// KYTY_FRAME_DIFF: a draw the emulator itself drops (FrameDrop), so the frame diff can tell it from
+// a draw the game did not submit.
+static void NoteFrameDrop(const char* reason, const DrawCallInfo& draw, uint64_t shader,
+                          uint64_t ps) {
+	if (!FrameDiffActive()) {
+		return;
+	}
+	LOGF("FrameDrop frame=%" PRIu64 " reason=%s shader=%016" PRIx64 " ps=%016" PRIx64
+	     " a=%u b=%u\n",
+	     FrameDiffFrame(), reason, shader, ps, draw.index_count, draw.instance_count);
+}
+
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
                                             DrawRenderState& state) {
 	m_context.GetImageHeap().BeginDraw();
@@ -852,6 +864,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	KYTY_HOST_SCOPE("draw.targets");
 	// Vertex programs the host cannot run are not compiled.
 	if (state.vertex_info[0].stage.module == nullptr) {
+		NoteFrameDrop("program", draw, 0, 0);
 		return false;
 	}
 	// An empty screen scissor rasterizes nothing in any viewport, so only vertex-stage buffer
@@ -1108,6 +1121,68 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	return true;
 }
 
+// KYTY_FRAME_DIFF: after an indirect draw, copies its records out and logs, once the GPU is past
+// them, how many the game's GPU culling left non-empty (CullStat). Keyed like the FrameKey lines
+// (kind, shaders, a, b) plus the records' address, so a culled object shows as a dip in `live`.
+static void TraceIndirectRecords(RenderContext& context, CommandBuffer& command, const char* kind,
+                                 uint64_t shader, uint64_t ps, const DrawCallInfo& draw,
+                                 const DrawIndirectArgs& indirect, Buffer& args, uint64_t offset) {
+	static uint64_t seq_frame = 0;
+	static uint32_t seq       = 0;
+	const auto      frame     = FrameDiffFrame();
+	if (frame != seq_frame) {
+		seq_frame = frame;
+		seq       = 0;
+	}
+	const uint32_t index  = seq++;
+	const uint64_t record = draw.indexed ? sizeof(vk::DrawIndexedIndirectCommand)
+	                                     : sizeof(vk::DrawIndirectCommand);
+	const uint64_t size   = static_cast<uint64_t>(indirect.count - 1) * indirect.stride + record;
+	auto download =
+	    context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Download).MapDownload(size, 64);
+	command.EndRendering();
+	const auto              native = command.Handle();
+	vk::BufferMemoryBarrier before {};
+	before.srcAccessMask       = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	before.dstAccessMask       = vk::AccessFlagBits::eTransferRead;
+	before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	before.buffer              = args.Handle();
+	before.offset              = offset;
+	before.size                = size;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                       vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 1, &before, 0,
+	                       nullptr);
+	const vk::BufferCopy copy {offset, download.offset, size};
+	native.copyBuffer(args.Handle(), download.buffer->Handle(), 1, &copy);
+	auto after          = before;
+	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+	after.dstAccessMask = vk::AccessFlagBits::eHostRead;
+	after.buffer        = download.buffer->Handle();
+	after.offset        = download.offset;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                       vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
+	                       {}, 0, nullptr, 1, &after, 0, nullptr);
+	context.GetCommandScheduler().DeferPriorityOperation(
+	    [kind, shader, ps, frame, index, size, a = draw.index_count, b = draw.instance_count,
+	     address = indirect.address, count = indirect.count, stride = indirect.stride,
+	     download = std::move(download)] {
+		    download.buffer->Invalidate(download.offset, size);
+		    uint32_t live     = 0;
+		    uint64_t elements = 0;
+		    for (uint32_t i = 0; i < count; i++) {
+			    uint32_t words[2] {};
+			    std::memcpy(words, download.mapped + static_cast<uint64_t>(i) * stride, sizeof(words));
+			    const uint64_t n = static_cast<uint64_t>(words[0]) * words[1];
+			    live += n != 0 ? 1u : 0u;
+			    elements += n;
+		    }
+		    LOGF("CullStat frame=%" PRIu64 " seq=%u %s shader=%016" PRIx64 " ps=%016" PRIx64
+		         " a=%u b=%u args=%010" PRIx64 " recs=%u live=%u elems=%" PRIu64 "\n",
+		         frame, index, kind, shader, ps, a, b, address, count, live, elements);
+	    });
+}
+
 void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
                                          const DrawRenderState& state, const DrawEmitInfo& emit,
                                          const DrawIndexBufferSource& index_source) {
@@ -1208,6 +1283,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	auto& pipeline = m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, m_targets);
 	if (pipeline.pipeline == nullptr) {
 		// KYTY_ASYNC_PIPELINES: a worker is still creating it; this draw is dropped.
+		NoteFrameDrop("pipeline", draw, state.vertex_info[0].stage.module->info.shader_hash,
+		              state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0);
 		return;
 	}
 	static auto* const rest_slot = ::Common::HostProfile::Register("draw.execute.rest");
@@ -1336,6 +1413,13 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		spec_guard->EndCondition(vk_buffer);
 	}
 	occlusion_queries.End(vk_buffer, occlusion_query);
+	if (args_buffer.first != nullptr && FrameDiffActive()) {
+		TraceIndirectRecords(m_context, buffer,
+		                     mesh_task ? "mesh-task" : mesh_active ? "mesh" : draw.Name(),
+		                     state.vertex_info[0].stage.module->info.shader_hash,
+		                     state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0,
+		                     draw, emit.indirect, *args_buffer.first, args_buffer.second);
+	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
 
