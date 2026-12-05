@@ -8,44 +8,50 @@
 	},
 	"configs": [
 		{
-			"name": "street-default",
-			"env": {
-				"KYTY_OVERLAY_HIDDEN": "1"
-			},
+			"name": "street-default-a",
+			"env": { "KYTY_OVERLAY_HIDDEN": "1" },
 			"backup_saves": true,
-			"bursts": [
-				100,
-				118
-			],
+			"bursts": [100, 118],
 			"burst_count": 500,
 			"measure_seconds": 20
 		},
 		{
-			"name": "street-specsrt0",
-			"env": {
-				"KYTY_OVERLAY_HIDDEN": "1",
-				"KYTY_SPEC_SRT": "0"
-			},
+			"name": "street-memo0-a",
+			"env": { "KYTY_OVERLAY_HIDDEN": "1", "KYTY_WALKER_MEMO": "0" },
 			"backup_saves": true,
-			"bursts": [
-				100,
-				118
-			],
+			"bursts": [100, 118],
 			"burst_count": 500,
 			"measure_seconds": 20
 		},
 		{
-			"name": "street-specsrt0-memo0",
-			"env": {
-				"KYTY_OVERLAY_HIDDEN": "1",
-				"KYTY_SPEC_SRT": "0",
-				"KYTY_WALKER_MEMO": "0"
-			},
+			"name": "street-specsrt0-memo0-a",
+			"env": { "KYTY_OVERLAY_HIDDEN": "1", "KYTY_SPEC_SRT": "0", "KYTY_WALKER_MEMO": "0" },
 			"backup_saves": true,
-			"bursts": [
-				100,
-				118
-			],
+			"bursts": [100, 118],
+			"burst_count": 500,
+			"measure_seconds": 20
+		},
+		{
+			"name": "street-default-b",
+			"env": { "KYTY_OVERLAY_HIDDEN": "1" },
+			"backup_saves": true,
+			"bursts": [100, 118],
+			"burst_count": 500,
+			"measure_seconds": 20
+		},
+		{
+			"name": "street-memo0-b",
+			"env": { "KYTY_OVERLAY_HIDDEN": "1", "KYTY_WALKER_MEMO": "0" },
+			"backup_saves": true,
+			"bursts": [100, 118],
+			"burst_count": 500,
+			"measure_seconds": 20
+		},
+		{
+			"name": "street-specsrt0-memo0-b",
+			"env": { "KYTY_OVERLAY_HIDDEN": "1", "KYTY_SPEC_SRT": "0", "KYTY_WALKER_MEMO": "0" },
+			"backup_saves": true,
+			"bursts": [100, 118],
 			"burst_count": 500,
 			"measure_seconds": 20
 		}
