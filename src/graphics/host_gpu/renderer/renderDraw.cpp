@@ -1121,7 +1121,7 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	return true;
 }
 
-// KYTY_FRAME_DIFF: after an indirect draw, copies its records out and logs, once the GPU is past
+// KYTY_FRAME_DIFF with KYTY_CULL_STATS=1: after an indirect draw, copies its records out and logs, once the GPU is past
 // them, how many the game's GPU culling left non-empty (CullStat). Keyed like the FrameKey lines
 // (kind, shaders, a, b) plus the records' address, so a culled object shows as a dip in `live`.
 static void TraceIndirectRecords(RenderContext& context, CommandBuffer& command, const char* kind,
@@ -1413,7 +1413,13 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		spec_guard->EndCondition(vk_buffer);
 	}
 	occlusion_queries.End(vk_buffer, occlusion_query);
-	if (args_buffer.first != nullptr && FrameDiffActive()) {
+	// KYTY_CULL_STATS=1 (with KYTY_FRAME_DIFF): costly, a copy per draw that breaks the pass;
+	// at a quarter of the frame rate the vanishing meshes stop vanishing.
+	static const bool cull_stats = [] {
+		const char* text = std::getenv("KYTY_CULL_STATS");
+		return text != nullptr && *text == '1';
+	}();
+	if (cull_stats && args_buffer.first != nullptr && FrameDiffActive()) {
 		TraceIndirectRecords(m_context, buffer,
 		                     mesh_task ? "mesh-task" : mesh_active ? "mesh" : draw.Name(),
 		                     state.vertex_info[0].stage.module->info.shader_hash,

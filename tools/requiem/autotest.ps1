@@ -72,6 +72,9 @@ public static class KytyInput {
 		var shots = new System.Collections.Generic.List<System.Drawing.Bitmap>();
 		var times = new System.Collections.Generic.List<long>();
 		var clock = System.Diagnostics.Stopwatch.StartNew();
+		// The burst's start on the performance counter, in ms: the clock_ms of FrameDiff lines.
+		System.IO.File.WriteAllText(prefix + "_qpc.txt", (System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0 /
+			System.Diagnostics.Stopwatch.Frequency).ToString("F1", System.Globalization.CultureInfo.InvariantCulture));
 		byte[] previous = null;
 		using (var full = new System.Drawing.Bitmap(width, height)) {
 			for (int i = 0; i < count; i++) {
@@ -209,7 +212,7 @@ $KnownSwitches = @(
 	"KYTY_SAMPLE_THREAD", "KYTY_NAN_TRACE_SHADER", "KYTY_EXPORT_WATCH", "KYTY_PROBE_CS", "KYTY_PROBE_CS_SYNC",
 	"KYTY_WATCH_ADDR", "KYTY_RAW_IMAGE_SYNC", "KYTY_FULL_BARRIERS", "KYTY_ASYNC_READBACKS", "KYTY_RELAXED_SYNC",
 	"KYTY_CAPTURE", "KYTY_CAPTURE_DIR", "KYTY_CAPTURE_MAX", "KYTY_CAPTURE_FULL", "KYTY_CAPTURE_BUDGET_MB",
-	"KYTY_FRAME_DIFF", "KYTY_RECORD_AT", "KYTY_RECORD_SECONDS", "KYTY_RECORD_WIDTH", "KYTY_RECORD_QUALITY",
+	"KYTY_FRAME_DIFF", "KYTY_CULL_STATS", "KYTY_RECORD_AT", "KYTY_RECORD_SECONDS", "KYTY_RECORD_WIDTH", "KYTY_RECORD_QUALITY",
 	"KYTY_RECORD_DIR", "KYTY_INDIRECT_SKIP", "KYTY_STREAM_COPY", "KYTY_TRACE_GPU_HASH", "KYTY_TRACE_SRT", "KYTY_CAPTURE_SHADERS", "KYTY_CAPTURE_ONLY", "KYTY_CAPTURE_BUDGET_MB", "KYTY_CAPTURE_MAX", "KYTY_WALKER_MEMO", "KYTY_CAPTURE_EVERY", "KYTY_OVERLAY_HIDDEN"
 )
 
