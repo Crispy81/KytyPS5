@@ -67,25 +67,42 @@ public static class KytyInput {
 		if (!GetClientRect(hwnd, out rect)) return 0;
 		int width = rect.Right - rect.Left, height = rect.Bottom - rect.Top;
 		if (width <= 0 || height <= 0) return 0;
+		// Half-size pictures kept in memory; a picture equal to the one before (the game has not
+		// presented a new frame yet) is dropped, so long bursts keep only distinct frames.
 		var shots = new System.Collections.Generic.List<System.Drawing.Bitmap>();
 		var times = new System.Collections.Generic.List<long>();
 		var clock = System.Diagnostics.Stopwatch.StartNew();
-		for (int i = 0; i < count; i++) {
-			var bitmap = new System.Drawing.Bitmap(width, height);
-			using (var graphics = System.Drawing.Graphics.FromImage(bitmap)) {
-				var hdc = graphics.GetHdc();
-				bool ok = PrintWindow(hwnd, hdc, 1u | 2u);
-				graphics.ReleaseHdc(hdc);
-				if (!ok) { bitmap.Dispose(); continue; }
+		byte[] previous = null;
+		using (var full = new System.Drawing.Bitmap(width, height)) {
+			for (int i = 0; i < count; i++) {
+				using (var graphics = System.Drawing.Graphics.FromImage(full)) {
+					var hdc = graphics.GetHdc();
+					bool ok = PrintWindow(hwnd, hdc, 1u | 2u);
+					graphics.ReleaseHdc(hdc);
+					if (!ok) continue;
+				}
+				var small = new System.Drawing.Bitmap(full, width / 2, height / 2);
+				var area = new System.Drawing.Rectangle(0, 0, small.Width, small.Height);
+				var data = small.LockBits(area, System.Drawing.Imaging.ImageLockMode.ReadOnly,
+				                          System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+				var bytes = new byte[data.Stride * data.Height];
+				Marshal.Copy(data.Scan0, bytes, 0, bytes.Length);
+				small.UnlockBits(data);
+				bool same = previous != null && previous.Length == bytes.Length;
+				if (same) {
+					for (int b = 0; b < bytes.Length; b += 4) {
+						if (bytes[b] != previous[b] || bytes[b + 1] != previous[b + 1] || bytes[b + 2] != previous[b + 2]) { same = false; break; }
+					}
+				}
+				if (same) { small.Dispose(); continue; }
+				previous = bytes;
+				shots.Add(small);
+				times.Add(clock.ElapsedMilliseconds);
 			}
-			shots.Add(bitmap);
-			times.Add(clock.ElapsedMilliseconds);
 		}
 		for (int i = 0; i < shots.Count; i++) {
-			using (var small = new System.Drawing.Bitmap(shots[i], width / 2, height / 2)) {
-				small.Save(prefix + "_" + i.ToString("00") + "_" + times[i].ToString("0000") + "ms.png",
-				           System.Drawing.Imaging.ImageFormat.Png);
-			}
+			shots[i].Save(prefix + "_" + i.ToString("000") + "_" + times[i].ToString("00000") + "ms.png",
+			              System.Drawing.Imaging.ImageFormat.Png);
 			shots[i].Dispose();
 		}
 		return shots.Count;

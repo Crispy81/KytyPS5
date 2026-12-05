@@ -8,42 +8,18 @@
 	},
 	"configs": [
 		{
-			"name": "street-burst",
-			"env": {
-				"KYTY_OVERLAY_HIDDEN": "1"
-			},
-			"backup_saves": true,
-			"bursts": [
-				126
-			],
-			"burst_count": 30,
-			"measure_seconds": 15
-		},
-		{
-			"name": "street-burst-barriers",
-			"env": {
-				"KYTY_OVERLAY_HIDDEN": "1",
-				"KYTY_FULL_BARRIERS": "1"
-			},
-			"backup_saves": true,
-			"bursts": [
-				126
-			],
-			"burst_count": 30,
-			"measure_seconds": 15
-		},
-		{
-			"name": "street-burst-nosync",
+			"name": "street-flicker-nosync",
 			"env": {
 				"KYTY_OVERLAY_HIDDEN": "1",
 				"KYTY_RAW_IMAGE_SYNC": "0"
 			},
 			"backup_saves": true,
 			"bursts": [
-				126
+				100,
+				118
 			],
-			"burst_count": 30,
-			"measure_seconds": 15
+			"burst_count": 500,
+			"measure_seconds": 20
 		}
 	]
 }
