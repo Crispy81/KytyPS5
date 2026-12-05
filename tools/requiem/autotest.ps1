@@ -100,10 +100,19 @@ public static class KytyInput {
 				times.Add(clock.ElapsedMilliseconds);
 			}
 		}
-		for (int i = 0; i < shots.Count; i++) {
-			shots[i].Save(prefix + "_" + i.ToString("000") + "_" + times[i].ToString("00000") + "ms.png",
-			              System.Drawing.Imaging.ImageFormat.Png);
-			shots[i].Dispose();
+		// JPEG (quality 92): long bursts in PNG pushed the results past the 2 GB release asset limit.
+		System.Drawing.Imaging.ImageCodecInfo jpeg = null;
+		foreach (var codec in System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders()) {
+			if (codec.FormatID == System.Drawing.Imaging.ImageFormat.Jpeg.Guid) jpeg = codec;
+		}
+		using (var parameters = new System.Drawing.Imaging.EncoderParameters(1)) {
+			parameters.Param[0] = new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 92L);
+			for (int i = 0; i < shots.Count; i++) {
+				var name = prefix + "_" + i.ToString("000") + "_" + times[i].ToString("00000") + "ms";
+				if (jpeg != null) shots[i].Save(name + ".jpg", jpeg, parameters);
+				else shots[i].Save(name + ".png", System.Drawing.Imaging.ImageFormat.Png);
+				shots[i].Dispose();
+			}
 		}
 		return shots.Count;
 	}
