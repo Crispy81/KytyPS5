@@ -796,8 +796,11 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 		     static_cast<vk::ImageCreateFlags::MaskType>(create.flags), info.samples);
 	}
 
-	// A CPU-dirty image is uploaded whole from guest memory before its first use.
-	if (!graphics.CreateImage(create, backing, m_cpu_dirty)) {
+	// Only streamed block-compressed textures may take a pooled image: they are uploaded whole
+	// from guest memory before their first use, and no draw writes them. Any other format is a
+	// render target, depth or storage candidate; the GPU may write part of it and drop the upload,
+	// and the rest then showed a deleted image's texels (objects vanishing in the street).
+	if (!graphics.CreateImage(create, backing, m_cpu_dirty && info.IsBlock())) {
 		EXIT("failed to create image: extent=%ux%ux%u format=%d layers=%u levels=%u\n",
 		     create.extent.width, create.extent.height, create.extent.depth,
 		     static_cast<int>(create.format), create.arrayLayers, create.mipLevels);

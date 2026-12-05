@@ -258,8 +258,8 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 
 	// Only images whose every texel is written first are pooled (both ways): a new allocation
 	// reads as zeros, a reused one as another image's leftovers. Render targets and depth that
-	// start from that memory (compressed surfaces are not uploaded) showed the old image's
-	// pixels, and the culling built on them made objects vanish for a frame.
+	// started from that memory showed the old image's pixels, and the culling built on them made
+	// objects vanish for a frame.
 	const auto key = ImagePoolEnabled() && reusable ? ImagePoolKey(image_info) : std::string {};
 	if (!key.empty()) {
 		auto&            pool = GetImagePool();
