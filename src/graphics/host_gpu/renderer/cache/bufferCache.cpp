@@ -1437,14 +1437,19 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	}();
 	constexpr uint64_t RAW_IMAGE_READ_MIN = 0x10000;
 	const bool         raw = !is_texel_buffer && raw_image_sync && size >= RAW_IMAGE_READ_MIN &&
+	                 // GPU writes to the buffer range are newer than the image beneath it.
+	                 !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
 	                 // Image uploads and copies obtain buffers under the texture cache lock.
 	                 !m_texture_cache.m_lock.HeldByCurrentThread();
-	if (is_written && raw) {
-		// A raw write over an image: the buffer first takes the image's GPU data, so bytes the
-		// work leaves alone stay current, then the image reloads from the buffer at its next use.
-		(void)SynchronizeBufferFromImage(buffer, vaddr, size, true);
-		m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
-		return false;
+	if (!is_written && !is_texel_buffer && raw_image_sync && size >= RAW_IMAGE_READ_MIN && !raw &&
+	    m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
+	    !m_texture_cache.m_lock.HeldByCurrentThread()) {
+		static std::atomic<uint32_t> reported {0};
+		if (reported.load(std::memory_order_relaxed) < 32 && m_texture_cache.FindImageFromRange(vaddr, size)) {
+			reported.fetch_add(1, std::memory_order_relaxed);
+			LOGF("Raw image sync skipped: read=0x%016" PRIx64 "+0x%" PRIx64 " buffer range GPU-written\n",
+			     vaddr, size);
+		}
 	}
 	if (!is_written && (is_texel_buffer || raw)) {
 		const bool synchronized = SynchronizeBufferFromImage(buffer, vaddr, size, raw);

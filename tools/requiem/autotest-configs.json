@@ -57,23 +57,13 @@
 			"measure_seconds": 5
 		},
 		{
-			"name": "street",
-			"env": {
-				"KYTY_OVERLAY_HIDDEN": "1"
-			},
-			"backup_saves": true,
-			"shots_every": 2,
-			"shots_from": 124,
-			"shots_until": 130,
-			"measure_seconds": 10
-		},
-		{
-			"name": "ghost-122",
+			"name": "ghost-cap",
 			"env": {
 				"KYTY_OVERLAY_HIDDEN": "1",
 				"KYTY_CAPTURE_BUDGET_MB": "4096",
 				"KYTY_CAPTURE_MAX": "4000",
-				"KYTY_TRACE_AT": "122"
+				"KYTY_TRACE_AT": "122",
+				"KYTY_CAPTURE_EVERY": "1255-1310"
 			},
 			"backup_saves": true,
 			"inputs": [
@@ -120,12 +110,13 @@
 			"measure_seconds": 60
 		},
 		{
-			"name": "ghost-124",
+			"name": "ghost-cap2",
 			"env": {
 				"KYTY_OVERLAY_HIDDEN": "1",
 				"KYTY_CAPTURE_BUDGET_MB": "4096",
 				"KYTY_CAPTURE_MAX": "4000",
-				"KYTY_TRACE_AT": "123.6"
+				"KYTY_TRACE_AT": "121.6",
+				"KYTY_CAPTURE_EVERY": "1255-1310"
 			},
 			"backup_saves": true,
 			"inputs": [
@@ -167,8 +158,8 @@
 				}
 			],
 			"shots_every": 1,
-			"shots_from": 122,
-			"shots_until": 124,
+			"shots_from": 121,
+			"shots_until": 123,
 			"measure_seconds": 60
 		}
 	]
