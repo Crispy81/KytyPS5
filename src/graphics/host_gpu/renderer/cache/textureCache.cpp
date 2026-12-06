@@ -1088,8 +1088,14 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		           "TextureCache: unsupported unequal-sample depth overlap copy (%u -> %u)\n",
 		           cached.backing.samples, replacement.backing.samples);
 	}
-	if (grow_depth) {
-		// The grown image keeps the pending HTile clears of every slice.
+	// The replacement keeps the pending HTile clears of every slice when it uses the same HTile
+	// (a grown image, or the same depth seen with and without stencil). Freeing the cached image
+	// would otherwise drop them, and the replacement would start from the old depth instead of
+	// the clear: Requiem clears its depth this way each frame, and stale depth left trails of
+	// earlier frames behind moving characters.
+	if (info.metadata.kind == ImageMetadataKind::Htile &&
+	    cached.info.metadata.kind == ImageMetadataKind::Htile &&
+	    info.metadata.range.address == cached.info.metadata.range.address) {
 		const auto metadata = m_surface_metas.find(info.metadata.range.address);
 		if (metadata != m_surface_metas.end() && metadata->second.owner == cached_id) {
 			metadata->second.owner = replacement_id;
