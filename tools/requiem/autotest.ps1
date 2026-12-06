@@ -212,7 +212,7 @@ $KnownSwitches = @(
 	"KYTY_SAMPLE_THREAD", "KYTY_NAN_TRACE_SHADER", "KYTY_EXPORT_WATCH", "KYTY_PROBE_CS", "KYTY_PROBE_CS_SYNC",
 	"KYTY_WATCH_ADDR", "KYTY_RAW_IMAGE_SYNC", "KYTY_FULL_BARRIERS", "KYTY_ASYNC_READBACKS", "KYTY_RELAXED_SYNC",
 	"KYTY_CAPTURE", "KYTY_CAPTURE_DIR", "KYTY_CAPTURE_MAX", "KYTY_CAPTURE_FULL", "KYTY_CAPTURE_BUDGET_MB",
-	"KYTY_FRAME_DIFF", "KYTY_CULL_STATS", "KYTY_RECORD_AT", "KYTY_RECORD_SECONDS", "KYTY_RECORD_WIDTH", "KYTY_RECORD_QUALITY",
+	"KYTY_FRAME_DIFF", "KYTY_CULL_STATS", "KYTY_COMPUTE_FIRST", "KYTY_QUEUE_STATS", "KYTY_RECORD_AT", "KYTY_RECORD_SECONDS", "KYTY_RECORD_WIDTH", "KYTY_RECORD_QUALITY",
 	"KYTY_RECORD_DIR", "KYTY_INDIRECT_SKIP", "KYTY_STREAM_COPY", "KYTY_TRACE_GPU_HASH", "KYTY_TRACE_SRT", "KYTY_CAPTURE_SHADERS", "KYTY_CAPTURE_ONLY", "KYTY_CAPTURE_BUDGET_MB", "KYTY_CAPTURE_MAX", "KYTY_WALKER_MEMO", "KYTY_CAPTURE_EVERY", "KYTY_OVERLAY_HIDDEN"
 )
 
@@ -546,7 +546,7 @@ foreach ($config in $selected) {
 	$perf | Set-Content (Join-Path $out "perf.txt")
 	if (Test-Path $log) {
 		# Every trace line, kept even when the full log is too large to upload.
-		Select-String -Path $log -Pattern "^(TextureTrace|TraceDraw|TraceDepth|TraceBuf|TraceGpuBuf|TraceSrt|TraceLayers|TraceHeap|TraceWalk|Capture|Key:|Input script|FrameDiff|FrameKey|FrameOrder|FrameDrop|CullStat|Video recording)" |
+		Select-String -Path $log -Pattern "^(TextureTrace|TraceDraw|TraceDepth|TraceBuf|TraceGpuBuf|TraceSrt|TraceLayers|TraceHeap|TraceWalk|Capture|Key:|Input script|FrameDiff|FrameKey|FrameOrder|FrameDrop|CullStat|QueueStat|Video recording)" |
 			ForEach-Object { $_.Line } | Set-Content (Join-Path $out "trace.txt")
 	}
 	if (Test-Path $videos) {

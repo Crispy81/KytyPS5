@@ -8,8 +8,8 @@
 	},
 	"configs": [
 		{
-			"name": "walk-diff-a",
-			"env": { "KYTY_OVERLAY_HIDDEN": "1", "KYTY_FRAME_DIFF": "122-162" },
+			"name": "walk-base",
+			"env": { "KYTY_OVERLAY_HIDDEN": "1", "KYTY_QUEUE_STATS": "1" },
 			"backup_saves": true,
 			"walk": true,
 			"bursts": [125, 140, 155],
@@ -17,8 +17,8 @@
 			"measure_seconds": 45
 		},
 		{
-			"name": "walk-diff-b",
-			"env": { "KYTY_OVERLAY_HIDDEN": "1", "KYTY_FRAME_DIFF": "122-162" },
+			"name": "walk-compute-first",
+			"env": { "KYTY_OVERLAY_HIDDEN": "1", "KYTY_QUEUE_STATS": "1", "KYTY_COMPUTE_FIRST": "1" },
 			"backup_saves": true,
 			"walk": true,
 			"bursts": [125, 140, 155],
