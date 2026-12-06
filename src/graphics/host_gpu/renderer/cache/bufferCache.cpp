@@ -1337,6 +1337,7 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 	if (accumulate_stream_score) {
 		new_buffer.IncreaseStreamScore(overlap.StreamScore() + 1);
 	}
+	new_buffer.bda_pinned = new_buffer.bda_pinned || overlap.bda_pinned;
 	if (!new_buffer.IsZeroCopy() || !overlap.IsZeroCopy()) {
 		new_buffer.CopyFrom(m_scheduler.Current(), overlap, 0,
 		                    overlap.CpuAddress() - new_buffer.CpuAddress(), overlap.Size());
@@ -1929,6 +1930,11 @@ void BufferCache::RunGarbageCollector() {
 		if (buffer.IsZeroCopy()) {
 			return false;
 		}
+		// A BDA-read buffer evicted here would read as zeros until its next fault creates it
+		// again: whole meshes vanish for a frame, about every age frames.
+		if (buffer.bda_pinned && BdaPinEnabled()) {
+			return false;
+		}
 		m_memory_tracker.ValidateGpuDirtyOwnership(m_gpu_modified_ranges, buffer.CpuAddress(),
 		                                           buffer.Size(), "garbage collection");
 		const bool dirty = m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size());
@@ -1968,6 +1974,27 @@ void BufferCache::RunGarbageCollector() {
 
 void BufferCache::ProcessFaultBuffer() {
 	m_fault_manager.ProcessFaultBuffer();
+}
+
+bool BufferCache::BdaPinEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_BDA_PIN");
+		return text == nullptr || *text != '0';
+	}();
+	return enabled;
+}
+
+void BufferCache::PinForBda(uint64_t vaddr, uint64_t size) {
+	auto it = m_buffers.upper_bound(vaddr);
+	if (it != m_buffers.begin()) {
+		--it;
+	}
+	for (; it != m_buffers.end() && it->first < vaddr + size; ++it) {
+		auto& buffer = m_slot_buffers[it->second];
+		if (buffer.CpuAddress() + buffer.Size() > vaddr) {
+			buffer.bda_pinned = true;
+		}
+	}
 }
 
 void BufferCache::ForceCpuResync(uint64_t vaddr, uint64_t size) {

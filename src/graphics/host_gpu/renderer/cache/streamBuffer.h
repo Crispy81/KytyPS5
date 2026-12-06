@@ -88,6 +88,8 @@ public:
 
 	// BufferCache state lives directly on the resource.
 	bool   is_deleted   = false;
+	// Shaders read it through the BDA page table, where the LRU never sees the use.
+	bool   bda_pinned   = false;
 	int    stream_score = 0;
 	size_t lru_id       = 0;
 	// The last tick whose commands may write the buffer; write_pending until that work records.
