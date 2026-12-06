@@ -546,7 +546,7 @@ foreach ($config in $selected) {
 	$perf | Set-Content (Join-Path $out "perf.txt")
 	if (Test-Path $log) {
 		# Every trace line, kept even when the full log is too large to upload.
-		Select-String -Path $log -Pattern "^(TextureTrace|TraceDraw|TraceDepth|TraceBuf|TraceGpuBuf|TraceSrt|TraceLayers|TraceHeap|TraceWalk|Capture|Key:|Input script|FrameDiff|FrameKey|FrameOrder|FrameDrop|CullStat|QueueStat|Video recording)" |
+		Select-String -Path $log -Pattern "^(TextureTrace|TraceDraw|TraceDepth|TraceBuf|TraceGpuBuf|TraceSrt|TraceLayers|TraceHeap|TraceWalk|Capture|Key:|Input script|FrameDiff|FrameKey|FrameOrder|FrameDrop|CullStat|QueueStat|NanTrace|ExportWatch|Video recording)" |
 			ForEach-Object { $_.Line } | Set-Content (Join-Path $out "trace.txt")
 	}
 	if (Test-Path $videos) {
