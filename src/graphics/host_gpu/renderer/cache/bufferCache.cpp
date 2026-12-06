@@ -1871,6 +1871,43 @@ bool BufferCache::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
 	return m_memory_tracker.IsRegionGpuModified(vaddr, size);
 }
 
+void BufferCache::SupersedeGpuWrites(uint64_t vaddr, uint64_t size) {
+	// KYTY_IMAGE_SUPERSEDES_BUFFER=0 keeps older buffer writes counting as the newest data.
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_IMAGE_SUPERSEDES_BUFFER");
+		return text == nullptr || *text != '0';
+	}();
+	if (!enabled || size == 0 || ZeroCopyEnabled()) {
+		return;
+	}
+	{
+		std::shared_lock lock(m_gpu_modified_mutex);
+		if (!m_gpu_modified_ranges.Intersects(vaddr, size)) {
+			return;
+		}
+	}
+	// Games reuse frame-transient memory: a pass writes it as a buffer, a later pass renders an
+	// image there, and a compute copy then reads the memory raw. The copy must take the image's
+	// texels (Requiem copies its depth pyramid into last frame's this way), and a raw read only
+	// takes them while no GPU buffer write is recorded over the range.
+	std::vector<uint64_t> emptied;
+	{
+		std::unique_lock lock(m_gpu_modified_mutex);
+		m_gpu_modified_ranges.Subtract(vaddr, size);
+		for (auto page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE); page < vaddr + size;
+		     page += TRACKER_PAGE_SIZE) {
+			if (!m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE)) {
+				emptied.push_back(page);
+			}
+		}
+	}
+	for (const auto page: emptied) {
+		if (m_memory_tracker.IsRegionGpuModified(page, TRACKER_PAGE_SIZE)) {
+			m_memory_tracker.UnmarkRegionAsGpuModified(page, TRACKER_PAGE_SIZE);
+		}
+	}
+}
+
 bool BufferCache::HasGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
 	return m_gpu_modified_ranges.Intersects(vaddr, size);
 }

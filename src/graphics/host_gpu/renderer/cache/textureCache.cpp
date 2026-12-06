@@ -2061,6 +2061,9 @@ void TextureCache::CommitGpuWrite(Image& image) {
 	image.MarkGpuModified();
 	image.gpu_write_serial++;
 	image.tick_gpu_written = m_gc_tick;
+	if (!image.depth_id) {
+		m_buffer_cache.SupersedeGpuWrites(image.info.data.address, image.info.data.size);
+	}
 }
 
 bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
