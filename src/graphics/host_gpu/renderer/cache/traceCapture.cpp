@@ -332,6 +332,9 @@ void WriteImage(uint32_t trace, const std::string& label, uint64_t frame, uint32
 			}
 		}
 		const bool hdr        = peak > 1.5;
+		// Signed normalized data (motion vectors, normals) shows -1..1 as 0..255, so 0 is grey.
+		const bool snorm = vk::to_string(format).find("Snorm") != std::string::npos;
+		if (snorm) note += " snorm=x*0.5+0.5";
 		bool       alpha_used = false;
 		uint8_t    alpha_first = 0;
 		for (uint64_t i = 0; i < texels; i++) {
@@ -366,6 +369,7 @@ void WriteImage(uint32_t trace, const std::string& label, uint64_t frame, uint32
 			for (uint32_t c = 0; c < 3; c++) {
 				double v = c < channels ? value[c] : (channels == 1 ? value[0] : 0.0);
 				if (hdr && v > 0.0) v = v / (1.0 + v) * 2.0;
+				if (snorm) v = v * 0.5 + 0.5;
 				px[c] = ToByte(v);
 			}
 			if (channels == 4) {
@@ -405,7 +409,14 @@ void WriteImage(uint32_t trace, const std::string& label, uint64_t frame, uint32
 		WritePng(dir / (name + "_alpha.png"), static_cast<int>(w), static_cast<int>(h), 1, alpha);
 		g_state.files++;
 	}
-	IndexLine(base + note + " -> " + name + ".png" + (alpha.empty() ? "" : " +alpha"));
+	// KYTY_CAPTURE_RAW=1 also keeps the texels as they are (linear, width*height*texel bytes).
+	static const bool raw = EnvNumber("KYTY_CAPTURE_RAW", 0) != 0;
+	if (raw) {
+		WriteFile(dir / (name + ".raw"), data.data(), static_cast<size_t>(texels * stride));
+		g_state.files++;
+	}
+	IndexLine(base + note + " -> " + name + ".png" + (alpha.empty() ? "" : " +alpha") +
+	          (raw ? " +raw" : ""));
 }
 
 } // namespace
