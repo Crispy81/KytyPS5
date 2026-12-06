@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 
+#include "common/alignment.h"
 #include "common/assert.h"
 #include "common/hostException.h"
 #include "loader/x64InstructionEmulator.h"
@@ -267,6 +268,16 @@ bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
 	return true;
 }
 
+namespace {
+bool BdaPrebackEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_BDA_PREBACK");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+} // namespace
+
 bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	// Host I/O into the range, even one running past its mapping, would fail on its inaccessible
 	// pages, and a later write-back would overwrite it.
@@ -275,6 +286,12 @@ bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 		return false;
 	}
 	WatchAddressLog("host-write", vaddr, size, 0);
+	if (BdaPrebackEnabled()) {
+		const auto begin = Common::AlignDown(vaddr, BufferCache::CACHING_PAGESIZE);
+		const auto end   = Common::AlignUp(vaddr + size, BufferCache::CACHING_PAGESIZE);
+		std::lock_guard lock(m_preback_mutex);
+		m_preback.Add(begin, end - begin);
+	}
 	m_buffer_cache.InvalidateMemory(vaddr, size);
 	m_texture_cache.InvalidateMemory(vaddr, size);
 	m_image_heap.InvalidateMemory(vaddr, size);
@@ -340,9 +357,40 @@ void RenderContext::PrepareBda() {
 	m_fault_process_pending = true;
 }
 
+void RenderContext::PrebackBda() {
+	if (!BdaPrebackEnabled()) {
+		return;
+	}
+	const auto ranges = [this] {
+		std::lock_guard lock(m_preback_mutex);
+		return std::exchange(m_preback, {});
+	}();
+	// Shaders read runtime-addressed memory through the BDA page table; a page no buffer backs
+	// reads as zero the first time. Data the game loads from files is backed before it is used.
+	constexpr uint64_t chunk = uint64_t {64} << 20u;
+	ranges.ForEach([this](uint64_t start, uint64_t end) {
+		for (auto at = start; at < end; at += chunk) {
+			const auto size = std::min(chunk, end - at);
+			if (!IsMapped(at, size)) {
+				continue;
+			}
+			(void)m_buffer_cache.FindBuffer(at, size);
+			m_buffer_cache.PinForBda(at, size);
+			m_preback_bytes += size;
+			m_preback_ranges++;
+		}
+	});
+	if ((++m_preback_tick % 300u) == 0u && m_preback_ranges != m_preback_logged) {
+		m_preback_logged = m_preback_ranges;
+		LOGF("BdaPreback: %" PRIu64 " ranges, %" PRIu64 " MiB backed so far\n", m_preback_ranges,
+		     m_preback_bytes >> 20u);
+	}
+}
+
 void RenderContext::RunGarbageCollector() {
 	ReportNanTrace();
 	ReportExportWatch();
+	PrebackBda();
 	if (m_fault_process_pending) {
 		m_fault_process_pending = false;
 		m_buffer_cache.ProcessFaultBuffer();

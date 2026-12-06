@@ -21,6 +21,7 @@
 
 #include <array>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <utility>
 #include <vector>
@@ -70,6 +71,8 @@ public:
 	void               PrepareBda();
 	void               RunGarbageCollector();
 	void               ReportNanTrace();
+	// KYTY_BDA_PREBACK=1: backs host-written (file read) ranges with pinned buffers each frame.
+	void               PrebackBda();
 	void               ReportExportWatch();
 
 	void AddInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id);
@@ -103,6 +106,12 @@ private:
 	std::unique_ptr<GuestGpu> m_gpu;
 	VideoOut::VideoOutDriver* m_video_out = nullptr;
 	bool                      m_fault_process_pending = false;
+	std::mutex                m_preback_mutex;
+	RangeSet                  m_preback;
+	uint64_t                  m_preback_bytes  = 0;
+	uint64_t                  m_preback_ranges = 0;
+	uint64_t                  m_preback_logged = 0;
+	uint32_t                  m_preback_tick   = 0;
 
 	std::unique_ptr<RayTracing> m_ray_tracing;
 	// NaN trace (diagnostics): device-address buffer the instrumented shaders write, per target.

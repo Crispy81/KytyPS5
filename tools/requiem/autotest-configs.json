@@ -8,19 +8,15 @@
 	},
 	"configs": [
 		{
-			"name": "walk-nan-trace",
-			"env": {
-				"KYTY_OVERLAY_HIDDEN": "1",
-				"KYTY_INDIRECT_SKIP": "0",
-				"KYTY_NAN_TRACE_SHADER": "9b5d2cab28607477,d56e9edf22d67b77,8bb17c0a352f4c27,d27bc92026350478"
-			},
+			"name": "walk-base",
+			"env": { "KYTY_OVERLAY_HIDDEN": "1" },
 			"backup_saves": true,
 			"walk": true,
 			"measure_seconds": 60
 		},
 		{
-			"name": "walk-export-watch",
-			"env": { "KYTY_OVERLAY_HIDDEN": "1", "KYTY_INDIRECT_SKIP": "0", "KYTY_EXPORT_WATCH": "1" },
+			"name": "walk-preback",
+			"env": { "KYTY_OVERLAY_HIDDEN": "1", "KYTY_BDA_PREBACK": "1" },
 			"backup_saves": true,
 			"walk": true,
 			"measure_seconds": 60
