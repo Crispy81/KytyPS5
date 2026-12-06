@@ -633,11 +633,7 @@ void TextureCache::DeleteImage(ImageId id) {
 	}
 	m_download_images.erase(id);
 	if (image.info.metadata.kind == ImageMetadataKind::Htile) {
-		// Only the last image to acquire an HTile range releases its clear state.
-		const auto metadata = m_surface_metas.find(image.info.metadata.range.address);
-		if (metadata != m_surface_metas.end() && metadata->second.owner == id) {
-			m_surface_metas.erase(metadata);
-		}
+		ReleaseMeta(id, image.info.metadata.range.address);
 	}
 	UnregisterImage(id);
 	if (m_scheduler.Active()) {
@@ -1097,8 +1093,14 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	    cached.info.metadata.kind == ImageMetadataKind::Htile &&
 	    info.metadata.range.address == cached.info.metadata.range.address) {
 		const auto metadata = m_surface_metas.find(info.metadata.range.address);
-		if (metadata != m_surface_metas.end() && metadata->second.owner == cached_id) {
-			metadata->second.owner = replacement_id;
+		if (metadata != m_surface_metas.end()) {
+			auto& users = metadata->second.users;
+			if (std::ranges::find(users, replacement_id) == users.end()) {
+				users.push_back(replacement_id);
+			}
+			if (metadata->second.owner == cached_id) {
+				metadata->second.owner = replacement_id;
+			}
 		}
 	}
 	FreeImage(cached_id);
@@ -2013,6 +2015,11 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 	if (desc.info.pixel_format == image.info.pixel_format) {
 		image.info.stencil = desc.info.stencil;
 	}
+	if (image.info.metadata.kind == ImageMetadataKind::Htile &&
+	    (desc.info.metadata.kind != ImageMetadataKind::Htile ||
+	     desc.info.metadata.range.address != image.info.metadata.range.address)) {
+		ReleaseMeta(id, image.info.metadata.range.address);
+	}
 	image.info.metadata = desc.info.metadata;
 	if (desc.info.HasMetadata()) {
 		const auto [metadata, inserted] = m_surface_metas.try_emplace(desc.info.metadata.range.address);
@@ -2023,6 +2030,9 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 			metadata->second.clear_mask.set();
 		}
 		metadata->second.owner = id;
+		if (std::ranges::find(metadata->second.users, id) == metadata->second.users.end()) {
+			metadata->second.users.push_back(id);
+		}
 	}
 	RefreshImage(id);
 	CommitGpuWrite(image);
@@ -2594,6 +2604,59 @@ uint64_t TextureCache::MetaRangeSize(uint64_t address) {
 		return 0;
 	}
 	return owner->info.metadata.range.size;
+}
+
+bool TextureCache::ClaimMetaRange(uint64_t address, uint64_t size) {
+	std::scoped_lock lock {m_lock};
+	const auto       found = m_surface_metas.find(address);
+	if (found == m_surface_metas.end() || size == 0) {
+		return false;
+	}
+	auto&      meta    = found->second;
+	const auto matches = [&](ImageId id) {
+		const auto* image = m_slot_images.try_get(id);
+		return image != nullptr && image->registered &&
+		       image->info.metadata.kind == ImageMetadataKind::Htile &&
+		       image->info.metadata.range.address == address &&
+		       image->info.metadata.range.size == size;
+	};
+	if (meta.owner && matches(meta.owner)) {
+		return true;
+	}
+	for (auto it = meta.users.rbegin(); it != meta.users.rend(); ++it) {
+		if (matches(*it)) {
+			static std::atomic_uint logged = 0;
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+				LOGF("TextureCache: HTile 0x%010" PRIx64 " clear goes to depth image %u (owner %u)\n",
+				     address, static_cast<uint32_t>(it->index), static_cast<uint32_t>(meta.owner.index));
+			}
+			meta.owner = *it;
+			return true;
+		}
+	}
+	return false;
+}
+
+void TextureCache::ReleaseMeta(ImageId id, uint64_t address) {
+	const auto found = m_surface_metas.find(address);
+	if (found == m_surface_metas.end()) {
+		return;
+	}
+	auto& meta = found->second;
+	std::erase(meta.users, id);
+	if (meta.owner != id) {
+		return;
+	}
+	// Hand the clear state to another live user of the range; only the last user drops it.
+	for (auto it = meta.users.rbegin(); it != meta.users.rend(); ++it) {
+		const auto* image = m_slot_images.try_get(*it);
+		if (image != nullptr && image->info.metadata.kind == ImageMetadataKind::Htile &&
+		    image->info.metadata.range.address == address) {
+			meta.owner = *it;
+			return;
+		}
+	}
+	m_surface_metas.erase(found);
 }
 
 bool TextureCache::ClearMeta(uint64_t address) {

@@ -1859,6 +1859,16 @@ static constexpr auto MakeContextIndirectTable() {
 	table[Pm4::SPI_BARYC_CNTL]    = [](KYTY_HW_REG_ARGS) { cp.GetCtx().SetBarycCntl(value); };
 
 	table[Pm4::DB_SHADER_CONTROL] = [](KYTY_HW_REG_ARGS) {
+		// STENCIL_TEST_VAL_EXPORT_ENABLE (bit 1) and STENCIL_OP_VAL_EXPORT_ENABLE (bit 2) let the
+		// pixel shader choose the stencil value. Not emulated yet: report the first uses.
+		if ((value & 0x6u) != 0) {
+			static std::atomic_uint logged = 0;
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+				LOGF("Warning: DB_SHADER_CONTROL 0x%08" PRIx32 " exports stencil from the shader"
+				     " (not emulated)\n",
+				     value);
+			}
+		}
 		HW::DepthShaderControl db_shader_control {};
 		db_shader_control.shader_z_behavior = KYTY_PM4_GET(value, DB_SHADER_CONTROL, Z_ORDER);
 		db_shader_control.shader_kill_enable =

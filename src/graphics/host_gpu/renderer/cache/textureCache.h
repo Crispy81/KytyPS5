@@ -98,6 +98,8 @@ public:
 	// Size of the HTile range registered at the address while its depth image still owns it;
 	// 0 when no live image does.
 	[[nodiscard]] uint64_t MetaRangeSize(uint64_t address);
+	// Whether a live depth image uses exactly this HTile range; that image becomes its owner.
+	[[nodiscard]] bool ClaimMetaRange(uint64_t address, uint64_t size);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
 
 	void UnmapMemory(uint64_t address, uint64_t size);
@@ -115,7 +117,12 @@ private:
 		std::bitset<8192> clear_mask;
 		// The depth image that last acquired this HTile range.
 		ImageId owner;
+		// Every live depth image whose HTile is this range. Shots alias one HTile range with
+		// several depth images; freeing one must not drop the clear state of the others.
+		std::vector<ImageId> users;
 	};
+
+	void ReleaseMeta(ImageId id, uint64_t address);
 
 	struct OverlapResult {
 		ImageId image;

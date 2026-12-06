@@ -87,8 +87,8 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 				// metadata clear; consuming any other drops the dispatch's real writes (a work
 				// queue that is then never reset hangs the GPU, a larger buffer is never filled).
 				const auto base      = descriptor.Base48();
-				const auto meta_size = cache.MetaRangeSize(base);
-				if (meta_size != 0 && descriptor.GetSize() == meta_size && cache.ClearMeta(base)) {
+				const auto meta_size = descriptor.GetSize();
+				if (cache.ClaimMetaRange(base, meta_size) && cache.ClearMeta(base)) {
 					m_context.GetCommandScheduler().TraceGpuWork("meta-clear", program.shader_hash, 0,
 					                                             base, meta_size, 0);
 					return true;
