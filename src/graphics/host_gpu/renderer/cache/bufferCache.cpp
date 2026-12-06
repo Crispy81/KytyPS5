@@ -1932,7 +1932,13 @@ void BufferCache::RunGarbageCollector() {
 		}
 		// A BDA-read buffer evicted here would read as zeros until its next fault creates it
 		// again: whole meshes vanish for a frame, about every age frames.
-		if (buffer.bda_pinned && BdaPinEnabled()) {
+		if (buffer.bda_pinned && BdaPinMode() != 0) {
+			if (BdaPinMode() == 2 && tick - buffer.bda_refresh_tick >= age &&
+			    !m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size())) {
+				buffer.bda_refresh_tick = tick;
+				m_memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddress(), buffer.Size());
+				QueueBdaSync(buffer.CpuAddress(), buffer.Size());
+			}
 			return false;
 		}
 		m_memory_tracker.ValidateGpuDirtyOwnership(m_gpu_modified_ranges, buffer.CpuAddress(),
@@ -1976,12 +1982,12 @@ void BufferCache::ProcessFaultBuffer() {
 	m_fault_manager.ProcessFaultBuffer();
 }
 
-bool BufferCache::BdaPinEnabled() {
-	static const bool enabled = [] {
+int BufferCache::BdaPinMode() {
+	static const int mode = [] {
 		const char* text = std::getenv("KYTY_BDA_PIN");
-		return text == nullptr || *text != '0';
+		return text == nullptr || *text == '\0' ? 2 : std::clamp(std::atoi(text), 0, 2);
 	}();
-	return enabled;
+	return mode;
 }
 
 void BufferCache::PinForBda(uint64_t vaddr, uint64_t size) {
@@ -1991,8 +1997,9 @@ void BufferCache::PinForBda(uint64_t vaddr, uint64_t size) {
 	}
 	for (; it != m_buffers.end() && it->first < vaddr + size; ++it) {
 		auto& buffer = m_slot_buffers[it->second];
-		if (buffer.CpuAddress() + buffer.Size() > vaddr) {
-			buffer.bda_pinned = true;
+		if (buffer.CpuAddress() + buffer.Size() > vaddr && !buffer.bda_pinned) {
+			buffer.bda_pinned       = true;
+			buffer.bda_refresh_tick = m_gc_tick;
 		}
 	}
 }

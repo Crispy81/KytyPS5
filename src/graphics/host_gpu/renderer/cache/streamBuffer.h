@@ -90,6 +90,8 @@ public:
 	bool   is_deleted   = false;
 	// Shaders read it through the BDA page table, where the LRU never sees the use.
 	bool   bda_pinned   = false;
+	// Garbage-collection tick of its last refresh from guest memory (KYTY_BDA_PIN=2).
+	uint64_t bda_refresh_tick = 0;
 	int    stream_score = 0;
 	size_t lru_id       = 0;
 	// The last tick whose commands may write the buffer; write_pending until that work records.

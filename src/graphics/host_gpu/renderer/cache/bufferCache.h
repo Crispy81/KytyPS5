@@ -121,9 +121,11 @@ public:
 	// Diagnostic: treat a range as CPU-written, so its next use uploads it again.
 	void ForceCpuResync(uint64_t vaddr, uint64_t size);
 	// GPU thread: the buffers over a range a shader faulted on through BDA stay out of garbage
-	// collection, which only sees bound uses (KYTY_BDA_PIN=0 turns this off).
+	// collection, which only sees bound uses. KYTY_BDA_PIN: 0 evicts them as before; 1 keeps
+	// them; 2 (default) keeps them and, where eviction would have run, uploads their guest bytes
+	// again instead, as recreating them did.
 	void PinForBda(uint64_t vaddr, uint64_t size);
-	[[nodiscard]] static bool BdaPinEnabled();
+	[[nodiscard]] static int BdaPinMode();
 	// Experimental (KYTY_ASYNC_READBACKS=1): a guest CPU read of GPU-written memory starts
 	// the download and returns at once with the bytes already in memory.
 	void ReadMemoryAsync(uint64_t vaddr, uint64_t size);
