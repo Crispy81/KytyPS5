@@ -384,6 +384,8 @@ static void ShaderGetStaticInputInfoPS(
 	ps_info.ps_stencil_export_enable =
 	    ShaderStencilExportSupported() &&
 	    (db.shader_stencil_test_export_enable || db.shader_stencil_op_export_enable);
+	ps_info.ps_stencil_export_op = ps_info.ps_stencil_export_enable &&
+	                               db.shader_stencil_op_export_enable;
 	ps_info.ps_early_z = db.depth_before_shader ||
 	                     (db.shader_z_behavior == 1 && !db.shader_kill_enable &&
 	                      !db.shader_z_export_enable && !db.shader_mask_export_enable &&
@@ -530,6 +532,7 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 	key.push_back(static_cast<uint32_t>(info.ps_depth_export_enable));
 	key.push_back(static_cast<uint32_t>(info.ps_sample_mask_export_enable));
 	key.push_back(static_cast<uint32_t>(info.ps_stencil_export_enable));
+	key.push_back(static_cast<uint32_t>(info.ps_stencil_export_op));
 	key.push_back(static_cast<uint32_t>(info.ps_early_z));
 	key.push_back(static_cast<uint32_t>(info.dual_source_blending));
 	key.push_back(static_cast<uint32_t>(info.object_primitive_id));

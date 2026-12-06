@@ -230,6 +230,8 @@ struct ShaderPixelInputInfo {
 	bool                                           ps_depth_export_enable       = false;
 	bool                                           ps_sample_mask_export_enable = false;
 	bool                                           ps_stencil_export_enable     = false;
+	// MRTZ.y holds the test value in bits 7:0 and the operation value in bits 15:8.
+	bool                                           ps_stencil_export_op         = false;
 	bool                                           ps_sample_shading            = false;
 	bool                                           dual_source_blending         = false;
 	bool                                           object_primitive_id          = false;

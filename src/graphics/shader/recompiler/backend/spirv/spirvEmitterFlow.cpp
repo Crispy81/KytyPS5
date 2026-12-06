@@ -558,10 +558,20 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 				state.builder.AddFunction(spv::OpStore, state.depth_variable, f32);
 			}
 			if ((exp.en & 2u) != 0u && state.stencil_ref_variable != 0) {
-				// 32-bit Z formats carry the stencil value in the low bits of MRTZ.y.
-				const auto raw   = ExportRawComponent(ctx, data, 1);
+				// MRTZ.y: test value in bits 7:0, operation value in bits 15:8. Vulkan has one
+				// reference, so an exported operation value takes it.
+				auto raw = ExportRawComponent(ctx, data, 1);
+				if (state.input_info.pixel->ps_stencil_export_op) {
+					const auto shifted = state.builder.AllocateId();
+					state.builder.AddFunction(spv::OpShiftRightLogical, TypeU32(state), shifted, raw,
+					                          ConstantU32(state, 8));
+					raw = shifted;
+				}
+				const auto masked = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpBitwiseAnd, TypeU32(state), masked, raw,
+				                          ConstantU32(state, 0xff));
 				const auto value = state.builder.AllocateId();
-				state.builder.AddFunction(spv::OpBitcast, TypeI32(state), value, raw);
+				state.builder.AddFunction(spv::OpBitcast, TypeI32(state), value, masked);
 				state.builder.AddFunction(spv::OpStore, state.stencil_ref_variable, value);
 			}
 			if ((exp.en & 4u) != 0u && state.sample_mask_variable != 0) {
