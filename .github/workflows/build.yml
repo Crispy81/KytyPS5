@@ -181,11 +181,10 @@ jobs:
   requiem-autotest:
     name: Requiem autotest (test PC)
     needs: windows
+    # Manual only: the owner tests builds by hand (pushes no longer start the game on the test PC).
     if: >-
       github.repository == 'Crispy81/KytyPS5' &&
-      ((github.event_name == 'pull_request' && github.head_ref == 'fix/requiem-tiles' &&
-        github.event.pull_request.head.repo.full_name == github.repository) ||
-       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/requiem-tiles'))
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/requiem-tiles'
     runs-on: [self-hosted, Windows, requiem]
     timeout-minutes: 90
     permissions:
