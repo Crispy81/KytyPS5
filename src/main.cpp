@@ -12,6 +12,7 @@
 #include <cstring>
 #include <cstdio>
 #include <filesystem>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -51,7 +52,61 @@ struct DefaultSwitches {
 		return std::search(buffer, buffer + size, "PPSA31246", "PPSA31246" + 9) != buffer + size;
 #endif
 	}
+	// kyty_switches.txt beside the emulator: NAME=VALUE lines (# comments) set before anything
+	// reads them, so switches reach the emulator however it is launched. They override the
+	// environment. KYTY_NO_SWITCH_FILE=1 (the autotest) skips the file.
+	static void LoadSwitchFile() {
+		if (const char* skip = std::getenv("KYTY_NO_SWITCH_FILE");
+		    skip != nullptr && *skip != '\0' && *skip != '0') {
+			return;
+		}
+		std::string file = "kyty_switches.txt";
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		char       path[MAX_PATH] {};
+		const auto length = GetModuleFileNameA(nullptr, path, MAX_PATH);
+		if (length != 0 && length < MAX_PATH) {
+			const std::string exe(path, length);
+			const auto        slash = exe.find_last_of("\\/");
+			if (slash != std::string::npos) {
+				file = exe.substr(0, slash + 1) + file;
+			}
+		}
+#endif
+		std::FILE* input = std::fopen(file.c_str(), "r");
+		if (input == nullptr) {
+			return;
+		}
+		char line[512];
+		while (std::fgets(line, sizeof(line), input) != nullptr) {
+			std::string text(line);
+			if (text.rfind("\xEF\xBB\xBF", 0) == 0) {
+				text.erase(0, 3);
+			}
+			while (!text.empty() && (text.back() == '\n' || text.back() == '\r' ||
+			                         text.back() == ' ' || text.back() == '\t')) {
+				text.pop_back();
+			}
+			const auto start = text.find_first_not_of(" \t");
+			if (start == std::string::npos || text[start] == '#') {
+				continue;
+			}
+			const auto equals = text.find('=', start);
+			if (equals == std::string::npos || equals == start) {
+				continue;
+			}
+			const auto name  = text.substr(start, equals - start);
+			const auto value = text.substr(equals + 1);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+			_putenv_s(name.c_str(), value.c_str());
+#else
+			setenv(name.c_str(), value.c_str(), 1);
+#endif
+			std::printf("kyty_switches.txt: %s=%s\n", name.c_str(), value.c_str());
+		}
+		std::fclose(input);
+	}
 	DefaultSwitches() {
+		LoadSwitchFile();
 		if (!ForRequiem()) {
 			return;
 		}

@@ -23,6 +23,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# The user's kyty_switches.txt in the test folder must not change test runs.
+$env:KYTY_NO_SWITCH_FILE = "1"
 # Windows PowerShell 5.1 leaves $PSScriptRoot empty in parameter defaults.
 if (-not $Configs) { $Configs = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) "autotest-configs.json" }
 
