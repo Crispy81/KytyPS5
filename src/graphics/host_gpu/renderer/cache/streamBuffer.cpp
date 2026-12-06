@@ -89,6 +89,14 @@ bool ZeroCopyRequested() {
 	return enabled;
 }
 
+bool BdaFallbackRequested() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_BDA_FALLBACK");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+
 namespace {
 
 // Guest memory imported in fixed chunks of the backing store, each once, so buffers bind inside
@@ -229,6 +237,80 @@ bool Buffer::ImportGuestMemory(const vk::BufferCreateInfo& buffer_info, uint64_t
 		return true;
 	}
 	return false;
+}
+
+namespace {
+// KYTY_BDA_FALLBACK: one buffer over each imported backing-store chunk, for its device address.
+struct BackingView {
+	bool              tried   = false;
+	vk::Buffer        buffer  = nullptr;
+	vk::DeviceAddress address = 0;
+};
+std::unordered_map<uint64_t, BackingView> g_backing_views;
+uint32_t                                  g_backing_views_ok     = 0;
+uint32_t                                  g_backing_views_failed = 0;
+} // namespace
+
+vk::DeviceAddress BackingDeviceAddress(GraphicContext& graphics, uint64_t alias) {
+	if (!graphics.external_memory_host_enabled) {
+		return 0;
+	}
+	const auto store_base = LibKernel::Memory::BackingAliasBase();
+	const auto store_end  = store_base + LibKernel::Memory::BackingAliasSize();
+	if (alias < store_base || alias >= store_end) {
+		return 0;
+	}
+	const auto chunk      = (alias - store_base) / ImportChunkSize;
+	const auto chunk_base = store_base + chunk * ImportChunkSize;
+	const auto chunk_end  = std::min(store_end, chunk_base + ImportChunkSize);
+	std::scoped_lock lock(g_import_mutex);
+	auto& view = g_backing_views[chunk];
+	if (!view.tried) {
+		view.tried = true;
+		for (const auto handle_type: {vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT,
+		                              vk::ExternalMemoryHandleTypeFlagBits::eHostMappedForeignMemoryEXT}) {
+			vk::ExternalMemoryBufferCreateInfo external {};
+			external.handleTypes = handle_type;
+			vk::BufferCreateInfo info {};
+			info.size  = chunk_end - chunk_base;
+			info.usage = vk::BufferUsageFlagBits::eStorageBuffer |
+			             vk::BufferUsageFlagBits::eShaderDeviceAddress;
+			info.pNext = &external;
+			vk::Buffer buffer = nullptr;
+			if (graphics.device.createBuffer(&info, nullptr, &buffer) != vk::Result::eSuccess) {
+				continue;
+			}
+			const auto requirements = graphics.device.getBufferMemoryRequirements(buffer);
+			auto&      entry        = g_import_chunks[chunk];
+			if (entry.memory == nullptr) {
+				vk::ExternalMemoryHandleTypeFlagBits used {};
+				uint32_t                             type_bits = 0;
+				entry.memory      = ImportRange(graphics, chunk_base, chunk_end,
+				                                requirements.memoryTypeBits, used, type_bits);
+				entry.handle_type = used;
+				entry.type_bits   = type_bits;
+			}
+			if (entry.memory != nullptr && entry.handle_type == handle_type &&
+			    (entry.type_bits & requirements.memoryTypeBits) != 0 &&
+			    requirements.size <= chunk_end - chunk_base &&
+			    graphics.device.bindBufferMemory(buffer, entry.memory, 0) == vk::Result::eSuccess) {
+				vk::BufferDeviceAddressInfo address_info {};
+				address_info.buffer = buffer;
+				view.buffer         = buffer;
+				view.address        = graphics.device.getBufferAddress(address_info);
+				break;
+			}
+			graphics.device.destroyBuffer(buffer);
+		}
+		const bool ok    = view.address != 0;
+		const auto count = ++(ok ? g_backing_views_ok : g_backing_views_failed);
+		if (count <= 4 || (count & (count - 1)) == 0) {
+			LOGF("BdaFallback: backing chunk %" PRIu64 " (0x%016" PRIx64 " size=0x%" PRIx64
+			     ") %s (#%u)\n",
+			     chunk, chunk_base, chunk_end - chunk_base, ok ? "imported" : "import failed", count);
+		}
+	}
+	return view.address == 0 ? 0 : view.address + (alias - chunk_base);
 }
 
 Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,

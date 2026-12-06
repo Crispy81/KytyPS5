@@ -1435,19 +1435,28 @@ void DefineGetBdaPointer(EmitterState& state) {
 	state.builder.AddFunction(spv::OpLoad, type, entry, entry_pointer);
 	const auto unbacked =
 	    Binary(state, spv::OpIEqual, TypeBool(state), entry, ConstantU64(state, 0));
+	// Bit 0 tags a fallback entry (KYTY_BDA_FALLBACK): the guest's own bytes, read in place while
+	// the page is reported so that a buffer takes over.
+	const auto fallback = Binary(
+	    state, spv::OpINotEqual, TypeBool(state),
+	    Binary(state, spv::OpBitwiseAnd, type, entry, ConstantU64(state, 1)), ConstantU64(state, 0));
+	const auto report = Binary(state, spv::OpLogicalOr, TypeBool(state), unbacked, fallback);
 	const auto fault_label = state.builder.AllocateId();
 	const auto merge_label = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpSelectionMerge, merge_label, spv::SelectionControlMaskNone);
-	state.builder.AddFunction(spv::OpBranchConditional, unbacked, fault_label, merge_label);
+	state.builder.AddFunction(spv::OpBranchConditional, report, fault_label, merge_label);
 
 	EmitLabel(state, fault_label);
 	RecordBdaFault(state, page);
-	state.builder.AddFunction(spv::OpReturnValue, ConstantU64(state, 0));
+	state.builder.AddFunction(spv::OpBranch, merge_label);
 
 	EmitLabel(state, merge_label);
 	const auto offset = Binary(state, spv::OpBitwiseAnd, type, address,
 	                           ConstantU64(state, BufferCache::CACHING_PAGESIZE - 1));
-	state.builder.AddFunction(spv::OpReturnValue, Binary(state, spv::OpIAdd, type, entry, offset));
+	const auto base = Binary(state, spv::OpBitwiseAnd, type, entry, ConstantU64(state, ~uint64_t {1}));
+	state.builder.AddFunction(
+	    spv::OpReturnValue,
+	    Select(state, type, unbacked, ConstantU64(state, 0), Binary(state, spv::OpIAdd, type, base, offset)));
 	state.builder.AddFunction(spv::OpFunctionEnd);
 }
 

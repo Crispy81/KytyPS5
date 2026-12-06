@@ -125,6 +125,12 @@ public:
 	// them; 2 (default) keeps them and, where eviction would have run, uploads their guest bytes
 	// again instead, as recreating them did.
 	void PinForBda(uint64_t vaddr, uint64_t size);
+	// KYTY_BDA_FALLBACK: pages of a mapped range that no buffer backs read guest memory in place
+	// (tagged page-table entries) until a buffer takes over. Any thread queues; the GPU thread
+	// writes the entries in SynchronizeBda.
+	void QueueBdaFallback(uint64_t vaddr, uint64_t size);
+	// GPU thread: an unmapped range's pages without a buffer read zero again.
+	void ClearBdaFallback(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] static int BdaPinMode();
 	// Experimental (KYTY_ASYNC_READBACKS=1): a guest CPU read of GPU-written memory starts
 	// the download and returns at once with the bytes already in memory.
@@ -294,6 +300,11 @@ private:
 	Common::LeastRecentlyUsedCache<BufferId, uint64_t> m_lru_cache;
 	BufferMap                                         m_buffers;
 	PageTable                                         m_page_table;
+	void       WriteBdaFallback(uint64_t vaddr, uint64_t size, bool clear);
+	std::mutex m_bda_fallback_mutex;
+	RangeSet   m_bda_fallback;
+	uint64_t   m_bda_fallback_pages  = 0;
+	uint64_t   m_bda_fallback_logged = 0;
 	RangeSet                                          m_gpu_modified_ranges;
 	// The GPU thread writes m_gpu_modified_ranges under the exclusive lock and reads it without;
 	// other threads read under the shared lock.

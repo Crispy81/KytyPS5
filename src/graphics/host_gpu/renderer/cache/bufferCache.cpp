@@ -17,6 +17,7 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <utility>
 #include <vector>
 #include <xxhash.h>
 #include <immintrin.h>
@@ -299,6 +300,9 @@ void BufferCache::ChangeRegister(BufferId id) {
 		m_lru_cache.Free(buffer.lru_id);
 		m_bda_pagetable_buffer.Fill(table_offset,
 		                            size_pages * sizeof(vk::DeviceAddress), 0);
+		if (BdaFallbackRequested()) {
+			WriteBdaFallback(buffer.CpuAddress(), buffer.Size(), false);
+		}
 		buffer.is_deleted = true;
 	}
 }
@@ -2023,8 +2027,88 @@ void BufferCache::QueueBdaSync(uint64_t vaddr, uint64_t size) {
 	m_bda_sync.Add(begin, end - begin);
 }
 
+void BufferCache::QueueBdaFallback(uint64_t vaddr, uint64_t size) {
+	if (!BdaFallbackRequested()) {
+		return;
+	}
+	const auto begin = Common::AlignDown(vaddr, CACHING_PAGESIZE);
+	const auto end   = Common::AlignUp(vaddr + size, CACHING_PAGESIZE);
+	std::lock_guard lock(m_bda_fallback_mutex);
+	m_bda_fallback.Add(begin, end - begin);
+}
+
+void BufferCache::ClearBdaFallback(uint64_t vaddr, uint64_t size) {
+	if (!BdaFallbackRequested()) {
+		return;
+	}
+	{
+		const auto begin = Common::AlignDown(vaddr, CACHING_PAGESIZE);
+		const auto end   = Common::AlignUp(vaddr + size, CACHING_PAGESIZE);
+		std::lock_guard lock(m_bda_fallback_mutex);
+		m_bda_fallback.Subtract(begin, end - begin);
+	}
+	WriteBdaFallback(vaddr, size, true);
+}
+
+// A page-table entry with bit 0 set points at the guest's own bytes (imported backing store):
+// shaders read it and still report the page, so a buffer replaces it.
+void BufferCache::WriteBdaFallback(uint64_t vaddr, uint64_t size, bool clear) {
+	const auto begin      = Common::AlignDown(vaddr, CACHING_PAGESIZE);
+	const auto end        = Common::AlignUp(vaddr + size, CACHING_PAGESIZE);
+	const auto store_base = LibKernel::Memory::BackingAliasBase();
+	std::vector<vk::DeviceAddress> run;
+	uint64_t                       run_start = 0;
+	const auto flush = [&] {
+		if (!run.empty()) {
+			WriteDataBuffer(m_bda_pagetable_buffer, PageIndex(run_start) * sizeof(vk::DeviceAddress),
+			                run.data(), run.size() * sizeof(vk::DeviceAddress));
+			run.clear();
+		}
+	};
+	for (auto page = begin; page < end; page += CACHING_PAGESIZE) {
+		const auto* owner = m_page_table.Find(page >> PageTable::kPageBits);
+		if ((owner != nullptr && *owner) || !(GuestRange {page, CACHING_PAGESIZE}.Valid())) {
+			flush();
+			continue;
+		}
+		vk::DeviceAddress entry = 0;
+		if (!clear) {
+			const auto alias = LibKernel::Memory::ContiguousBackingAlias(page, CACHING_PAGESIZE);
+			const auto address = alias != 0 && ((alias - store_base) & (CACHING_PAGESIZE - 1)) == 0
+			                         ? BackingDeviceAddress(m_graphics, alias)
+			                         : vk::DeviceAddress {0};
+			if (address != 0 && (address & 3u) == 0) {
+				entry = address | 1u;
+				m_bda_fallback_pages++;
+			}
+		}
+		if (run.empty()) {
+			run_start = page;
+		}
+		run.push_back(entry);
+	}
+	flush();
+}
+
 void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 	ApplyCpuPatches();
+	if (BdaFallbackRequested()) {
+		const auto fallback = [this] {
+			std::lock_guard lock(m_bda_fallback_mutex);
+			return std::exchange(m_bda_fallback, {});
+		}();
+		fallback.ForEach([&](uint64_t begin, uint64_t end) {
+			mapped.ForEachInRange(begin, end - begin, [&](uint64_t start, uint64_t finish) {
+				WriteBdaFallback(start, finish - start, false);
+			});
+		});
+		if (m_bda_fallback_pages != m_bda_fallback_logged &&
+		    (m_bda_fallback_pages >> 16u) != (m_bda_fallback_logged >> 16u)) {
+			LOGF("BdaFallback: %" PRIu64 " page entries written (%" PRIu64 " MiB)\n",
+			     m_bda_fallback_pages, (m_bda_fallback_pages * CACHING_PAGESIZE) >> 20u);
+		}
+		m_bda_fallback_logged = m_bda_fallback_pages;
+	}
 	const auto queued = [this] {
 		std::lock_guard lock(m_bda_sync_mutex);
 		return std::exchange(m_bda_sync, {});

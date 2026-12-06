@@ -412,8 +412,12 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	       acceleration_structure, ray_query, cooperative_matrix, float8] = supported;
 	graphics.memory_budget_ext_enabled = add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 	// KYTY_ZERO_COPY=1: guest buffers import the guest's own memory.
-	if (const char* zero_copy = std::getenv("KYTY_ZERO_COPY");
-	    zero_copy != nullptr && *zero_copy != '\0' && *zero_copy != '0') {
+	// KYTY_BDA_FALLBACK=1: BDA pages without a buffer read imported guest memory.
+	const auto env_on = [](const char* name) {
+		const char* text = std::getenv(name);
+		return text != nullptr && *text != '\0' && *text != '0';
+	};
+	if (env_on("KYTY_ZERO_COPY") || env_on("KYTY_BDA_FALLBACK")) {
 		graphics.external_memory_host_enabled = add(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
 	}
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);

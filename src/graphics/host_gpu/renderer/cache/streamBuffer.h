@@ -38,6 +38,11 @@ enum class MemoryUsage : uint8_t {
 [[nodiscard]] bool HotSysmemEnabled();
 // KYTY_ZERO_COPY=1 (needs VK_EXT_external_memory_host): guest buffers import guest memory.
 [[nodiscard]] bool ZeroCopyRequested();
+// KYTY_BDA_FALLBACK=1 (needs VK_EXT_external_memory_host): BDA pages that no buffer backs read the
+// guest's bytes through imported backing-store memory instead of zeros.
+[[nodiscard]] bool BdaFallbackRequested();
+// KYTY_BDA_FALLBACK: the device address of the guest bytes at host alias `alias`, or zero.
+[[nodiscard]] vk::DeviceAddress BackingDeviceAddress(GraphicContext& graphics, uint64_t alias);
 
 inline constexpr vk::BufferUsageFlags ReadFlags =
     vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eUniformBuffer |
