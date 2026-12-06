@@ -117,6 +117,9 @@ struct DefaultSwitches {
 		    // Unchecked SRT speculation: about 3 fps more. Guesses are checked against the GPU copy
 		    // about once a frame, and words that change stop being guessed.
 		    {"KYTY_SPEC_SRT", "3"},
+		    // Unbacked BDA pages read guest memory in place instead of zeros: without it, streamed
+		    // meshes lose pieces or turn black, differently on every run.
+		    {"KYTY_BDA_FALLBACK", "1"},
 		};
 		for (const auto& [name, value]: defaults) {
 			if (std::getenv(name) != nullptr) {

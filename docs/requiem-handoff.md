@@ -88,6 +88,8 @@ Identical runs differ by about ±1.5 fps, so compare alternating A/B configurati
 
 Off by default unless listed under "Default configuration".
 
+Switches set in PowerShell before starting `kyty_launcher.exe` do not reliably reach the emulator. Put them in `kyty_switches.txt` next to `kyty_emulator.exe` instead, one `NAME=VALUE` per line (`#` starts a comment). The autotest ignores the file (`KYTY_NO_SWITCH_FILE=1`).
+
 | Variable | What it does | Status |
 |---|---|---|
 | `KYTY_PRECISE_FAULTS=1` | When a CPU access faults on bytes the GPU did not write, in a page it did write, the faulting instruction runs single-stepped with the page open. The CPU bytes are diffed and uploaded as patches (`ApplyCpuPatches`) instead of a full GPU drain. Windows only (trap flag in `hostException.cpp`, `PageManager::OpenPage/ClosePage`). | Works, small gain. About 35–50k faults/s still go through two exceptions each. |
@@ -97,6 +99,7 @@ Off by default unless listed under "Default configuration".
 | `KYTY_BAR_VERIFY=1` | Runs the copy-and-drain download as well and compares the bytes. | Diagnostic only (slow). |
 | `KYTY_IMAGE_POOL=1` | Deleted images wait 10 s (up to 1 GiB) to be reused by new images with the same creation parameters (`vma.cpp`). | About 28% reuse. Effect on fps not measured cleanly. **Check whether it causes the black pavement patches (see the bug list below).** |
 | `KYTY_HELD_FILTER=1` | Image-heap elements "held" by another extent at their address retry only when an image registration, unregistration or heap release overlaps their data, plus once per suspend point. Without it, every held element retries `ResolveTexture` on every image creation (`ImageHeap::Rebind`). | **Built but never tested.** Compare `ImageHeap::Rebind` in the sampler, and watch for missing textures. |
+| `KYTY_BDA_FALLBACK=1` | Each mapped page that no buffer backs gets a BDA page-table entry tagged with bit 0, pointing into the guest backing store imported through `VK_EXT_external_memory_host` (64 MiB chunks). Shaders read the real bytes and still report the page, so a pinned buffer takes over. Before this, a first read returned zeros. | Default on. Fixed pedestrians missing pieces, black faces and walls, missing cars and stair landings (different on every run). |
 | `KYTY_OFFTHREAD_READBACK=1` | A game thread that faults on GPU-written bytes waits for and copies its own readback (needs BAR readback). | Default on. |
 | `KYTY_SPEC_SRT=1/2/3` | SRT walker words that held their value are speculated. 1 guarded by a GPU compare and conditional rendering (**device lost, unsolved**), 2 dry run (counts mispredictions: 0.03%), 3 unchecked. | 3 is the default. |
 | `KYTY_WALKER_MEMO=0/1/2` | SRT walker loads read memoized clean pages straight from the backing alias, and remember pages that need the buffer path. 2 also memoizes speculated words and keeps pages across rebinds (measured no faster). | 1 is the default: 11.4 → 14 fps, then 17 with the alias memo. |
