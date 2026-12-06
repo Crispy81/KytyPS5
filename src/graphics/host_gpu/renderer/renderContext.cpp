@@ -367,7 +367,7 @@ void RenderContext::PrebackBda() {
 	}();
 	// Shaders read runtime-addressed memory through the BDA page table; a page no buffer backs
 	// reads as zero the first time. Data the game loads from files is backed before it is used.
-	constexpr uint64_t chunk = uint64_t {64} << 20u;
+	static constexpr uint64_t chunk = uint64_t {64} << 20u;
 	ranges.ForEach([this](uint64_t start, uint64_t end) {
 		for (auto at = start; at < end; at += chunk) {
 			const auto size = std::min(chunk, end - at);
