@@ -6,6 +6,7 @@
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/shader/shader.h"
 #include "libs/agc.h"
 
 #include <algorithm>
@@ -1860,16 +1861,17 @@ static constexpr auto MakeContextIndirectTable() {
 
 	table[Pm4::DB_SHADER_CONTROL] = [](KYTY_HW_REG_ARGS) {
 		// STENCIL_TEST_VAL_EXPORT_ENABLE (bit 1) and STENCIL_OP_VAL_EXPORT_ENABLE (bit 2) let the
-		// pixel shader choose the stencil value. Not emulated yet: report the first uses.
+		// pixel shader choose the stencil value (VK_EXT_shader_stencil_export).
 		if ((value & 0x6u) != 0) {
 			static std::atomic_uint logged = 0;
 			if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-				LOGF("Warning: DB_SHADER_CONTROL 0x%08" PRIx32 " exports stencil from the shader"
-				     " (not emulated)\n",
-				     value);
+				LOGF("DB_SHADER_CONTROL 0x%08" PRIx32 " exports stencil from the shader (%s)\n",
+				     value, ShaderStencilExportSupported() ? "emulated" : "not supported by the GPU");
 			}
 		}
 		HW::DepthShaderControl db_shader_control {};
+		db_shader_control.shader_stencil_test_export_enable = (value & 0x2u) != 0;
+		db_shader_control.shader_stencil_op_export_enable   = (value & 0x4u) != 0;
 		db_shader_control.shader_z_behavior = KYTY_PM4_GET(value, DB_SHADER_CONTROL, Z_ORDER);
 		db_shader_control.shader_kill_enable =
 		    KYTY_PM4_GET(value, DB_SHADER_CONTROL, KILL_ENABLE) != 0;

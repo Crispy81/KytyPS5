@@ -229,6 +229,7 @@ struct ShaderPixelInputInfo {
 	bool                                           ps_pixel_kill_enable         = false;
 	bool                                           ps_depth_export_enable       = false;
 	bool                                           ps_sample_mask_export_enable = false;
+	bool                                           ps_stencil_export_enable     = false;
 	bool                                           ps_sample_shading            = false;
 	bool                                           dual_source_blending         = false;
 	bool                                           object_primitive_id          = false;
@@ -361,6 +362,9 @@ struct ShaderMappedData {
 };
 
 void ShaderInit();
+// The host GPU takes the stencil reference from the pixel shader (VK_EXT_shader_stencil_export).
+void ShaderSetStencilExportSupported(bool supported);
+bool ShaderStencilExportSupported();
 void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data);
 uint32_t ShaderPixelExportTarget(uint32_t shader_mask, uint32_t export_index);
 

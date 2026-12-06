@@ -678,6 +678,12 @@ void DefineOutputs(EmitterState& state) {
 				    BuiltIn(state.sample_mask_variable, SampleMaskArrayType(state), "gl_SampleMask",
 				            spv::BuiltInSampleMask);
 				break;
+			case IR::StageOutputKind::StencilRef:
+				binding.variable_id = BuiltIn(state.stencil_ref_variable, TypeI32(state),
+				                              "gl_FragStencilRefEXT", spv::BuiltInFragStencilRefEXT);
+				state.builder.RequireCapability(spv::CapabilityStencilExportEXT);
+				state.builder.RequireExtension("SPV_EXT_shader_stencil_export");
+				break;
 			case IR::StageOutputKind::ObjectPrimitiveId:
 				binding.variable_id = DefineInterfaceVariable(
 				    state, TypeU32(state), spv::StorageClassOutput, binding.debug_name.c_str());
