@@ -379,6 +379,12 @@
               <property name="text"><string>Windows SysV red zone crash protection (experimental)</string></property>
              </widget>
             </item>
+            <item>
+             <widget class="QCheckBox" name="checkBox_playgo_hack">
+              <property name="toolTip"><string>For game dumps without PlayGo chunk data (sce_sys/playgo-chunk.dat), report the game as fully installed. Fixes "scePlayGoOpen failed" at start (The Last of Us Part I).</string></property>
+              <property name="text"><string>Report PlayGo chunks without chunk data</string></property>
+             </widget>
+            </item>
            </layout>
           </widget>
          </item>
