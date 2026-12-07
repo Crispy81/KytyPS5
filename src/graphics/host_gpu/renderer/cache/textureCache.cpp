@@ -393,6 +393,17 @@ uint32_t TextureCacheTraceWork(const char* kind, uint64_t shader, uint64_t secon
 	return seq;
 }
 
+void TextureCacheTraceNoteWritten(Common::SlotId id) {
+	if (!TextureTrace::Active() || !id) {
+		return;
+	}
+	std::scoped_lock lock {TextureTrace::g_work_mutex};
+	if (std::find(TextureTrace::g_work_written.begin(), TextureTrace::g_work_written.end(),
+	              id.index) == TextureTrace::g_work_written.end()) {
+		TextureTrace::g_work_written.push_back(id.index);
+	}
+}
+
 
 namespace {
 

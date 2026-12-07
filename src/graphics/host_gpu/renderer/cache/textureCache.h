@@ -33,6 +33,9 @@ bool TextureCacheTraceActive() noexcept;
 // Marks the end of a traced draw or dispatch; the images it wrote are snapshotted next.
 // Returns the work's sequence number in the trace (0 when no trace runs).
 uint32_t TextureCacheTraceWork(const char* kind, uint64_t shader, uint64_t secondary);
+// Adds an image the current draw writes to its snapshot even when the texture cache was not
+// asked for it again (a depth target kept bound across draws).
+void TextureCacheTraceNoteWritten(Common::SlotId id);
 
 
 struct GraphicContext;

@@ -23,6 +23,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/cache/specGuard.h"
+#include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
@@ -1402,7 +1403,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		const auto& d    = m_targets.depth;
 		LOGF("TraceMesh: ps=0x%016" PRIx64 " z=%u zw=%u zf=%u st=%u func=%u ops=%u/%u/%u ref=%u "
 		     "mask=0x%02x wmask=0x%02x opval=%u bf=%u dbsc=zx%u sx%u/%u kill=%u cbmask=0x%08x "
-		     "shmask=0x%08x vk_st=%u vk_ops=%u/%u/%u vk_cmp=%u vk_ref=%u vk_wm=0x%02x colors=%u\n",
+		     "shmask=0x%08x vk_st=%u vk_ops=%u/%u/%u vk_cmp=%u vk_ref=%u vk_wm=0x%02x colors=%u "
+		     "| bf_func=%u bf_ops=%u/%u/%u bf_ref=%u bf_mask=0x%02x bf_wmask=0x%02x bf_opval=%u "
+		     "cull=%u%u face=%u vkb_ops=%u/%u/%u vkb_ref=%u vkb_wm=0x%02x\n",
 		     state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0,
 		     dc.z_enable ? 1u : 0u, dc.z_write_enable ? 1u : 0u, dc.zfunc,
 		     dc.stencil_enable ? 1u : 0u, dc.stencilfunc, sc.stencil_fail, sc.stencil_zpass,
@@ -1415,7 +1418,19 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		     static_cast<uint32_t>(d.stencil_front.passOp),
 		     static_cast<uint32_t>(d.stencil_front.depthFailOp),
 		     static_cast<uint32_t>(d.stencil_front.compareOp), d.stencil_front.reference,
-		     d.stencil_front.writeMask, m_targets.color_count);
+		     d.stencil_front.writeMask, m_targets.color_count, dc.stencilfunc_bf,
+		     sc.stencil_fail_bf, sc.stencil_zpass_bf, sc.stencil_zfail_bf, sm.stencil_testval_bf,
+		     sm.stencil_mask_bf, sm.stencil_writemask_bf, sm.stencil_opval_bf,
+		     regs.GetModeControl().cull_front ? 1u : 0u,
+		     regs.GetModeControl().cull_back ? 1u : 0u, regs.GetModeControl().face ? 1u : 0u,
+		     static_cast<uint32_t>(d.stencil_back.failOp),
+		     static_cast<uint32_t>(d.stencil_back.passOp),
+		     static_cast<uint32_t>(d.stencil_back.depthFailOp), d.stencil_back.reference,
+		     d.stencil_back.writeMask);
+		if (d.depth_test_enable || d.stencil_test_enable) {
+			// Pictures the depth/stencil after the draw when its shader is a chosen one.
+			TextureCacheTraceNoteWritten(d.image_id);
+		}
 	}
 	m_context.GetCommandScheduler().TraceGpuWork(
 	    mesh_task ? "mesh-task" : mesh_active ? "mesh" : draw.Name(),
