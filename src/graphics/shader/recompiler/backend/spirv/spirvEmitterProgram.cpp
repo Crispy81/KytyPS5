@@ -332,6 +332,9 @@ void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& 
 		}
 		ctx.state.lane_half = 0;
 	}
+	if (ctx.state.pixel_probe) {
+		EmitPixelProbeFlush(ctx.state, block->terminator.loop_header);
+	}
 }
 
 void PatchStructuredPhis(ValueEmitContext& ctx, StructuredFunctionState& structured) {

@@ -162,6 +162,7 @@ struct EmitterState {
 	uint32_t                                      probe_hit_variable  = 0;
 	uint32_t                                      probe_id_variable   = 0;
 	std::unordered_map<const IR::Inst*, uint32_t> probe_index;
+	std::vector<std::pair<uint32_t, uint32_t>>    probe_pending;
 	uint32_t                   mesh_allocation                       = 0;
 	std::array<uint32_t, 2>    mesh_primitive_data                   {};
 	uint32_t                   mesh_primitive_id                     = 0;
@@ -306,6 +307,7 @@ void               EmitNanTraceExport(EmitterState& state, uint32_t half, uint32
 void               EmitNanTrace(ValueEmitContext& ctx, const IR::Inst& inst);
 [[nodiscard]] bool PixelProbeSelected(const EmitterState& state);
 void               EmitPixelProbe(ValueEmitContext& ctx, const IR::Inst& inst);
+void               EmitPixelProbeFlush(EmitterState& state, bool drop);
 
 struct ValueEmitContext {
 	explicit ValueEmitContext(EmitterState& state_): state(state_) {}

@@ -406,8 +406,7 @@ bool PixelProbeSelected(const EmitterState& state) {
 void EmitPixelProbe(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state = ctx.state;
 	const auto type  = inst.GetType();
-	if ((type != IR::Type::F32 && type != IR::Type::U32 && type != IR::Type::U1) ||
-	    inst.GetOpcode() == IR::ValueOpcode::Phi) {
+	if ((type != IR::Type::F32 && type != IR::Type::U32) || inst.GetOpcode() == IR::ValueOpcode::Phi) {
 		return;
 	}
 	auto [found, inserted] =
@@ -424,24 +423,43 @@ void EmitPixelProbe(ValueEmitContext& ctx, const IR::Inst& inst) {
 		LOGF("PixelProbe: shader %016" PRIx64 " index=%u op=%s type=%s pc=0x%x args=%s\n",
 		     state.program.shader_hash, index,
 		     std::string(IR::ValueOpcodeName(inst.GetOpcode())).c_str(),
-		     type == IR::Type::F32 ? "f32" : type == IR::Type::U32 ? "u32" : "u1",
+		     type == IR::Type::F32 ? "f32" : "u32",
 		     state.current_block != nullptr ? state.current_block->start_pc : 0u, args.c_str());
 	}
-	const auto u32    = TypeU32(state);
 	const auto result = ctx.Def(IR::Value(const_cast<IR::Inst*>(&inst)));
-	const auto bits   = type == IR::Type::F32 ? Unary(state, spv::OpBitcast, u32, result)
-	                    : type == IR::Type::U32
-	                        ? result
-	                        : Select(state, u32, result, ConstantU32(state, 1u), ConstantU32(state, 0u));
-	const auto hit = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpLoad, TypeBool(state), hit, state.probe_hit_variable);
-	EmitIfCondition(state, hit, [&] {
-		const auto id = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpLoad, u32, id, state.probe_id_variable);
-		const auto word = PixelProbeHeaderWords + 2u * index;
-		(void)PixelProbeAtomic(state, spv::OpAtomicExchange, ConstantU32(state, word), id);
-		(void)PixelProbeAtomic(state, spv::OpAtomicExchange, ConstantU32(state, word + 1u), bits);
-	});
+	state.probe_pending.emplace_back(
+	    index, type == IR::Type::F32 ? Unary(state, spv::OpBitcast, TypeU32(state), result) : result);
+}
+
+// One branch per block: the probed pixel stores the block's values (a loop header keeps no
+// branch before its merge instruction, so its values are dropped).
+void EmitPixelProbeFlush(EmitterState& state, bool drop) {
+	if (state.probe_pending.empty()) {
+		return;
+	}
+	if (!drop) {
+		const auto u32 = TypeU32(state);
+		const auto hit = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, TypeBool(state), hit, state.probe_hit_variable);
+		EmitIfCondition(state, hit, [&] {
+			const auto id = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpLoad, u32, id, state.probe_id_variable);
+			const auto store = [&](uint32_t word, uint32_t value) {
+				const auto pointer =
+				    Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state),
+				          ConstantU64(state, state.pixel_probe_address + uint64_t {word} * 4u));
+				const auto result = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpAtomicExchange, u32, result, pointer,
+				                          ConstantU32(state, spv::ScopeDevice),
+				                          ConstantU32(state, 0u), value);
+			};
+			for (const auto& [index, bits]: state.probe_pending) {
+				store(PixelProbeHeaderWords + 2u * index, id);
+				store(PixelProbeHeaderWords + 2u * index + 1u, bits);
+			}
+		});
+	}
+	state.probe_pending.clear();
 }
 
 // Lanes start with no origin.
