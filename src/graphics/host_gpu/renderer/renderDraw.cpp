@@ -1392,6 +1392,31 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	if (spec_guard != nullptr) {
 		spec_guard->BeginCondition(vk_buffer);
 	}
+	if (TraceDrawsActive()) {
+		// KYTY_TRACE_DRAWS=1: mesh draws skip LogDrawStateIfNeeded; log their depth/stencil state.
+		const auto& regs = buffer.GetRegisters();
+		const auto& dc   = regs.GetDepthControl();
+		const auto& sc   = regs.GetStencilControl();
+		const auto& sm   = regs.GetStencilMask();
+		const auto& db   = regs.GetShaderRegisters().db_shader_control;
+		const auto& d    = m_targets.depth;
+		LOGF("TraceMesh: ps=0x%016" PRIx64 " z=%u zw=%u zf=%u st=%u func=%u ops=%u/%u/%u ref=%u "
+		     "mask=0x%02x wmask=0x%02x opval=%u bf=%u dbsc=zx%u sx%u/%u kill=%u cbmask=0x%08x "
+		     "shmask=0x%08x vk_st=%u vk_ops=%u/%u/%u vk_cmp=%u vk_ref=%u vk_wm=0x%02x colors=%u\n",
+		     state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0,
+		     dc.z_enable ? 1u : 0u, dc.z_write_enable ? 1u : 0u, dc.zfunc,
+		     dc.stencil_enable ? 1u : 0u, dc.stencilfunc, sc.stencil_fail, sc.stencil_zpass,
+		     sc.stencil_zfail, sm.stencil_testval, sm.stencil_mask, sm.stencil_writemask,
+		     sm.stencil_opval, dc.backface_enable ? 1u : 0u, db.shader_z_export_enable ? 1u : 0u,
+		     db.shader_stencil_test_export_enable ? 1u : 0u,
+		     db.shader_stencil_op_export_enable ? 1u : 0u, db.shader_kill_enable ? 1u : 0u,
+		     regs.GetRenderTargetMask(), regs.GetShaderRegisters().m_cbShaderMask,
+		     d.stencil_test_enable ? 1u : 0u, static_cast<uint32_t>(d.stencil_front.failOp),
+		     static_cast<uint32_t>(d.stencil_front.passOp),
+		     static_cast<uint32_t>(d.stencil_front.depthFailOp),
+		     static_cast<uint32_t>(d.stencil_front.compareOp), d.stencil_front.reference,
+		     d.stencil_front.writeMask, m_targets.color_count);
+	}
 	m_context.GetCommandScheduler().TraceGpuWork(
 	    mesh_task ? "mesh-task" : mesh_active ? "mesh" : draw.Name(),
 	    state.vertex_info[0].stage.module->info.shader_hash,
