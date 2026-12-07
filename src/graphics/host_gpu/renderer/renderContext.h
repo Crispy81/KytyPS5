@@ -71,6 +71,7 @@ public:
 	void               PrepareBda();
 	void               RunGarbageCollector();
 	void               ReportNanTrace();
+	void               ReportPixelProbe();
 	// KYTY_BDA_PREBACK=1: backs host-written (file read) ranges with pinned buffers each frame.
 	void               PrebackBda();
 	void               ReportExportWatch();
@@ -122,6 +123,9 @@ private:
 	std::unique_ptr<Buffer>                      m_export_watch_buffer;
 	std::vector<uint32_t>                        m_export_watch_reported;
 	uint32_t                                     m_export_watch_tick = 0;
+	std::unique_ptr<Buffer>                      m_pixel_probe_buffer;
+	uint32_t                                     m_pixel_probe_reported = 0;
+	uint32_t                                     m_pixel_probe_tick     = 0;
 
 	Common::Mutex                        m_interrupt_mutex;
 	std::vector<InterruptEqRegistration> m_interrupt_eqs;

@@ -48,6 +48,21 @@ struct NanTraceTarget {
 }
 void SetNanTraceTarget(const NanTraceTarget& target);
 
+// KYTY_PIXEL_PROBE=<x>,<y> (with KYTY_NAN_TRACE_SHADER): every traced pixel shader records the
+// F32, U32 and U1 results of its instructions at that render-target pixel. Words: [0] hits, then
+// PixelProbeHeaderWords on, two words per instruction: the hit number that wrote it, its bits.
+inline constexpr uint32_t PixelProbeHeaderWords = 8;
+inline constexpr uint32_t PixelProbeCapacity    = 16384;
+struct PixelProbeTarget {
+	uint64_t buffer_address = 0;
+	uint32_t x              = 0;
+	uint32_t y              = 0;
+};
+[[nodiscard]] constexpr uint32_t PixelProbeWords() {
+	return PixelProbeHeaderWords + 2u * PixelProbeCapacity;
+}
+void SetPixelProbeTarget(const PixelProbeTarget& target);
+
 // KYTY_EXPORT_WATCH: every pixel shader exporting to an unsigned float target counts its
 // exports, infinite exports, NaN exports and finite exports above 64512 in its own slot of
 // ExportWatchWords words, before the export clamp.

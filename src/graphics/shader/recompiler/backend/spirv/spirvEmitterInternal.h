@@ -156,6 +156,12 @@ struct EmitterState {
 	uint32_t                                      big_last_variable  = 0;
 	std::array<uint32_t, 4>                       nan_sample_variables {};
 	std::unordered_map<const IR::Inst*, uint32_t> nan_trace_index;
+	// Pixel probe (diagnostics): whether this invocation is the probed pixel, and its hit number.
+	bool                                          pixel_probe         = false;
+	uint64_t                                      pixel_probe_address = 0;
+	uint32_t                                      probe_hit_variable  = 0;
+	uint32_t                                      probe_id_variable   = 0;
+	std::unordered_map<const IR::Inst*, uint32_t> probe_index;
 	uint32_t                   mesh_allocation                       = 0;
 	std::array<uint32_t, 2>    mesh_primitive_data                   {};
 	uint32_t                   mesh_primitive_id                     = 0;
@@ -298,6 +304,8 @@ void               EmitNanTraceExport(EmitterState& state, uint32_t half, uint32
                                       uint32_t target);
 // Records whether this float instruction created a NaN.
 void               EmitNanTrace(ValueEmitContext& ctx, const IR::Inst& inst);
+[[nodiscard]] bool PixelProbeSelected(const EmitterState& state);
+void               EmitPixelProbe(ValueEmitContext& ctx, const IR::Inst& inst);
 
 struct ValueEmitContext {
 	explicit ValueEmitContext(EmitterState& state_): state(state_) {}

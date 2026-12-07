@@ -2,6 +2,7 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
 #include <cstdlib>
+#include <cstdio>
 #include <array>
 #include <atomic>
 #include <cinttypes>
@@ -30,6 +31,14 @@ NanTraceTarget g_nan_trace_target;
 
 void SetNanTraceTarget(const NanTraceTarget& target) {
 	g_nan_trace_target = target;
+}
+
+namespace {
+PixelProbeTarget g_pixel_probe_target;
+} // namespace
+
+void SetPixelProbeTarget(const PixelProbeTarget& target) {
+	g_pixel_probe_target = target;
 }
 
 namespace {
@@ -292,12 +301,147 @@ void DefineNanTrace(EmitterState& state) {
 	for (auto& variable: state.nan_sample_variables) {
 		variable = MeshArray(state, spv::StorageClassPrivate, TypeU32(state), state.lane_count);
 	}
+	if (PixelProbeSelected(state)) {
+		state.pixel_probe         = true;
+		state.pixel_probe_address = g_pixel_probe_target.buffer_address;
+		state.probe_hit_variable  = state.builder.DefineGlobalVariable(
+		    TypePointer(state, spv::StorageClassPrivate, TypeBool(state)), spv::StorageClassPrivate);
+		state.probe_id_variable = state.builder.DefineGlobalVariable(
+		    TypePointer(state, spv::StorageClassPrivate, TypeU32(state)), spv::StorageClassPrivate);
+		LOGF("PixelProbe: instrumenting pixel shader %016" PRIx64 " at %u,%u\n",
+		     state.program.shader_hash, g_pixel_probe_target.x, g_pixel_probe_target.y);
+	}
 	LOGF("NanTrace: instrumenting %s shader %016" PRIx64 " (region %u)\n",
 	     state.program.stage == ShaderType::Mesh    ? "mesh"
 	     : state.program.stage == ShaderType::Pixel ? "pixel"
 	                                                : "compute",
 	     state.program.shader_hash,
 	     region);
+}
+
+namespace {
+
+uint32_t PixelProbeAtomic(EmitterState& state, spv::Op op, uint32_t word, uint32_t value) {
+	const auto offset  = Unary(state, spv::OpUConvert, TypeU64(state),
+	                           Binary(state, spv::OpShiftLeftLogical, TypeU32(state), word,
+	                                  ConstantU32(state, 2u)));
+	const auto address = Binary(state, spv::OpIAdd, TypeU64(state),
+	                            ConstantU64(state, state.pixel_probe_address), offset);
+	const auto pointer =
+	    Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), address);
+	const auto result = state.builder.AllocateId();
+	state.builder.AddFunction(op, TypeU32(state), result, pointer,
+	                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u), value);
+	return result;
+}
+
+// No branch here: function variables may still follow in the entry block.
+void EmitPixelProbeBegin(EmitterState& state) {
+	const auto u32    = TypeU32(state);
+	const auto f32    = TypeF32(state);
+	const auto bool_t = TypeBool(state);
+	const auto frag   = InputVariableForKind(state, IR::StageInputKind::FragCoord);
+	EXIT_IF(frag == 0);
+	const auto coordinate = [&](uint32_t component, uint32_t wanted) {
+		const auto pointer = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAccessChain,
+		                          TypePointer(state, spv::StorageClassInput, f32), pointer, frag,
+		                          ConstantU32(state, component));
+		const auto value = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, f32, value, pointer);
+		return Binary(state, spv::OpIEqual, bool_t, Unary(state, spv::OpConvertFToU, u32, value),
+		              ConstantU32(state, wanted));
+	};
+	const auto hit = Binary(state, spv::OpLogicalAnd, bool_t,
+	                        coordinate(0u, g_pixel_probe_target.x),
+	                        coordinate(1u, g_pixel_probe_target.y));
+	state.builder.AddFunction(spv::OpStore, state.probe_hit_variable, hit);
+	// Other pixels add 0 to a spare header word.
+	const auto previous = PixelProbeAtomic(
+	    state, spv::OpAtomicIAdd, Select(state, u32, hit, ConstantU32(state, 0u), ConstantU32(state, 1u)),
+	    Select(state, u32, hit, ConstantU32(state, 1u), ConstantU32(state, 0u)));
+	state.builder.AddFunction(spv::OpStore, state.probe_id_variable,
+	                          Binary(state, spv::OpIAdd, u32, previous, ConstantU32(state, 1u)));
+}
+
+std::string PixelProbeArgText(const EmitterState& state, const IR::Value& arg) {
+	if (const auto* inst = arg.TryInstruction(); inst != nullptr) {
+		const auto* resolved = arg.ResolveInstruction();
+		if (resolved != nullptr && resolved->GetOpcode() == IR::ValueOpcode::Phi) {
+			return "phi";
+		}
+		if (resolved != nullptr) {
+			if (const auto found = state.probe_index.find(resolved); found != state.probe_index.end()) {
+				return "#" + std::to_string(found->second);
+			}
+			return std::string(IR::ValueOpcodeName(resolved->GetOpcode()));
+		}
+		return "?";
+	}
+	if (arg.IsEmpty()) {
+		return "-";
+	}
+	char number[32] = {};
+	if (arg.GetType() == IR::Type::F32) {
+		std::snprintf(number, sizeof(number), "%gf", arg.F32Value());
+		return number;
+	}
+	if (arg.GetType() == IR::Type::U32) {
+		std::snprintf(number, sizeof(number), "0x%x", arg.U32());
+		return number;
+	}
+	if (arg.GetType() == IR::Type::U1) {
+		return arg.U1() ? "true" : "false";
+	}
+	return "imm";
+}
+
+} // namespace
+
+bool PixelProbeSelected(const EmitterState& state) {
+	return g_pixel_probe_target.buffer_address != 0 && state.program.stage == ShaderType::Pixel &&
+	       state.lane_count == 1 && NanTraceSelected(state);
+}
+
+void EmitPixelProbe(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto&      state = ctx.state;
+	const auto type  = inst.GetType();
+	if ((type != IR::Type::F32 && type != IR::Type::U32 && type != IR::Type::U1) ||
+	    inst.GetOpcode() == IR::ValueOpcode::Phi) {
+		return;
+	}
+	auto [found, inserted] =
+	    state.probe_index.try_emplace(&inst, static_cast<uint32_t>(state.probe_index.size()));
+	const auto index = found->second;
+	if (index >= PixelProbeCapacity) {
+		return;
+	}
+	if (inserted) {
+		std::string args;
+		for (size_t arg = 0; arg < inst.NumArgs(); arg++) {
+			args += (arg == 0 ? "" : ",") + PixelProbeArgText(state, inst.Arg(arg));
+		}
+		LOGF("PixelProbe: shader %016" PRIx64 " index=%u op=%s type=%s pc=0x%x args=%s\n",
+		     state.program.shader_hash, index,
+		     std::string(IR::ValueOpcodeName(inst.GetOpcode())).c_str(),
+		     type == IR::Type::F32 ? "f32" : type == IR::Type::U32 ? "u32" : "u1",
+		     state.current_block != nullptr ? state.current_block->start_pc : 0u, args.c_str());
+	}
+	const auto u32    = TypeU32(state);
+	const auto result = ctx.Def(IR::Value(const_cast<IR::Inst*>(&inst)));
+	const auto bits   = type == IR::Type::F32 ? Unary(state, spv::OpBitcast, u32, result)
+	                    : type == IR::Type::U32
+	                        ? result
+	                        : Select(state, u32, result, ConstantU32(state, 1u), ConstantU32(state, 0u));
+	const auto hit = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, TypeBool(state), hit, state.probe_hit_variable);
+	EmitIfCondition(state, hit, [&] {
+		const auto id = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, u32, id, state.probe_id_variable);
+		const auto word = PixelProbeHeaderWords + 2u * index;
+		(void)PixelProbeAtomic(state, spv::OpAtomicExchange, ConstantU32(state, word), id);
+		(void)PixelProbeAtomic(state, spv::OpAtomicExchange, ConstantU32(state, word + 1u), bits);
+	});
 }
 
 // Lanes start with no origin.
@@ -311,6 +455,9 @@ void EmitNanTraceBegin(EmitterState& state) {
 			                                      TypeU32(state), ConstantU32(state, half)),
 			                          ConstantU32(state, UINT32_MAX));
 		}
+	}
+	if (state.pixel_probe) {
+		EmitPixelProbeBegin(state);
 	}
 }
 

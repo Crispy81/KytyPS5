@@ -87,6 +87,23 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 				LOGF("NanTrace: region %u traces shader %016" PRIx64 "\n", region,
 				     target.shader_hashes[region]);
 			}
+			// KYTY_PIXEL_PROBE=<x>,<y>: record the traced pixel shaders' values at that pixel.
+			if (const char* probe = std::getenv("KYTY_PIXEL_PROBE"); probe != nullptr) {
+				char*      end = nullptr;
+				const auto x   = static_cast<uint32_t>(std::strtoul(probe, &end, 10));
+				const auto y   = *end == ',' ? static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 10)) : 0u;
+				constexpr uint32_t probe_words = ShaderRecompiler::Spirv::PixelProbeWords();
+				m_pixel_probe_buffer           = std::make_unique<Buffer>(
+				    graphics, m_command_scheduler, MemoryUsage::Download, 0,
+				    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress,
+				    uint64_t {probe_words} * 4u);
+				auto* probe_data = reinterpret_cast<uint32_t*>(m_pixel_probe_buffer->Mapped().data());
+				std::fill_n(probe_data, probe_words, 0u);
+				m_pixel_probe_buffer->Flush(0, uint64_t {probe_words} * 4u);
+				ShaderRecompiler::Spirv::SetPixelProbeTarget(
+				    {m_pixel_probe_buffer->BufferDeviceAddress(), x, y});
+				LOGF("PixelProbe: pixel %u,%u\n", x, y);
+			}
 		}
 	}
 }
@@ -110,6 +127,35 @@ void RenderContext::ReportExportWatch() {
 		     ShaderRecompiler::Spirv::ExportWatchShader(slot), data[0], data[1], data[2], data[3],
 		     data[4]);
 	}
+}
+
+// Every 120 collections with a new hit: the latest hit's values, as index=bits.
+void RenderContext::ReportPixelProbe() {
+	if (m_pixel_probe_buffer == nullptr || (++m_pixel_probe_tick % 120u) != 0u) {
+		return;
+	}
+	using ShaderRecompiler::Spirv::PixelProbeCapacity;
+	using ShaderRecompiler::Spirv::PixelProbeHeaderWords;
+	m_pixel_probe_buffer->Invalidate(0, m_pixel_probe_buffer->Size());
+	const auto* data = reinterpret_cast<const uint32_t*>(m_pixel_probe_buffer->Mapped().data());
+	const auto  hits = data[0];
+	if (hits == m_pixel_probe_reported) {
+		return;
+	}
+	m_pixel_probe_reported = hits;
+	uint32_t    count      = 0;
+	std::string text;
+	for (uint32_t index = 0; index < PixelProbeCapacity; index++) {
+		if (data[PixelProbeHeaderWords + 2u * index] != hits) {
+			continue;
+		}
+		text += fmt::format(" {}={:08x}", index, data[PixelProbeHeaderWords + 2u * index + 1u]);
+		if (++count % 128u == 0u) {
+			LOGF("PixelProbe: hit=%u values:%s\n", hits, text.c_str());
+			text.clear();
+		}
+	}
+	LOGF("PixelProbe: hit=%u values:%s (end, %u values)\n", hits, text.c_str(), count);
 }
 
 void RenderContext::ReportNanTrace() {
@@ -391,6 +437,7 @@ void RenderContext::PrebackBda() {
 
 void RenderContext::RunGarbageCollector() {
 	ReportNanTrace();
+	ReportPixelProbe();
 	ReportExportWatch();
 	PrebackBda();
 	if (m_fault_process_pending) {
