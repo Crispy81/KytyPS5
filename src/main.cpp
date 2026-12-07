@@ -105,8 +105,55 @@ struct DefaultSwitches {
 		}
 		std::fclose(input);
 	}
+	// kyty_skip_shaders.txt beside the emulator: compute shaders the recompiler cannot translate,
+	// one hex hash per line. Resource tracking adds a shader there (KYTY_SKIP_FILE) when it stops
+	// on it; the next start adds them all to KYTY_SKIP_SHADERS, so their dispatches are skipped.
+	static void LoadSkipFile() {
+		std::string file = "kyty_skip_shaders.txt";
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		char       path[MAX_PATH] {};
+		const auto length = GetModuleFileNameA(nullptr, path, MAX_PATH);
+		if (length != 0 && length < MAX_PATH) {
+			const std::string exe(path, length);
+			const auto        slash = exe.find_last_of("\\/");
+			if (slash != std::string::npos) {
+				file = exe.substr(0, slash + 1) + file;
+			}
+		}
+#endif
+		const char* current = std::getenv("KYTY_SKIP_SHADERS");
+		std::string hashes  = current != nullptr ? current : "";
+		if (std::FILE* input = std::fopen(file.c_str(), "r"); input != nullptr) {
+			char line[128];
+			while (std::fgets(line, sizeof(line), input) != nullptr) {
+				std::string text(line);
+				const auto  start = text.find_first_not_of(" \t");
+				if (start == std::string::npos || text[start] == '#') {
+					continue;
+				}
+				const auto end = text.find_first_not_of("0123456789abcdefABCDEF", start);
+				const auto hash = text.substr(start, end == std::string::npos ? end : end - start);
+				if (!hash.empty()) {
+					hashes += (hashes.empty() ? "" : ",") + hash;
+				}
+			}
+			std::fclose(input);
+		}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		_putenv_s("KYTY_SKIP_FILE", file.c_str());
+		if (!hashes.empty()) {
+			_putenv_s("KYTY_SKIP_SHADERS", hashes.c_str());
+		}
+#else
+		setenv("KYTY_SKIP_FILE", file.c_str(), 1);
+		if (!hashes.empty()) {
+			setenv("KYTY_SKIP_SHADERS", hashes.c_str(), 1);
+		}
+#endif
+	}
 	DefaultSwitches() {
 		LoadSwitchFile();
+		LoadSkipFile();
 		if (!ForRequiem()) {
 			return;
 		}
