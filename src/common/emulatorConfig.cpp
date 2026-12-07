@@ -4,6 +4,7 @@
 #include "common/debugCounters.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <memory>
 
 namespace Config {
@@ -269,8 +270,11 @@ uint32_t GetTrophyDurationSeconds() {
 	return std::clamp(g_config->trophy_duration_seconds, 5u, 10u);
 }
 
+// KYTY_PLAYGO_HACK=1 (environment or kyty_switches.txt) does the same as --playgo-hack, for
+// dumps without PlayGo chunk data started from the launcher.
 bool PlayGoHackEnabled() {
-	return g_config->playgo_hack_enabled;
+	const char* text = std::getenv("KYTY_PLAYGO_HACK");
+	return g_config->playgo_hack_enabled || (text != nullptr && *text != '0');
 }
 
 bool SkipNoticeScreen() {
