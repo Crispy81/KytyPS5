@@ -342,6 +342,8 @@ void TextureCacheTraceFrames(uint32_t frames) noexcept {
 		std::scoped_lock lock {TextureTrace::g_work_mutex};
 		TextureTrace::g_sampled_seen.clear();
 	}
+	// Each trace numbers its works from 1, so KYTY_CAPTURE_EVERY ranges fit every trace.
+	TextureTrace::g_work_seq.store(0, std::memory_order_relaxed);
 	TextureTrace::g_pending.store(frames, std::memory_order_relaxed);
 	LOGF("TextureTrace: tracing %u frames from the next frame boundary\n", frames);
 }
