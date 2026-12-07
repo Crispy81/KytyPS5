@@ -706,6 +706,28 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	                  std::ranges::find(dump_hashes, params.hash) != dump_hashes.end();
 	options.emit_debug_info = Config::GraphicsDebugDumpEnabled();
 	ShaderRecompiler::ShaderSource source;
+	// KYTY_SKIP_SHADERS=<hex hash>[,...]: workaround for compute shaders the recompiler cannot
+	// translate yet; their dispatches are skipped, so that pass's output is missing.
+	static const std::vector<uint64_t> skip_hashes = [] {
+		std::vector<uint64_t> hashes;
+		if (const char* text = std::getenv("KYTY_SKIP_SHADERS"); text != nullptr) {
+			for (const char* cursor = text; *cursor != '\0';) {
+				char* end = nullptr;
+				const auto hash = std::strtoull(cursor, &end, 16);
+				if (end == cursor) break;
+				hashes.push_back(hash);
+				cursor = *end == ',' ? end + 1 : end;
+			}
+		}
+		return hashes;
+	}();
+	if (entry == m_program_cache.end() &&
+	    std::ranges::find(skip_hashes, params.hash) != skip_hashes.end()) {
+		PipelineCacheLog("Compute shader 0x{:016x} skipped (KYTY_SKIP_SHADERS); rendering is incomplete",
+		                 params.hash);
+		m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
+		return nullptr;
+	}
 	if (entry == m_program_cache.end()) {
 		DumpShader(params.code, fmt::format("original/{}_{:016x}.bin",
 		                                    ShaderRecompiler::StageName(options.stage), params.hash));
