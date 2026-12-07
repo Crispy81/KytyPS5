@@ -199,6 +199,18 @@ bool DecodeTexel(vk::Format format, const uint8_t* texel, std::array<double, 4>&
 		case vk::Format::eR8Unorm: channels = 1; out[0] = u8(0); return true;
 		case vk::Format::eR8Uint: channels = 1; out[0] = texel[0]; return true;
 		case vk::Format::eR8G8Unorm: channels = 2; out = {u8(0), u8(1)}; return true;
+		case vk::Format::eB5G6R5UnormPack16:
+		case vk::Format::eR5G6B5UnormPack16: {
+			// Pack16 formats: the first named channel is in the high bits.
+			const uint32_t v = u16(0);
+			const double   hi = ((v >> 11u) & 31u) / 31.0;
+			const double   mid = ((v >> 5u) & 63u) / 63.0;
+			const double   lo = (v & 31u) / 31.0;
+			channels = 3;
+			out      = format == vk::Format::eB5G6R5UnormPack16 ? std::array<double, 4> {lo, mid, hi, 0.0}
+			                                                     : std::array<double, 4> {hi, mid, lo, 0.0};
+			return true;
+		}
 		case vk::Format::eR8G8B8A8Unorm:
 		case vk::Format::eR8G8B8A8Srgb:
 		case vk::Format::eB8G8R8A8Unorm:
