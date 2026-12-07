@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 // Full frame capture during an F9 / KYTY_TRACE_AT trace: a PNG of every colour and depth target
@@ -37,6 +38,15 @@ void               Release(uint64_t bytes) noexcept;
 // Queues one readback to be written as a PNG (when it changed since the image's last picture).
 void Image(std::string label, uint64_t frame, uint32_t id, uint64_t address, vk::Format format,
            uint32_t width, uint32_t height, bool depth, const uint8_t* data, uint64_t size);
+
+// KYTY_CAPTURE_BUFFERS=<max bytes> with KYTY_CAPTURE_SHADERS: every buffer the chosen shaders
+// bind, up to that size, is written to trace<N>/buffers (once per content) with an index line.
+// SetWorkShaders names the draw or dispatch whose buffers are being bound.
+void               SetWorkShaders(uint64_t shader, uint64_t secondary) noexcept;
+[[nodiscard]] bool WorkChosen() noexcept;
+[[nodiscard]] uint64_t BufferDumpLimit() noexcept;
+[[nodiscard]] std::pair<uint64_t, uint64_t> WorkShaders() noexcept;
+void Buffer(uint64_t address, std::vector<uint8_t> data, bool gpu, std::pair<uint64_t, uint64_t> work);
 
 // True the first time a shader is seen in this run.
 [[nodiscard]] bool WantShader(int stage, uint64_t hash);

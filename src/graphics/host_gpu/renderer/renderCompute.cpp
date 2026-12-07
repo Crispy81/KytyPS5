@@ -23,6 +23,8 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/cache/specGuard.h"
+#include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/cache/traceCapture.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
@@ -531,6 +533,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	if (!program_found) return;
 	ProbeComputeData(m_context, cs_regs.cs_regs, cs_regs.cs_user_sgpr,
 	                 input_info.stage.module->info.shader_hash);
+	if (TextureCacheTraceActive()) {
+		TraceCapture::SetWorkShaders(input_info.stage.module->info.shader_hash, 0);
+	}
 	if (use_thread_dimensions) {
 		input_info.dispatch_threads_num[0]    = thread_group_x;
 		input_info.dispatch_threads_num[1]    = thread_group_y;
@@ -737,6 +742,9 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	if (!program_found) return;
 	ProbeComputeData(m_context, cs_regs.cs_regs, cs_regs.cs_user_sgpr,
 	                 input_info.stage.module->info.shader_hash);
+	if (TextureCacheTraceActive()) {
+		TraceCapture::SetWorkShaders(input_info.stage.module->info.shader_hash, 0);
+	}
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;

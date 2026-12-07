@@ -20,6 +20,7 @@
 #include <mutex>
 #include <set>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <vulkan/vulkan_format_traits.hpp>
 #include <xxhash.h>
@@ -514,6 +515,55 @@ void Image(std::string label, uint64_t frame, uint32_t id, uint64_t address, vk:
 	GetWriter().Push([=, label = std::move(label), copy = std::move(copy)] {
 		WriteImage(trace, label, frame, id, address, format, width, height, depth, copy);
 		Release(size);
+	});
+}
+
+namespace {
+std::atomic<uint64_t> g_work_shader {0};
+std::atomic<uint64_t> g_work_secondary {0};
+std::atomic<uint32_t> g_buffer_seq {0};
+} // namespace
+
+void SetWorkShaders(uint64_t shader, uint64_t secondary) noexcept {
+	g_work_shader.store(shader, std::memory_order_relaxed);
+	g_work_secondary.store(secondary, std::memory_order_relaxed);
+}
+
+bool WorkChosen() noexcept {
+	return ShaderWanted(g_work_shader.load(std::memory_order_relaxed),
+	                    g_work_secondary.load(std::memory_order_relaxed));
+}
+
+uint64_t BufferDumpLimit() noexcept {
+	static const uint64_t limit =
+	    Env("KYTY_CAPTURE_SHADERS") != nullptr ? EnvNumber("KYTY_CAPTURE_BUFFERS", 0) : 0;
+	return limit;
+}
+
+std::pair<uint64_t, uint64_t> WorkShaders() noexcept {
+	return {g_work_shader.load(std::memory_order_relaxed), g_work_secondary.load(std::memory_order_relaxed)};
+}
+
+void Buffer(uint64_t address, std::vector<uint8_t> data, bool gpu, std::pair<uint64_t, uint64_t> work) {
+	const auto trace   = g_trace.load(std::memory_order_relaxed);
+	const auto seq     = g_buffer_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+	const auto shader  = work.first;
+	const auto second  = work.second;
+	const auto hash    = XXH3_64bits(data.data(), data.size());
+	LOGF("TraceBufDump n=%u addr=0x%010" PRIx64 " size=0x%zx gpu=%d hash=%016" PRIx64 "\n", seq,
+	     address, data.size(), gpu ? 1 : 0, hash);
+	GetWriter().Push([=, data = std::move(data)] {
+		static std::set<std::tuple<uint32_t, uint64_t, uint64_t>> written;
+		const auto name = fmt::format("buf_{:010x}_{:x}_{:016x}.bin", address, data.size(), hash);
+		const bool fresh = written.emplace(trace, address, hash).second;
+		if (fresh) {
+			WriteFile(Folder() / fmt::format("trace{}", trace) / "buffers" / name, data.data(),
+			          data.size());
+		}
+		IndexLine(fmt::format("trace{} buffer n={} {:016x}/{:016x} addr=0x{:010x} size=0x{:x} gpu={} "
+		                      "-> buffers/{}{}",
+		                      trace, seq, shader, second, address, data.size(), gpu ? 1 : 0, name,
+		                      fresh ? "" : " (same)"));
 	});
 }
 

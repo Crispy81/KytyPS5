@@ -24,6 +24,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/cache/specGuard.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/cache/traceCapture.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
@@ -861,6 +862,13 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		auto&       cache = m_context.GetPipelineCache();
 		cache.SetSyncCompile(small_target || full_screen);
 		cache.GetGraphicsPrograms(buffer, state);
+	}
+	if (TextureCacheTraceActive()) {
+		TraceCapture::SetWorkShaders(
+		    state.vertex_info[0].stage.module != nullptr ? state.vertex_info[0].stage.module->info.shader_hash : 0,
+		    state.ps_active && state.ps_input_info.stage.module != nullptr
+		        ? state.ps_input_info.stage.module->info.shader_hash
+		        : 0);
 	}
 	KYTY_HOST_SCOPE("draw.targets");
 	// Vertex programs the host cannot run are not compiled.

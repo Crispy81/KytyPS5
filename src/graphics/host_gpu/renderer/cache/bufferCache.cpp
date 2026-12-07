@@ -10,6 +10,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/cache/traceCapture.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -1527,8 +1528,11 @@ void BufferCache::TraceGpuBufferHash(Buffer& buffer, uint64_t vaddr, uint64_t si
 		const char* text = std::getenv("KYTY_TRACE_GPU_HASH");
 		return text == nullptr ? 0ull : static_cast<uint64_t>(std::strtoull(text, nullptr, 0));
 	}();
-	if (max_bytes == 0 || size == 0 || size > max_bytes || !TextureCacheTraceActive() ||
-	    buffer.IsZeroCopy() || !m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
+	const bool dump = TextureCacheTraceActive() && size <= TraceCapture::BufferDumpLimit() &&
+	                  TraceCapture::WorkChosen();
+	if (((max_bytes == 0 || size > max_bytes) && !dump) || size == 0 ||
+	    !TextureCacheTraceActive() || buffer.IsZeroCopy() ||
+	    !m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
 		return;
 	}
 	static std::atomic<uint32_t> s_seq {0};
@@ -1563,9 +1567,12 @@ void BufferCache::TraceGpuBufferHash(Buffer& buffer, uint64_t vaddr, uint64_t si
 	LOGF("TraceBuf gseq=%u addr=0x%010" PRIx64 " size=0x%" PRIx64 " w=%d copied\n", seq, vaddr,
 	     size, is_written ? 1 : 0);
 	m_scheduler.DeferPriorityOperation(
-	    [seq, vaddr, size, is_written, download = std::move(download)] {
+	    [seq, vaddr, size, is_written, dump, work = TraceCapture::WorkShaders(), download = std::move(download)] {
 		    download.buffer->Invalidate(download.offset, size);
 		    const auto* data = download.mapped;
+		    if (dump) {
+			    TraceCapture::Buffer(vaddr, std::vector<uint8_t>(data, data + size), true, work);
+		    }
 		    const auto  hash = XXH3_64bits(data, size);
 		    std::string words;
 		    for (uint64_t i = 0; i + 4 <= size && i < 64; i += 4) {
@@ -1640,6 +1647,14 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		     "hash=%016" PRIx64 "\n",
 		     vaddr, size, is_written ? 1 : 0, is_texel_buffer ? 1 : 0, gpu_dirty ? 1 : 0,
 		     cpu_dirty ? 1 : 0, hash);
+		// KYTY_CAPTURE_BUFFERS: the guest bytes of a chosen shader's buffer (GPU-dirty ones are
+		// copied out in TraceGpuBufferHash instead).
+		if (!gpu_dirty && size <= TraceCapture::BufferDumpLimit() && TraceCapture::WorkChosen()) {
+			std::vector<uint8_t> bytes(size);
+			if (LibKernel::Memory::CopySparseMemory(vaddr, bytes.data(), size)) {
+				TraceCapture::Buffer(vaddr, std::move(bytes), false, TraceCapture::WorkShaders());
+			}
+		}
 	}
 
 	// KYTY_STREAM_COPY=0: small CPU-written buffers go through the buffer cache like the rest
