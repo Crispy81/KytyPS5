@@ -222,6 +222,17 @@ inline void EmitLabel(EmitterState& state, uint32_t label) {
 
 uint32_t TypeId(EmitterState& state, IR::Type type);
 
+// The guest GPU never fuses a multiply and a following add. Letting the host compiler do it
+// makes the same position math round differently in two shaders, so a depth pre-pass and a
+// later GEQUAL/EQUAL pass disagree. KYTY_SPIRV_FP_CONTRACT=1 allows the fusing again.
+inline bool SpirvExactFloat() {
+	static const bool exact = [] {
+		const char* text = std::getenv("KYTY_SPIRV_FP_CONTRACT");
+		return text == nullptr || text[0] != '1';
+	}();
+	return exact;
+}
+
 // Shared instruction construction; typed aliases add no forwarding functions.
 template <spv::Op opcode, IR::Type type, typename... Args>
 uint32_t EmitNative(EmitterState& state, Args... args) {
@@ -230,6 +241,12 @@ uint32_t EmitNative(EmitterState& state, Args... args) {
 	if constexpr (type == IR::Type::F64 &&
 	              (opcode == spv::OpFMul || opcode == spv::OpFDiv || opcode == spv::OpExtInst)) {
 		state.builder.AddAnnotation(spv::OpDecorate, result, spv::DecorationNoContraction);
+	} else if constexpr ((type == IR::Type::F32 || type == IR::Type::F16) &&
+	                     (opcode == spv::OpFMul || opcode == spv::OpFAdd ||
+	                      opcode == spv::OpFSub)) {
+		if (SpirvExactFloat()) {
+			state.builder.AddAnnotation(spv::OpDecorate, result, spv::DecorationNoContraction);
+		}
 	}
 	return result;
 }
