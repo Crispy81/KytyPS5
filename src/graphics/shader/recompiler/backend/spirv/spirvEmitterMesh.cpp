@@ -455,6 +455,36 @@ bool PixelWritersMode() {
 	return writers;
 }
 
+void EmitPixelProbeHeapSlot(EmitterState& state, uint32_t index) {
+	static const uint64_t wanted = [] {
+		const char* text = std::getenv("KYTY_PIXEL_HEAP");
+		return text != nullptr ? std::strtoull(text, nullptr, 16) : uint64_t {0};
+	}();
+	if (!state.pixel_probe || state.probe_hit_variable == 0 || wanted == 0 ||
+	    state.program.shader_hash != wanted) {
+		return;
+	}
+	const auto u32 = TypeU32(state);
+	const auto hit = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, TypeBool(state), hit, state.probe_hit_variable);
+	EmitIfCondition(state, hit, [&] {
+		const auto previous =
+		    PixelProbeAtomic(state, spv::OpAtomicIAdd, ConstantU32(state, 0u), ConstantU32(state, 1u));
+		const auto slot = Binary(state, spv::OpBitwiseAnd, u32, previous,
+		                         ConstantU32(state, PixelProbeCapacity - 1u));
+		const auto word = Binary(state, spv::OpIAdd, u32, ConstantU32(state, PixelProbeHeaderWords),
+		                         Binary(state, spv::OpShiftLeftLogical, u32, slot, ConstantU32(state, 1u)));
+		PixelProbeAtomic(state, spv::OpAtomicExchange, word,
+		                 Binary(state, spv::OpIAdd, u32, previous, ConstantU32(state, 1u)));
+		// Marked so the report tells slots from shader hashes.
+		PixelProbeAtomic(state, spv::OpAtomicExchange,
+		                 Binary(state, spv::OpIAdd, u32, word, ConstantU32(state, 1u)),
+		                 Binary(state, spv::OpBitwiseOr, u32, index, ConstantU32(state, 0xfff00000u)));
+	});
+	LOGF("PixelProbe: records image heap slots of pixel shader %016" PRIx64 "\n",
+	     state.program.shader_hash);
+}
+
 bool PixelProbeSelected(const EmitterState& state) {
 	return g_pixel_probe_target.buffer_address != 0 && state.program.stage == ShaderType::Pixel &&
 	       state.lane_count == 1 && (PixelWritersMode() || NanTraceSelected(state));

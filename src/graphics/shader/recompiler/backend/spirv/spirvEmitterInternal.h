@@ -309,6 +309,8 @@ void               EmitNanTraceExport(EmitterState& state, uint32_t half, uint32
 void               EmitNanTrace(ValueEmitContext& ctx, const IR::Inst& inst);
 [[nodiscard]] bool PixelProbeSelected(const EmitterState& state);
 [[nodiscard]] bool PixelWritersMode();
+// Records an image heap slot read at the probed pixel (KYTY_PIXEL_HEAP=<shader hash>).
+void               EmitPixelProbeHeapSlot(EmitterState& state, uint32_t index);
 void               EmitPixelProbe(ValueEmitContext& ctx, const IR::Inst& inst);
 void               EmitPixelProbeFlush(EmitterState& state, bool drop);
 
