@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <bit>
 #include <cstring>
 
@@ -489,6 +490,29 @@ KYTY_CP_OP_PARSER(CpOpGetLodStats) {
 	auto* dst = reinterpret_cast<volatile uint32_t*>((buffer[1] & 0xffffffc0u) |
 	                                                 (static_cast<uint64_t>(buffer[2]) << 32u));
 
+	// KYTY_LOD_STATS_FULL=1 reports every slot as sampled at mip 0, for games that stream their
+	// textures from these reports.
+	static const bool full = [] {
+		const char* text = std::getenv("KYTY_LOD_STATS_FULL");
+		return text != nullptr && *text != '0';
+	}();
+	static std::atomic<uint32_t> logged {0};
+	if (logged.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+		LOGF("LodStats: report dst=%p size=%u flags=0x%08x mode=%s\n",
+		     static_cast<const volatile void*>(dst), buffer_size, buffer[3],
+		     Config::LodStatsEnabled() ? "collected" : full ? "full" : "none");
+	}
+	if (full && !Config::LodStatsEnabled()) {
+		if (dst != nullptr && buffer_size >= 64) {
+			const auto slots = std::min((buffer_size - 64) / 8, 256u);
+			for (uint32_t slot = 0; slot < slots; slot++) {
+				dst[16 + slot * 2]     = (slot << 24u) | 1u;
+				dst[16 + slot * 2 + 1] = 1u;
+			}
+			dst[0] = 1;
+		}
+		return 4;
+	}
 	if (Config::LodStatsEnabled()) {
 		// Bit 18 or 19 resets the counters after the report.
 		cp.GetLodStats(dst, buffer_size, (buffer[3] & 0xc0000u) != 0);

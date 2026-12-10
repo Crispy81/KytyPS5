@@ -358,6 +358,16 @@ void ImageHeap::UpdateProbe(View& view, uint64_t probe) {
 		dead.erase(found);
 	}
 	const auto kind = IR::ImageHeapKind(view.root, key.value);
+	if (!key.r128) {
+		const auto texture = DecodeNativeDescriptor<ShaderTextureResource>(key.value);
+		static std::atomic<uint32_t> logged {0};
+		if (texture.MipStatsCntEn() && logged.fetch_add(1u, std::memory_order_relaxed) < 64u) {
+			LOGF("ImageHeap: mip stats texture slot=%u id=%u image=0x%" PRIx64 " %ux%u fmt=%u\n",
+			     offset, static_cast<uint32_t>(texture.MipStatsCntId()), texture.Base40(),
+			     texture.Width5() + 1u, texture.Height5() + 1u,
+			     static_cast<uint32_t>(texture.Format()));
+		}
+	}
 	if (TextureCacheTraceActive()) {
 		const auto texture = DecodeNativeDescriptor<ShaderTextureResource>(key.value);
 		LOGF("TraceHeap probe base=0x%" PRIx64 " slot=%u kind=%u image=0x%" PRIx64 " %ux%u fmt=%u\n",
