@@ -1906,9 +1906,12 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			} else if (desc.type == BindingType::Texture && TraceCapture::Enabled()) {
 				TextureTrace::NoteSampled(result);
 			}
-			const auto detail = fmt::format("{}/{} want={} {}x{}", TextureTrace::BindingName(desc.type),
-			                                how, vk::to_string(desc.info.pixel_format),
-			                                desc.info.extent.width, desc.info.extent.height);
+			const auto detail = fmt::format("{}/{} want={} {}x{} at=0x{:x} layer={}/{}",
+			                                TextureTrace::BindingName(desc.type), how,
+			                                vk::to_string(desc.info.pixel_format),
+			                                desc.info.extent.width, desc.info.extent.height,
+			                                desc.info.data.address, desc.view_info.base_layer,
+			                                desc.view_info.layer_count);
 			TextureTrace::Log("find", detail.c_str(), m_gc_tick, result, image);
 		}
 	}
