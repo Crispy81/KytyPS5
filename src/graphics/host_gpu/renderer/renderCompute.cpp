@@ -323,9 +323,58 @@ static void ProbePaths(RenderContext& context, const HW::UserSgprInfo& sgpr, uin
 	}
 }
 
+// KYTY_COPY_TRACE=<hash> logs each job of a table-driven dword copy kernel (PPSA31246
+// 6b1cfd24c806893b: s[0:1] -> {job table, source}, s[2:3] -> destination V#; job y copies
+// limit dwords from source + src_off to destination + dst_off) with the source as the CPU sees
+// it. KYTY_COPY_RESYNC=1 uploads that source again before the dispatch.
+static void TraceCopyKernel(RenderContext& context, const HW::UserSgprInfo& sgpr) {
+	static const bool resync = [] {
+		const char* text = std::getenv("KYTY_COPY_RESYNC");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	static uint32_t logged = 0;
+	const uint64_t  s01    = sgpr.value[0] | (uint64_t {sgpr.value[1]} << 32u);
+	const uint64_t  s23    = sgpr.value[2] | (uint64_t {sgpr.value[3]} << 32u);
+	uint64_t        table  = 0;
+	uint64_t        source = 0;
+	uint32_t        vsharp[4] {};
+	if (!LibKernel::Memory::TryReadBacking(s01, &table, 8) ||
+	    !LibKernel::Memory::TryReadBacking(s01 + 8u, &source, 8) ||
+	    !LibKernel::Memory::TryReadBacking(s23, vsharp, 16)) {
+		return;
+	}
+	table &= 0xffffffffffffull;
+	source &= 0xffffffffffffull;
+	const uint64_t destination = vsharp[0] | (uint64_t {vsharp[1] & 0xffffu} << 32u);
+	auto&          buffers     = context.GetBufferCache();
+	for (uint32_t job = 0; job < 4u; job++) {
+		uint32_t entry[3] {};
+		if (!LibKernel::Memory::TryReadBacking(table + job * 16u, entry, 12)) break;
+		const auto count = std::min(entry[1], sgpr.value[4]);
+		if (count == 0u || count > 0x100000u) break;
+		const auto address = source + uint64_t {entry[0]} * 4u;
+		const bool gpu     = buffers.IsRegionGpuModified(address, uint64_t {count} * 4u);
+		if (resync) buffers.ForceCpuResync(address, uint64_t {count} * 4u);
+		if (logged >= 20000u) continue;
+		logged++;
+		std::array<uint32_t, 8> words {};
+		(void)LibKernel::Memory::TryReadBacking(address, words.data(), std::min(count, 8u) * 4u);
+		std::string text;
+		for (uint32_t i = 0; i < std::min(count, 8u); i++) text += fmt::format(" {:08x}", words[i]);
+		LOGF("CopyTrace: frame=%u job=%u n=%u src=0x%" PRIx64 "%s dst=0x%" PRIx64 "+%u:%s\n",
+		     static_cast<uint32_t>(context.GetGpu().GetFrameNum()), job, count, address,
+		     gpu ? "(gpu)" : "", destination, entry[2], text.c_str());
+	}
+}
+
 static void ProbeComputeData(RenderContext& context, const HW::CsStageRegisters& unused,
                              const HW::UserSgprInfo& sgpr, uint64_t hash) {
 	(void)unused;
+	static const uint64_t copy_target = [] {
+		const char* text = std::getenv("KYTY_COPY_TRACE");
+		return text != nullptr ? std::strtoull(text, nullptr, 16) : 0ull;
+	}();
+	if (copy_target != 0 && hash == copy_target) TraceCopyKernel(context, sgpr);
 	ProbePaths(context, sgpr, hash);
 	static const uint64_t target = [] {
 		const char* text = std::getenv("KYTY_PROBE_CS");
