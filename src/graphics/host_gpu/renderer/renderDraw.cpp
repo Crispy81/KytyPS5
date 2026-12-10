@@ -878,6 +878,33 @@ static bool SkipDepthRange(uint64_t address) {
 	});
 }
 
+// KYTY_SKIP_DEPTH_SHADERS=<hex hash>[,...]: narrows KYTY_SKIP_DEPTH_RANGE to draws whose vertex,
+// mesh or pixel shader has one of these hashes. Unset, every depth-only draw in the range drops.
+static bool SkipDepthShader(uint64_t shader, uint64_t ps) {
+	static const auto hashes = [] {
+		std::vector<uint64_t> list;
+		if (const char* text = std::getenv("KYTY_SKIP_DEPTH_SHADERS"); text != nullptr) {
+			const char* cursor = text;
+			while (*cursor != '\0') {
+				char*          end  = nullptr;
+				const uint64_t hash = std::strtoull(cursor, &end, 16);
+				if (end == cursor || end == nullptr) {
+					break;
+				}
+				list.push_back(hash);
+				Log::WriteToConsoleAndLog(fmt::format("SkipDepthShader: 0x{:016x}\n", hash));
+				if (*end != ',') {
+					break;
+				}
+				cursor = end + 1;
+			}
+		}
+		return list;
+	}();
+	return hashes.empty() || std::ranges::find(hashes, shader) != hashes.end() ||
+	       std::ranges::find(hashes, ps) != hashes.end();
+}
+
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
                                             DrawRenderState& state) {
 	m_context.GetImageHeap().BeginDraw();
@@ -933,7 +960,14 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	// KYTY_SKIP_DEPTH_RANGE=<hex addr>+<hex size>[,...]: diagnostic, drops depth-only draws whose
 	// depth target lies in a range (for example a shadow atlas) to see what they contribute.
 	if (targets.color_count == 0 && targets.depth.image_id &&
-	    SkipDepthRange(targets.depth.desc.info.data.address)) {
+	    SkipDepthRange(targets.depth.desc.info.data.address) &&
+	    SkipDepthShader(
+	        state.vertex_info[0].stage.module != nullptr
+	            ? state.vertex_info[0].stage.module->info.shader_hash
+	            : 0,
+	        state.ps_active && state.ps_input_info.stage.module != nullptr
+	            ? state.ps_input_info.stage.module->info.shader_hash
+	            : 0)) {
 		return false;
 	}
 	// TODO(PPSA09243): Vulkan passes take one sample count. Where PS5 attachments mix counts,
