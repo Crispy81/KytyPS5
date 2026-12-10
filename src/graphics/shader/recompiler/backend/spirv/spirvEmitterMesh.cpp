@@ -485,6 +485,46 @@ void EmitPixelProbeHeapSlot(EmitterState& state, uint32_t index) {
 	     state.program.shader_hash);
 }
 
+// KYTY_PIXEL_HEAP's shader also records each 32-bit buffer atomic at the pixel: two entries,
+// 0xffe00000 | dword index, then 0xffd00000 | value (0xffc00000 | value when out of bounds).
+void EmitPixelProbeAtomic(EmitterState& state, uint32_t index, uint32_t value, uint32_t in_bounds) {
+	static const uint64_t wanted = [] {
+		const char* text = std::getenv("KYTY_PIXEL_HEAP");
+		return text != nullptr ? std::strtoull(text, nullptr, 16) : uint64_t {0};
+	}();
+	if (!state.pixel_probe || state.probe_hit_variable == 0 || wanted == 0 ||
+	    state.program.shader_hash != wanted) {
+		return;
+	}
+	const auto u32 = TypeU32(state);
+	const auto hit = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, TypeBool(state), hit, state.probe_hit_variable);
+	EmitIfCondition(state, hit, [&] {
+		const auto previous =
+		    PixelProbeAtomic(state, spv::OpAtomicIAdd, ConstantU32(state, 0u), ConstantU32(state, 2u));
+		const auto record = [&](uint32_t seq, uint32_t payload) {
+			const auto slot = Binary(state, spv::OpBitwiseAnd, u32, seq,
+			                         ConstantU32(state, PixelProbeCapacity - 1u));
+			const auto word = Binary(state, spv::OpIAdd, u32, ConstantU32(state, PixelProbeHeaderWords),
+			                         Binary(state, spv::OpShiftLeftLogical, u32, slot, ConstantU32(state, 1u)));
+			PixelProbeAtomic(state, spv::OpAtomicExchange, word,
+			                 Binary(state, spv::OpIAdd, u32, seq, ConstantU32(state, 1u)));
+			PixelProbeAtomic(state, spv::OpAtomicExchange,
+			                 Binary(state, spv::OpIAdd, u32, word, ConstantU32(state, 1u)), payload);
+		};
+		const auto low = [&](uint32_t v) {
+			return Binary(state, spv::OpBitwiseAnd, u32, v, ConstantU32(state, 0xfffffu));
+		};
+		record(previous, Binary(state, spv::OpBitwiseOr, u32, low(index), ConstantU32(state, 0xffe00000u)));
+		const auto mark = Select(state, u32, in_bounds, ConstantU32(state, 0xffd00000u),
+		                         ConstantU32(state, 0xffc00000u));
+		record(Binary(state, spv::OpIAdd, u32, previous, ConstantU32(state, 1u)),
+		       Binary(state, spv::OpBitwiseOr, u32, low(value), mark));
+	});
+	LOGF("PixelProbe: records buffer atomics of pixel shader %016" PRIx64 "\n",
+	     state.program.shader_hash);
+}
+
 bool PixelProbeSelected(const EmitterState& state) {
 	return g_pixel_probe_target.buffer_address != 0 && state.program.stage == ShaderType::Pixel &&
 	       state.lane_count == 1 && (PixelWritersMode() || NanTraceSelected(state));

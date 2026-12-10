@@ -171,7 +171,21 @@ void RenderContext::ReportPixelProbe() {
 			const auto slot  = seq & (PixelProbeCapacity - 1u);
 			const auto value = data[PixelProbeHeaderWords + 2u * slot + 1u];
 			if (data[PixelProbeHeaderWords + 2u * slot] != seq + 1u ||
-			    (value & 0xfff00000u) != 0xfff00000u) {
+			    ((value & 0xfff00000u) != 0xfff00000u && (value & 0xfff00000u) != 0xffe00000u)) {
+				continue;
+			}
+			if ((value & 0xfff00000u) == 0xffe00000u) {
+				// A buffer atomic: the next entry holds its value.
+				const auto next  = (seq + 1u) & (PixelProbeCapacity - 1u);
+				const auto valid = seq + 1u != hits && data[PixelProbeHeaderWords + 2u * next] == seq + 2u;
+				const auto word  = valid ? data[PixelProbeHeaderWords + 2u * next + 1u] : 0u;
+				static std::string last_atomic;
+				auto text = fmt::format("index={} value={} {}", value & 0xfffffu, word & 0xfffffu,
+				                        !valid ? "lost" : (word & 0xfff00000u) == 0xffd00000u ? "in" : "OUT");
+				if (text != last_atomic) {
+					LOGF("PixelAtomic: tick=%u %s\n", m_pixel_probe_tick, text.c_str());
+					last_atomic = std::move(text);
+				}
 				continue;
 			}
 			auto text = m_image_heap.DescribeSlot(value & 0xfffffu);

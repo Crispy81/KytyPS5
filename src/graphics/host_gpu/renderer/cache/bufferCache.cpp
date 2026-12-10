@@ -721,7 +721,60 @@ void BufferCache::LogDirtyOriginAlways(const char* reason, uint64_t vaddr) {
 	     covers.c_str());
 }
 
+// KYTY_WATCH_READ=<hex addr>,<hex size>: after each readback that touches the range, log what
+// the guest now sees there: dwords that are 0, 0xffffffff, and up to 48 others as index:value.
+namespace {
+struct WatchRead {
+	uint64_t begin = 0, end = 0;
+	WatchRead() {
+		const char* text = std::getenv("KYTY_WATCH_READ");
+		if (text == nullptr) return;
+		char* rest = nullptr;
+		begin      = std::strtoull(text, &rest, 16);
+		const auto size = rest != nullptr && *rest == ',' ? std::strtoull(rest + 1, nullptr, 16) : 0ull;
+		end        = size != 0 && size <= 0x100000 ? begin + size : 0;
+		if (end == 0) begin = 0;
+	}
+};
+const WatchRead& GetWatchRead() {
+	static const WatchRead watch;
+	return watch;
+}
+void LogWatchRead(uint64_t vaddr, uint64_t size, const char* reason, uint64_t tick) {
+	const auto& watch = GetWatchRead();
+	if (watch.end == 0 || vaddr >= watch.end || vaddr + size <= watch.begin) return;
+	static std::atomic<uint32_t> logged {0};
+	if (logged.fetch_add(1) >= 20000u) return;
+	std::vector<uint32_t> words((watch.end - watch.begin) / 4u);
+	if (!LibKernel::Memory::TryReadBacking(watch.begin, words.data(), words.size() * 4u)) {
+		LOGF("WatchRead: tick=%" PRIu64 " %s at 0x%" PRIx64 " unreadable\n", tick, reason, vaddr);
+		return;
+	}
+	uint32_t    zero = 0, ones = 0, other = 0;
+	std::string text;
+	for (size_t i = 0; i < words.size(); i++) {
+		if (words[i] == 0u) {
+			zero++;
+		} else if (words[i] == 0xffffffffu) {
+			ones++;
+		} else if (other++ < 48u) {
+			text += fmt::format(" {}:{:x}", i, words[i]);
+		}
+	}
+	LOGF("WatchRead: tick=%" PRIu64 " %s at 0x%" PRIx64 "+0x%" PRIx64 " hash=%016" PRIx64
+	     " zero=%u ones=%u other=%u:%s\n",
+	     tick, reason, vaddr, size, XXH3_64bits(words.data(), words.size() * 4u), zero, ones, other,
+	     text.c_str());
+}
+} // namespace
+
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, const char* reason) {
+	struct WatchScope {
+		BufferCache* self;
+		uint64_t     vaddr, size;
+		const char*  reason;
+		~WatchScope() { LogWatchRead(vaddr, size, reason, self->m_scheduler.CurrentTick()); }
+	} watch_scope {this, vaddr, size, reason};
 	static auto* const gpu_thread_slot = ::Common::HostProfile::Register("readback.on-gpu-thread");
 	const ::Common::HostProfile::Scope gpu_thread_scope(
 	    Libs::Graphics::GuestGpu::IsGpuThread() ? gpu_thread_slot : nullptr);

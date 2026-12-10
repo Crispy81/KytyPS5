@@ -658,9 +658,14 @@ uint32_t EmitAtomicAccess(ValueEmitContext& ctx, const IR::Inst& inst,
 			index = Binary(ctx.state, spv::OpBitwiseAnd, TypeU32(ctx.state), index,
 			               ConstantU32(ctx.state, 0x3fffu));
 		}
-		const auto resource = PrepareMemoryResourceAccess(ctx.state, mem);
+		const auto resource  = PrepareMemoryResourceAccess(ctx.state, mem);
+		const auto in_bounds = EmitMemoryElementInBounds(ctx.state, resource, index);
+		if (mem.kind != IR::ResourceKind::Lds && mem.kind != IR::ResourceKind::Gds &&
+		    inst.GetType() == IR::Type::U32 && inst.NumArgs() >= 2) {
+			EmitPixelProbeAtomic(ctx.state, index, ctx.Arg(inst, inst.NumArgs() - 2), in_bounds);
+		}
 		return EmitValueOrZeroIfCondition(
-		    ctx.state, EmitMemoryElementInBounds(ctx.state, resource, index), [&]() {
+		    ctx.state, in_bounds, [&]() {
 			    return operation(EmitMemoryElementPointer(ctx.state, resource, index));
 		    });
 	});
