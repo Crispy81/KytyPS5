@@ -844,6 +844,40 @@ static void NoteFrameDrop(const char* reason, const DrawCallInfo& draw, uint64_t
 	     FrameDiffFrame(), reason, shader, ps, draw.index_count, draw.instance_count);
 }
 
+// See KYTY_SKIP_DEPTH_RANGE in PrepareDrawRenderState.
+static bool SkipDepthRange(uint64_t address) {
+	static const auto ranges = [] {
+		std::vector<std::pair<uint64_t, uint64_t>> list;
+		if (const char* text = std::getenv("KYTY_SKIP_DEPTH_RANGE"); text != nullptr) {
+			const char* cursor = text;
+			while (*cursor != '\0') {
+				char*          end   = nullptr;
+				const uint64_t start = std::strtoull(cursor, &end, 16);
+				uint64_t       size  = 0;
+				if (end != nullptr && *end == '+') {
+					size = std::strtoull(end + 1, &end, 16);
+				}
+				if (end == cursor || end == nullptr) {
+					break;
+				}
+				if (size != 0) {
+					list.emplace_back(start, start + size);
+					Log::WriteToConsoleAndLog(
+					    fmt::format("SkipDepthRange: 0x{:016x}-0x{:016x}\n", start, start + size));
+				}
+				cursor = *end == ',' ? end + 1 : end;
+				if (*end != ',') {
+					break;
+				}
+			}
+		}
+		return list;
+	}();
+	return std::ranges::any_of(ranges, [&](const auto& range) {
+		return address >= range.first && address < range.second;
+	});
+}
+
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
                                             DrawRenderState& state) {
 	m_context.GetImageHeap().BeginDraw();
@@ -896,6 +930,12 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		}
 	}
 	ResolveRenderDepthTarget(buffer, targets.depth);
+	// KYTY_SKIP_DEPTH_RANGE=<hex addr>+<hex size>[,...]: diagnostic, drops depth-only draws whose
+	// depth target lies in a range (for example a shadow atlas) to see what they contribute.
+	if (targets.color_count == 0 && targets.depth.image_id &&
+	    SkipDepthRange(targets.depth.desc.info.data.address)) {
+		return false;
+	}
 	// TODO(PPSA09243): Vulkan passes take one sample count. Where PS5 attachments mix counts,
 	// keep those matching the raster count instead of resolving multisampled shadows.
 	const auto colors       = std::span {targets.colors, targets.color_count};
