@@ -98,7 +98,7 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 				// Requiem clears single slices of its shadow atlas by writing their part of
 				// the HTile. The dispatch still runs; the next draw to a cleared slice loads the
 				// clear value instead of stale depth from earlier frames.
-				if (cache.ClearMetaSlices(base, meta_size)) {
+				if (!resource.read && cache.ClearMetaSlices(base, meta_size)) {
 					m_context.GetCommandScheduler().TraceGpuWork("meta-clear-slices",
 					                                             program.shader_hash, 0, base,
 					                                             meta_size, 0);

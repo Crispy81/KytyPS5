@@ -840,6 +840,15 @@ static bool TileGetHtileSize(uint32_t width, uint32_t height, TileSizeAlign& hti
 	return true;
 }
 
+bool TileGetHtileSliceSize(uint32_t width, uint32_t height, uint32_t& size) {
+	TileSizeAlign htile_size {};
+	if (!TileGetHtileSize(width, height, htile_size)) {
+		return false;
+	}
+	size = htile_size.size;
+	return true;
+}
+
 bool TileGetDepthSize(uint32_t width, uint32_t height, Prospero::DepthFormat z_format,
                       Prospero::StencilFormat stencil_format, bool htile,
                       TileSizeAlign& stencil_size, TileSizeAlign& htile_size,

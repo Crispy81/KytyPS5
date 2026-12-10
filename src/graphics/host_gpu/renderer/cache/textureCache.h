@@ -103,8 +103,8 @@ public:
 	[[nodiscard]] uint64_t MetaRangeSize(uint64_t address);
 	// Whether a live depth image uses exactly this HTile range; that image becomes its owner.
 	[[nodiscard]] bool ClaimMetaRange(uint64_t address, uint64_t size);
-	// Marks cleared the array slices of a live HTile range that a write of [address, address +
-	// size) covers exactly; false when the write is not whole slices of one registered range.
+	// Marks cleared the array slices of a depth HTile range that a write of [address, address +
+	// size) covers exactly; false when the write is not whole slices of a known HTile range.
 	[[nodiscard]] bool ClearMetaSlices(uint64_t address, uint64_t size);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
 
@@ -312,6 +312,15 @@ private:
 	std::mutex                                        m_write_back_mutex;
 	std::vector<WriteBack>                            m_write_backs;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
+	// Every HTile range a depth target has used, kept while no depth image holds it (a game
+	// can hold the surface as a storage image between its depth passes).
+	struct HtileLayout {
+		uint64_t size       = 0;
+		uint64_t slice_size = 0;
+		// Slices cleared while no depth image used the range; the next one to take it gets them.
+		std::bitset<8192> pending_clears;
+	};
+	std::map<uint64_t, HtileLayout>                   m_htile_layouts;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t                                          m_trigger_gc_memory  = 0;
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;

@@ -2076,6 +2076,17 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 		if (std::ranges::find(metadata->second.users, id) == metadata->second.users.end()) {
 			metadata->second.users.push_back(id);
 		}
+		uint32_t slice_size = 0;
+		if (desc.info.metadata.kind == ImageMetadataKind::Htile &&
+		    Libs::Graphics::TileGetHtileSliceSize(image.info.extent.width, image.info.extent.height,
+		                                          slice_size)) {
+			auto& layout      = m_htile_layouts[desc.info.metadata.range.address];
+			layout.slice_size = slice_size;
+			layout.size       = std::max({layout.size, desc.info.metadata.range.size,
+			                              uint64_t {slice_size} * image.info.resources.layers});
+			metadata->second.clear_mask |= layout.pending_clears;
+			layout.pending_clears.reset();
+		}
 	}
 	RefreshImage(id);
 	CommitGpuWrite(image);
@@ -2717,35 +2728,30 @@ bool TextureCache::ClearMetaSlices(uint64_t address, uint64_t size) {
 	if (size == 0) {
 		return false;
 	}
-	// The range that starts at or before the address.
-	auto found = m_surface_metas.upper_bound(address);
-	if (found == m_surface_metas.begin()) {
+	// The HTile range that starts at or before the address.
+	auto layout = m_htile_layouts.upper_bound(address);
+	if (layout == m_htile_layouts.begin()) {
 		return false;
 	}
-	--found;
-	const auto* owner = m_slot_images.try_get(found->second.owner);
-	if (owner == nullptr || !owner->registered ||
-	    owner->info.metadata.kind != ImageMetadataKind::Htile ||
-	    owner->info.metadata.range.address != found->first) {
-		return false;
-	}
-	const auto& range  = owner->info.metadata.range;
-	const auto  layers = owner->info.resources.layers;
-	if (layers == 0 || range.size % layers != 0 || address + size > range.address + range.size) {
+	--layout;
+	const uint64_t base       = layout->first;
+	const uint64_t slice_size = layout->second.slice_size;
+	if (slice_size == 0 || address + size > base + layout->second.size) {
 		return false;
 	}
 	// HTile keeps the slices of an array one after another, each the same size.
-	const uint64_t slice_size = range.size / layers;
-	const uint64_t offset     = address - range.address;
-	if (slice_size == 0 || offset % slice_size != 0 || size % slice_size != 0) {
+	const uint64_t offset = address - base;
+	if (offset % slice_size != 0 || size % slice_size != 0) {
 		return false;
 	}
 	const uint64_t first = offset / slice_size;
 	const uint64_t count = size / slice_size;
-	auto&          mask  = found->second.clear_mask;
-	if (first + count > mask.size()) {
+	if (first + count > layout->second.pending_clears.size()) {
 		return false;
 	}
+	const auto meta = m_surface_metas.find(base);
+	auto&      mask = meta != m_surface_metas.end() ? meta->second.clear_mask
+	                                                : layout->second.pending_clears;
 	for (uint64_t slice = first; slice < first + count; slice++) {
 		mask.set(slice);
 	}
@@ -2777,6 +2783,8 @@ bool TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	bool             written_back = false;
 	m_surface_metas.erase(m_surface_metas.lower_bound(address),
 	                      m_surface_metas.lower_bound(address + size));
+	m_htile_layouts.erase(m_htile_layouts.lower_bound(address),
+	                      m_htile_layouts.lower_bound(address + size));
 	Common::SmallVector<ImageId, 16> deleted_images;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image&) { deleted_images.push_back(id); });
 	for (const auto id: deleted_images) {
