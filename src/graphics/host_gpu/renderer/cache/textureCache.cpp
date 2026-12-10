@@ -1982,6 +1982,18 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	const bool first_write =
 	    m_readback_storage_images && (!image.IsGpuModified() || image.IsDefinitelyCpuDirty()) &&
 	    !m_buffer_cache.HasOnlyGpuDirtyBytes(image.info.data.address, image.info.data.size);
+	// KYTY_REUPLOAD_TEXTURES=1 (test only, slow): upload every sampled guest texture from guest
+	// memory once per frame, to tell a missed guest write from bad guest data.
+	static const bool reupload_textures = [] {
+		const char* text = std::getenv("KYTY_REUPLOAD_TEXTURES");
+		return text != nullptr && *text != '0';
+	}();
+	if (reupload_textures && desc.type == BindingType::Texture && !image.IsGpuModified() &&
+	    !image.IsBufferModified() && image.forced_upload_tick != m_gc_tick) {
+		image.forced_upload_tick = m_gc_tick;
+		image.MarkCpuDirty();
+		UntrackImage(id);
+	}
 	RefreshImage(id);
 	if (image.info.HasSeparateStencil() && desc.info.data.address >= image.info.stencil.address &&
 	    desc.info.data.End() <= image.info.stencil.End()) {

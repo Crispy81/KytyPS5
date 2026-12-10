@@ -166,6 +166,8 @@ public:
 	// The current stencil plane's mapping into the depth image, also retained by its association.
 	ImageSubresourceRange stencil_subresources;
 	uint64_t         tick_accessed_last = 0;
+	// KYTY_REUPLOAD_TEXTURES test: the GC tick of the last forced upload.
+	uint64_t         forced_upload_tick = ~uint64_t {0};
 	size_t           lru_id             = 0;
 	// Counts GPU write bindings; a raw buffer read already given the image's data at this count
 	// skips the download.
