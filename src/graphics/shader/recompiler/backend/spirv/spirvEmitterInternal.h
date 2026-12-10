@@ -163,6 +163,7 @@ struct EmitterState {
 	uint32_t                                      probe_id_variable   = 0;
 	std::unordered_map<const IR::Inst*, uint32_t> probe_index;
 	std::vector<std::pair<uint32_t, uint32_t>>    probe_pending;
+	uint32_t                                      probe_blocks = 0;
 	uint32_t                   mesh_allocation                       = 0;
 	std::array<uint32_t, 2>    mesh_primitive_data                   {};
 	uint32_t                   mesh_primitive_id                     = 0;

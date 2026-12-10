@@ -398,9 +398,22 @@ std::string PixelProbeArgText(const EmitterState& state, const IR::Value& arg) {
 
 } // namespace
 
+// KYTY_PIXEL_PROBE_PC=blocks: record only which blocks the probed pixel runs (slot N holds
+// the start PC of the N-th block), to choose a value range for the next run.
+static bool PixelProbeBlocksOnly() {
+	static const bool blocks_only = [] {
+		const char* text = std::getenv("KYTY_PIXEL_PROBE_PC");
+		return text != nullptr && std::string(text) == "blocks";
+	}();
+	return blocks_only;
+}
+
 // KYTY_PIXEL_PROBE_PC=<lo>-<hi> (hex): probe only blocks starting in that range, keeping the
 // instrumented shader small enough to compile.
 static bool PixelProbeBlockSelected(const EmitterState& state) {
+	if (PixelProbeBlocksOnly()) {
+		return false;
+	}
 	static const std::array<uint32_t, 2> range = [] {
 		std::array<uint32_t, 2> result {0u, UINT32_MAX};
 		if (const char* text = std::getenv("KYTY_PIXEL_PROBE_PC"); text != nullptr) {
@@ -453,6 +466,10 @@ void EmitPixelProbe(ValueEmitContext& ctx, const IR::Inst& inst) {
 // One branch per block: the probed pixel stores the block's values (a loop header keeps no
 // branch before its merge instruction, so its values are dropped).
 void EmitPixelProbeFlush(EmitterState& state, bool drop) {
+	if (PixelProbeBlocksOnly() && !drop && state.probe_blocks < PixelProbeCapacity) {
+		const uint32_t pc = state.current_block != nullptr ? state.current_block->start_pc : 0u;
+		state.probe_pending.emplace_back(state.probe_blocks++, ConstantU32(state, pc));
+	}
 	if (state.probe_pending.empty()) {
 		return;
 	}
