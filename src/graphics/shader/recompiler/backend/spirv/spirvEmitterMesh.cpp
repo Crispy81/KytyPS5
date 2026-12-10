@@ -398,6 +398,24 @@ std::string PixelProbeArgText(const EmitterState& state, const IR::Value& arg) {
 
 } // namespace
 
+// KYTY_PIXEL_PROBE_PC=<lo>-<hi> (hex): probe only blocks starting in that range, keeping the
+// instrumented shader small enough to compile.
+static bool PixelProbeBlockSelected(const EmitterState& state) {
+	static const std::array<uint32_t, 2> range = [] {
+		std::array<uint32_t, 2> result {0u, UINT32_MAX};
+		if (const char* text = std::getenv("KYTY_PIXEL_PROBE_PC"); text != nullptr) {
+			unsigned lo = 0;
+			unsigned hi = UINT32_MAX;
+			if (std::sscanf(text, "%x-%x", &lo, &hi) >= 1) {
+				result = {lo, hi};
+			}
+		}
+		return result;
+	}();
+	const uint32_t pc = state.current_block != nullptr ? state.current_block->start_pc : 0u;
+	return pc >= range[0] && pc <= range[1];
+}
+
 bool PixelProbeSelected(const EmitterState& state) {
 	return g_pixel_probe_target.buffer_address != 0 && state.program.stage == ShaderType::Pixel &&
 	       state.lane_count == 1 && NanTraceSelected(state);
@@ -406,7 +424,8 @@ bool PixelProbeSelected(const EmitterState& state) {
 void EmitPixelProbe(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state = ctx.state;
 	const auto type  = inst.GetType();
-	if ((type != IR::Type::F32 && type != IR::Type::U32) || inst.GetOpcode() == IR::ValueOpcode::Phi) {
+	if ((type != IR::Type::F32 && type != IR::Type::U32) || inst.GetOpcode() == IR::ValueOpcode::Phi ||
+	    !PixelProbeBlockSelected(state)) {
 		return;
 	}
 	auto [found, inserted] =

@@ -1249,7 +1249,10 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		     (requested.type == cached.info.type && requested.resources == cached.info.resources &&
 		      requested.extent.width == cached.info.extent.width &&
 		      requested.extent.height == cached.info.extent.height &&
-		      requested.extent.depth > cached.info.extent.depth))) {
+		      requested.extent.depth > cached.info.extent.depth) ||
+		     // PPSA31246: a volume can return at the same pitch with a larger guest allocation.
+		     (requested.type == cached.info.type && requested.resources == cached.info.resources &&
+		      requested.data.size > cached.info.data.size))) {
 			return {ExpandImage(requested, cached_id)};
 		}
 		// PPSA08394
