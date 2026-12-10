@@ -23,6 +23,7 @@
 #include <cinttypes>
 #include <iterator>
 #include <xxhash.h>
+#include <fmt/format.h>
 
 namespace Libs::Graphics {
 namespace {
@@ -820,6 +821,48 @@ void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
 		Repoint();
 	}
 	m_burying.clear();
+}
+
+std::string ImageHeap::DescribeSlot(uint32_t slot) {
+	std::string text;
+	auto&       textures = m_context.GetTextureCache();
+	static std::vector<uint8_t> bytes(0x10000u);
+	for (const auto& memory: m_memories) {
+		if (static_cast<size_t>(slot) + 8u > memory->words.size()) continue;
+		ShaderTextureResource texture {};
+		std::copy_n(memory->words.begin() + slot, 8u, texture.fields);
+		const auto address = texture.Base40();
+		uint64_t   hash    = 0;
+		uint64_t   hashed  = 0;
+		for (uint64_t size = bytes.size(); address != 0 && size >= 0x1000u; size /= 4u) {
+			if (LibKernel::Memory::TryReadBufferBacking(address, bytes.data(), size, "probe")) {
+				hash   = XXH3_64bits(bytes.data(), size);
+				hashed = size;
+				break;
+			}
+		}
+		text += fmt::format(" [table=0x{:x} desc=0x{:x} {}x{} f{} lv{}-{} w={:08x},{:08x},{:08x},{:08x}"
+		                    " hash{:x}={:016x}",
+		                    memory->base, address, texture.Width5() + 1u, texture.Height5() + 1u,
+		                    static_cast<uint32_t>(texture.Format()), texture.BaseLevel(),
+		                    texture.LastLevel(), texture.fields[1], texture.fields[3],
+		                    texture.fields[4], texture.fields[5], hashed, hash);
+		if (!memory->views.empty() && slot < memory->views.front()->slots.size()) {
+			const auto  entry   = memory->views.front()->slots[slot] & ElementMask;
+			const auto& element = m_elements[entry];
+			text += fmt::format(" elem={} st={} img={}", entry, static_cast<uint32_t>(element.state),
+			                    element.image.index);
+			if (const auto* image = element.image ? textures.m_slot_images.try_get(element.image)
+			                                      : nullptr) {
+				text += fmt::format(" @0x{:x}+0x{:x} gpu={} buf={} cpu={} reg={}",
+				                    image->info.data.address, image->info.data.size,
+				                    image->IsGpuModified() ? 1 : 0, image->IsBufferModified() ? 1 : 0,
+				                    image->IsCpuDirty() ? 1 : 0, image->registered ? 1 : 0);
+			}
+		}
+		text += "]";
+	}
+	return text;
 }
 
 void ImageHeap::MapMemory(uint64_t address, uint64_t size) {

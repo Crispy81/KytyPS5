@@ -164,6 +164,24 @@ void RenderContext::ReportPixelProbe() {
 		}
 		LOGF("PixelWriters: tick=%u hits=%u:%s\n", m_pixel_probe_tick, hits - m_pixel_probe_reported,
 		     writers.c_str());
+		// KYTY_PIXEL_HEAP marks image heap slots with 0xfff00000: describe each one whose
+		// descriptor, image or data changed since it was last described.
+		static std::unordered_map<uint32_t, std::string> described;
+		for (uint32_t seq = first; seq != hits; seq++) {
+			const auto slot  = seq & (PixelProbeCapacity - 1u);
+			const auto value = data[PixelProbeHeaderWords + 2u * slot + 1u];
+			if (data[PixelProbeHeaderWords + 2u * slot] != seq + 1u ||
+			    (value & 0xfff00000u) != 0xfff00000u) {
+				continue;
+			}
+			auto text = m_image_heap.DescribeSlot(value & 0xfffffu);
+			auto& last = described[value & 0xfffffu];
+			if (text != last) {
+				LOGF("PixelHeapSlot: tick=%u slot=%u%s\n", m_pixel_probe_tick, value & 0xfffffu,
+				     text.c_str());
+				last = std::move(text);
+			}
+		}
 		m_pixel_probe_reported = hits;
 		return;
 	}

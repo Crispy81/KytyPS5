@@ -9,6 +9,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -49,6 +50,8 @@ public:
 	void UnmapMemory(uint64_t address, uint64_t size);
 	// Guest map, on any thread: a buried word whose texture it overlaps is probed again.
 	void MapMemory(uint64_t address, uint64_t size);
+	// Debug: the descriptor at a table dword in each table, its element, image and data hash.
+	[[nodiscard]] std::string DescribeSlot(uint32_t slot);
 	// At a suspend point.
 	void RunGarbageCollector();
 
