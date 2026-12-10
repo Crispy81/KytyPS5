@@ -29,6 +29,7 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <fmt/format.h>
 #include <limits>
 #include <mutex>
@@ -2917,6 +2918,18 @@ bool TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::str
 	const auto& backing = image.backing;
 	const bool  depth   = image.info.IsDepth();
 	const bool  capture = TraceCapture::Enabled();
+	static const bool mips_mode = [] {
+		const char* text = std::getenv("KYTY_CAPTURE_MIPS");
+		return text != nullptr && text[0] == '1';
+	}();
+	if (capture && mips_mode) {
+		if (!per_work && image.info.IsBlock() && backing.image_type == vk::ImageType::e2D &&
+		    backing.layers >= 6 && backing.layers % 6 == 0 && backing.samples == 1 &&
+		    backing.image != nullptr) {
+			return TraceSnapshotBlockMips(id, frame, label);
+		}
+		return true;
+	}
 	if (image.depth_id || (depth && !capture) || image.info.IsBlock() || backing.samples != 1 ||
 	    (backing.image_type != vk::ImageType::e2D &&
 	     !(capture && backing.image_type == vk::ImageType::e3D && !depth)) ||
@@ -3036,6 +3049,128 @@ bool TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::str
 	return true;
 }
 
+bool TextureCache::TraceSnapshotBlockMips(ImageId id, uint64_t frame, const std::string& label) {
+	auto&          image   = m_slot_images[id];
+	const auto&    backing = image.backing;
+	const uint32_t layers  = backing.layers;
+	const uint32_t levels  = std::max(backing.mip_levels, 1u);
+	const auto     format  = vk::Format::eR16G16B16A16Sfloat;
+	// The blit decodes the blocks wherever the format supports it as a blit source.
+	if (!(m_graphics.GetFormatProperties(backing.format).optimalTilingFeatures &
+	      vk::FormatFeatureFlagBits::eBlitSrc) ||
+	    !(m_graphics.GetFormatProperties(format).optimalTilingFeatures &
+	      vk::FormatFeatureFlagBits::eBlitDst)) {
+		LOGF("CaptureMips: id=%u %s cannot be blitted; skipped\n", id.index,
+		     vk::to_string(backing.format).c_str());
+		return true;
+	}
+	std::vector<uint64_t> offsets;
+	uint64_t              size = 0;
+	for (uint32_t level = 0; level < levels; level++) {
+		offsets.push_back(size);
+		const uint64_t w = std::max(backing.extent.width >> level, 1u);
+		const uint64_t h = std::max(backing.extent.height >> level, 1u);
+		size += w * h * layers * 8;
+	}
+	if (!TraceCapture::Reserve(size)) {
+		TextureTrace::g_capture_skipped.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	vk::ImageCreateInfo create {};
+	create.imageType     = vk::ImageType::e2D;
+	create.format        = format;
+	create.extent        = vk::Extent3D {backing.extent.width, backing.extent.height, 1};
+	create.mipLevels     = levels;
+	create.arrayLayers   = layers;
+	create.samples       = vk::SampleCountFlagBits::e1;
+	create.tiling        = vk::ImageTiling::eOptimal;
+	create.usage         = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc;
+	create.initialLayout = vk::ImageLayout::eUndefined;
+	auto decoded         = std::make_shared<VulkanImage>();
+	if (!m_graphics.CreateImage(create, *decoded)) {
+		TraceCapture::Release(size);
+		LOGF("CaptureMips: id=%u no memory for the decoded copy; skipped\n", id.index);
+		return true;
+	}
+	m_scheduler.EndRendering();
+	auto command = m_scheduler.Current().Handle();
+	image.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
+	              std::nullopt, command);
+	vk::ImageMemoryBarrier2 to_dst {};
+	to_dst.srcStageMask        = vk::PipelineStageFlagBits2::eNone;
+	to_dst.dstStageMask        = vk::PipelineStageFlagBits2::eAllTransfer;
+	to_dst.dstAccessMask       = vk::AccessFlagBits2::eTransferWrite;
+	to_dst.oldLayout           = vk::ImageLayout::eUndefined;
+	to_dst.newLayout           = vk::ImageLayout::eTransferDstOptimal;
+	to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	to_dst.image               = decoded->image;
+	to_dst.subresourceRange    = {vk::ImageAspectFlagBits::eColor, 0, levels, 0, layers};
+	vk::DependencyInfo dependency {};
+	dependency.imageMemoryBarrierCount = 1;
+	dependency.pImageMemoryBarriers    = &to_dst;
+	command.pipelineBarrier2(dependency);
+	std::vector<vk::ImageBlit> blits(levels);
+	for (uint32_t level = 0; level < levels; level++) {
+		const auto w = static_cast<int32_t>(std::max(backing.extent.width >> level, 1u));
+		const auto h = static_cast<int32_t>(std::max(backing.extent.height >> level, 1u));
+		blits[level].srcSubresource = {vk::ImageAspectFlagBits::eColor, level, 0, layers};
+		blits[level].dstSubresource = blits[level].srcSubresource;
+		blits[level].srcOffsets[1]  = vk::Offset3D {w, h, 1};
+		blits[level].dstOffsets[1]  = vk::Offset3D {w, h, 1};
+	}
+	command.blitImage(backing.image, vk::ImageLayout::eTransferSrcOptimal, decoded->image,
+	                  vk::ImageLayout::eTransferDstOptimal, levels, blits.data(),
+	                  vk::Filter::eNearest);
+	auto to_src          = to_dst;
+	to_src.srcStageMask  = vk::PipelineStageFlagBits2::eAllTransfer;
+	to_src.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+	to_src.dstAccessMask = vk::AccessFlagBits2::eTransferRead;
+	to_src.oldLayout     = vk::ImageLayout::eTransferDstOptimal;
+	to_src.newLayout     = vk::ImageLayout::eTransferSrcOptimal;
+	dependency.pImageMemoryBarriers = &to_src;
+	command.pipelineBarrier2(dependency);
+	auto download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download).MapDownload(size, 16);
+	std::vector<vk::BufferImageCopy> copies(levels);
+	for (uint32_t level = 0; level < levels; level++) {
+		copies[level].bufferOffset     = download.offset + offsets[level];
+		copies[level].imageSubresource = blits[level].dstSubresource;
+		copies[level].imageExtent      = vk::Extent3D {std::max(backing.extent.width >> level, 1u),
+		                                               std::max(backing.extent.height >> level, 1u), 1};
+	}
+	command.copyImageToBuffer(decoded->image, vk::ImageLayout::eTransferSrcOptimal,
+	                          download.buffer->Handle(), levels, copies.data());
+	vk::BufferMemoryBarrier barrier {};
+	barrier.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
+	barrier.dstAccessMask       = vk::AccessFlagBits::eHostRead;
+	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.buffer              = download.buffer->Handle();
+	barrier.offset              = download.offset;
+	barrier.size                = size;
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost,
+	                        {}, 0, nullptr, 1, &barrier, 0, nullptr);
+	LOGF("CaptureMips: frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " %s %ux%u layers=%u levels=%u\n",
+	     frame, id.index, image.info.data.address, vk::to_string(backing.format).c_str(),
+	     backing.extent.width, backing.extent.height, layers, levels);
+	m_scheduler.DeferPriorityOperation(
+	    [download = std::move(download), decoded, graphics = &m_graphics, label, frame,
+	     index = id.index, address = image.info.data.address, offsets, size, levels, layers,
+	     width = backing.extent.width, height = backing.extent.height] {
+		    download.buffer->Invalidate(download.offset, size);
+		    for (uint32_t level = 0; level < levels; level++) {
+			    const uint32_t w     = std::max(width >> level, 1u);
+			    const uint32_t h     = std::max(height >> level, 1u);
+			    const uint64_t bytes = uint64_t {w} * h * layers * 8;
+			    TraceCapture::Image(fmt::format("{}_mip{}", label, level), frame, index, address,
+			                        vk::Format::eR16G16B16A16Sfloat, w, h * layers, false,
+			                        download.mapped + offsets[level], bytes);
+		    }
+		    graphics->DeleteImage(*decoded);
+	    });
+	return true;
+}
+
 void TextureCache::TraceTakeSnapshots() {
 	std::vector<std::pair<std::string, std::vector<uint32_t>>> snapshots;
 	{
@@ -3066,6 +3201,21 @@ void TextureCache::TraceImageStatistics(uint64_t frame) {
 	{
 		std::scoped_lock lock {TextureTrace::g_work_mutex};
 		sampled = std::exchange(TextureTrace::g_sampled, {});
+	}
+	// KYTY_CAPTURE_MIPS=1: a heap keeps sampling a cube without looking it up again, so every
+	// registered block-compressed cube is taken once, sampled this frame or not.
+	static const bool mips_mode = [] {
+		const char* text = std::getenv("KYTY_CAPTURE_MIPS");
+		return text != nullptr && text[0] == '1';
+	}();
+	if (mips_mode && TraceCapture::Enabled()) {
+		static std::unordered_set<uint32_t> taken;
+		m_slot_images.ForEach([&](ImageId id, Image& image) {
+			if (image.registered && image.info.IsBlock() && image.backing.layers >= 6 &&
+			    image.backing.layers % 6 == 0 && taken.insert(id.index).second) {
+				sampled.push_back(id.index);
+			}
+		});
 	}
 	// Textures skipped over the readback budget are tried again at the next traced frame.
 	std::vector<uint32_t> retry;

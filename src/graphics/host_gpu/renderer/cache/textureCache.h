@@ -294,6 +294,8 @@ private:
 	// F9 trace: reads back the colour images written this frame and logs their statistics.
 	void TraceImageStatistics(uint64_t frame);
 	bool TraceSnapshotImage(ImageId id, uint64_t frame, const std::string& label, bool per_work);
+	// KYTY_CAPTURE_MIPS=1: every level of a block-compressed cube, decoded by a blit to RGBA16F.
+	bool TraceSnapshotBlockMips(ImageId id, uint64_t frame, const std::string& label);
 	void TraceTakeSnapshots();
 	[[nodiscard]] bool DownloadQueuedImages();
 
