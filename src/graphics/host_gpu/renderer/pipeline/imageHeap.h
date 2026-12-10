@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
+#include <atomic>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -46,6 +47,8 @@ public:
 	// CPU write fault, on any thread.
 	void InvalidateMemory(uint64_t address, uint64_t size);
 	void UnmapMemory(uint64_t address, uint64_t size);
+	// Guest map, on any thread: a buried word whose texture it overlaps is probed again.
+	void MapMemory(uint64_t address, uint64_t size);
 	// At a suspend point.
 	void RunGarbageCollector();
 
@@ -97,12 +100,17 @@ private:
 		size_t                       changed_end   = 0;
 	};
 
+	struct Dead {
+		uint64_t   hash = 0; // The descriptor's.
+		GuestRange data;     // The freed texture's; mapping it again revives the word.
+	};
+
 	struct Memory {
 		uint64_t                           base = 0;
 		uint64_t                           size = 0;
 		std::vector<uint32_t>              words;
 		std::vector<uint8_t>               dirty_pages; // Unwatched, so unread since a write.
-		std::unordered_map<uint32_t, uint64_t> dead;   // Buried words: their descriptor hashes.
+		std::unordered_map<uint32_t, Dead>     dead;   // Buried words.
 		uint64_t                           draw = 0;    // Last draw that refreshed it.
 		uint32_t                           idle = 0;    // Suspend points since a frame acquired it.
 		std::vector<std::unique_ptr<View>> views;
@@ -124,6 +132,7 @@ private:
 	template <typename Fn>
 	bool     ForEachChanged(Fn&& fn);
 	void     Repoint();
+	void     Revive();
 	void     TakeChanges();
 	ImageId  CurrentImage(const Image::HeapChange& change);
 	uint32_t Allocate();
@@ -158,6 +167,10 @@ private:
 	std::deque<std::pair<uint64_t, uint32_t>>         m_retired; // Tick, element.
 	std::vector<std::pair<size_t, size_t>>            m_runs;
 	std::vector<uint32_t>                             m_scratch;
+	std::unordered_map<uint32_t, GuestRange>          m_burying; // Element: its freed texture.
+	std::vector<GuestRange>                           m_mapped;  // Guest maps, under m_mutex.
+	bool                                              m_mapped_all = false;
+	std::atomic<bool>                                 m_revive {false};
 	std::vector<Image::HeapChange>                    m_changes;
 	std::vector<std::pair<uint32_t, vk::DescriptorImageInfo>> m_writes;
 	vk::DescriptorSetLayout                           m_layout = nullptr;

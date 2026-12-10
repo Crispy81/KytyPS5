@@ -158,6 +158,7 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 	    ((request.base | request.first | request.step) & 3u) != 0u) {
 		return false;
 	}
+	if (m_revive.load(std::memory_order_acquire)) Revive();
 	auto memory = std::ranges::find_if(
 	    m_memories, [&](const auto& candidate) { return candidate->base == request.base; });
 	// A table follows its descriptor's size, as the first program of a draw acquires it.
@@ -347,7 +348,7 @@ void ImageHeap::UpdateProbe(View& view, uint64_t probe) {
 	// A buried word stays null in every view until its descriptor changes.
 	auto& dead = view.memory.dead;
 	if (const auto found = dead.find(offset); found != dead.end()) {
-		if (found->second == Hash(key.value)) {
+		if (found->second.hash == Hash(key.value)) {
 			if (TextureCacheTraceActive()) {
 				LOGF("TraceHeap probe base=0x%" PRIx64 " slot=%u buried\n", view.memory.base, offset);
 			}
@@ -463,7 +464,15 @@ void ImageHeap::Repoint() {
 					     element.state == State::Buried ? "buried" : "stale");
 				}
 				if (element.state == State::Buried) {
-					memory->dead[slot] = Hash(element.key.value);
+					const auto freed = m_burying.find(view->slots[slot] & ElementMask);
+					const auto data  = freed != m_burying.end() ? freed->second : GuestRange {};
+					static std::atomic<uint32_t> logged {0};
+					if (logged.fetch_add(1u, std::memory_order_relaxed) < 64u) {
+						LOGF("ImageHeap: bury base=0x%" PRIx64 " slot=%" PRIu64 " texture=0x%" PRIx64
+						     " size=0x%" PRIx64 "\n",
+						     memory->base, static_cast<uint64_t>(slot), data.address, data.size);
+					}
+					memory->dead[slot] = {Hash(element.key.value), data};
 					Assign(*view, slot, 0u);
 				} else if (element.state == State::Stale) {
 					const auto key = element.key; // Intern may grow m_elements.
@@ -762,7 +771,65 @@ void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
 		Drop(*memory);
 		return true;
 	});
-	if (ForEachChanged([&](uint32_t index) { Mark(index, State::Buried); })) Repoint();
+	if (ForEachChanged([&](uint32_t index) {
+		    const auto serial = m_elements[index].serial;
+		    const auto change =
+		        std::ranges::lower_bound(m_changes, serial, {}, &Image::HeapChange::serial);
+		    if (change != m_changes.end() && change->serial == serial) {
+			    m_burying[index] = change->data;
+		    }
+		    Mark(index, State::Buried);
+	    })) {
+		Repoint();
+	}
+	m_burying.clear();
+}
+
+void ImageHeap::MapMemory(uint64_t address, uint64_t size) {
+	std::scoped_lock lock {m_mutex};
+	if (m_mapped.size() < 4096u) {
+		m_mapped.push_back({address, size});
+	} else {
+		m_mapped_all = true;
+	}
+	m_revive.store(true, std::memory_order_release);
+}
+
+// PPSA31246: a streamed texture's pages are unmapped and mapped again under the same
+// descriptor. The words buried by the unmap are probed again once memory is mapped over the
+// texture they bound.
+void ImageHeap::Revive() {
+	std::vector<GuestRange> mapped;
+	bool                    all = false;
+	{
+		std::scoped_lock lock {m_mutex};
+		mapped.swap(m_mapped);
+		all = std::exchange(m_mapped_all, false);
+		m_revive.store(false, std::memory_order_relaxed);
+	}
+	for (const auto& memory: m_memories) {
+		for (auto it = memory->dead.begin(); it != memory->dead.end();) {
+			const auto& data = it->second.data;
+			const bool  hit  = !data.Empty() &&
+			                 (all || std::ranges::any_of(mapped, [&](const GuestRange& range) {
+				                  return ImageRangeOverlaps(data, range);
+			                  }));
+			if (!hit) {
+				++it;
+				continue;
+			}
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1u, std::memory_order_relaxed) < 64u) {
+				LOGF("ImageHeap: revive base=0x%" PRIx64 " slot=%u texture=0x%" PRIx64 " size=0x%" PRIx64
+				     "\n", memory->base, it->first, data.address, data.size);
+			}
+			const auto bytes = static_cast<size_t>(it->first) * 4u;
+			for (auto& view: memory->views) {
+				Widen(view->changed_begin, view->changed_end, bytes, bytes + 32u);
+			}
+			it = memory->dead.erase(it);
+		}
+	}
 }
 
 void ImageHeap::RunGarbageCollector() {

@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <xxhash.h>
 #include <atomic>
+#include <cstdlib>
 #include <bit>
 #include <fmt/format.h>
 #include <limits>
@@ -668,7 +669,24 @@ TextureBinding RenderExecutor::ResolveTextureUncached(
 	// Image heaps keep the descriptors of unmapped textures, which PS5 never samples, whatever
 	// their layout.
 	if (resource.heap && !m_context.IsMapped(address, desc.info.data.size)) {
-		return {.layout = vk::ImageLayout::eGeneral};
+		// PPSA31246: streamed textures keep their descriptor while some of their pages are
+		// unmapped and clamp their LOD to the resident mips. KYTY_HEAP_PARTIAL_MAP=1 samples a
+		// partly mapped texture, whose unmapped pages read as zeros.
+		static const bool partial = [] {
+			const char* text = std::getenv("KYTY_HEAP_PARTIAL_MAP");
+			return text != nullptr && *text != '0';
+		}();
+		const bool any = m_context.IsAnyMapped(address, desc.info.data.size);
+		static std::atomic<uint32_t> logged {0};
+		if (any && logged.fetch_add(1u, std::memory_order_relaxed) < 64u) {
+			LOGF("ImageHeap: partly mapped texture %s addr=0x%010" PRIx64 " size=0x%" PRIx64
+			     " %ux%u levels=%u format=%s\n",
+			     partial ? "sampled" : "skipped", address, desc.info.data.size, width, height,
+			     desc.info.resources.levels, vk::to_string(desc.info.pixel_format).c_str());
+		}
+		if (!partial || !any) {
+			return {.layout = vk::ImageLayout::eGeneral};
+		}
 	}
 	const auto alignment = desc.info.DataAlignment();
 	if (desc.info.data.size == 0 || alignment == 0 ||
