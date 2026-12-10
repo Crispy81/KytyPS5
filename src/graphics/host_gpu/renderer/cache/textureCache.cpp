@@ -2712,6 +2712,46 @@ bool TextureCache::ClearMeta(uint64_t address) {
 	return true;
 }
 
+bool TextureCache::ClearMetaSlices(uint64_t address, uint64_t size) {
+	std::scoped_lock lock {m_lock};
+	if (size == 0) {
+		return false;
+	}
+	// The range that starts at or before the address.
+	auto found = m_surface_metas.upper_bound(address);
+	if (found == m_surface_metas.begin()) {
+		return false;
+	}
+	--found;
+	const auto* owner = m_slot_images.try_get(found->second.owner);
+	if (owner == nullptr || !owner->registered ||
+	    owner->info.metadata.kind != ImageMetadataKind::Htile ||
+	    owner->info.metadata.range.address != found->first) {
+		return false;
+	}
+	const auto& range  = owner->info.metadata.range;
+	const auto  layers = owner->info.resources.layers;
+	if (layers == 0 || range.size % layers != 0 || address + size > range.address + range.size) {
+		return false;
+	}
+	// HTile keeps the slices of an array one after another, each the same size.
+	const uint64_t slice_size = range.size / layers;
+	const uint64_t offset     = address - range.address;
+	if (slice_size == 0 || offset % slice_size != 0 || size % slice_size != 0) {
+		return false;
+	}
+	const uint64_t first = offset / slice_size;
+	const uint64_t count = size / slice_size;
+	auto&          mask  = found->second.clear_mask;
+	if (first + count > mask.size()) {
+		return false;
+	}
+	for (uint64_t slice = first; slice < first + count; slice++) {
+		mask.set(slice);
+	}
+	return true;
+}
+
 bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
 	std::scoped_lock lock {m_lock};
 	const auto       found = m_surface_metas.find(address);

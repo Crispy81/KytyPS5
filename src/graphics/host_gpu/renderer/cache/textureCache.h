@@ -103,6 +103,9 @@ public:
 	[[nodiscard]] uint64_t MetaRangeSize(uint64_t address);
 	// Whether a live depth image uses exactly this HTile range; that image becomes its owner.
 	[[nodiscard]] bool ClaimMetaRange(uint64_t address, uint64_t size);
+	// Marks cleared the array slices of a live HTile range that a write of [address, address +
+	// size) covers exactly; false when the write is not whole slices of one registered range.
+	[[nodiscard]] bool ClearMetaSlices(uint64_t address, uint64_t size);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
 
 	// Returns true when GPU-written image data was queued for write-back: the caller must finish
