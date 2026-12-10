@@ -131,7 +131,13 @@ void RenderContext::ReportExportWatch() {
 
 // Every 120 collections with a new hit: the latest hit's values, as index=bits.
 void RenderContext::ReportPixelProbe() {
-	if (m_pixel_probe_buffer == nullptr || (++m_pixel_probe_tick % 120u) != 0u) {
+	// KYTY_PIXEL_PROBE_EVERY=<ticks>: report interval (default 120); 1 catches short shots.
+	static const uint32_t interval = [] {
+		const char* text  = std::getenv("KYTY_PIXEL_PROBE_EVERY");
+		const auto  value = text != nullptr ? std::strtoul(text, nullptr, 10) : 0ul;
+		return value != 0ul ? static_cast<uint32_t>(value) : 120u;
+	}();
+	if (m_pixel_probe_buffer == nullptr || (++m_pixel_probe_tick % interval) != 0u) {
 		return;
 	}
 	using ShaderRecompiler::Spirv::PixelProbeCapacity;
