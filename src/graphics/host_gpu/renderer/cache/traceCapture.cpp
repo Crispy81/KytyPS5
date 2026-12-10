@@ -594,6 +594,15 @@ void Buffer(uint64_t address, std::vector<uint8_t> data, bool gpu, std::pair<uin
 	});
 }
 
+void RawFile(std::string name, const uint8_t* data, uint64_t size) {
+	std::vector<uint8_t> copy(data, data + size);
+	const auto           trace = g_trace.load(std::memory_order_relaxed);
+	GetWriter().Push([trace, name = std::move(name), copy = std::move(copy)] {
+		WriteFile(Folder() / fmt::format("trace{}", trace) / name, copy.data(), copy.size());
+		IndexLine(fmt::format("trace{} raw -> {}", trace, name));
+	});
+}
+
 bool WantShader(int stage, uint64_t hash) {
 	static std::mutex                               mutex;
 	static std::set<std::pair<int, uint64_t>>       seen;

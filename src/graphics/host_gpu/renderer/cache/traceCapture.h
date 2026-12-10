@@ -46,6 +46,8 @@ void               SetWorkShaders(uint64_t shader, uint64_t secondary) noexcept;
 [[nodiscard]] bool WorkChosen() noexcept;
 [[nodiscard]] uint64_t BufferDumpLimit() noexcept;
 [[nodiscard]] std::pair<uint64_t, uint64_t> WorkShaders() noexcept;
+// A file of bytes as they are, in the trace's folder.
+void RawFile(std::string name, const uint8_t* data, uint64_t size);
 void Buffer(uint64_t address, std::vector<uint8_t> data, bool gpu, std::pair<uint64_t, uint64_t> work);
 
 // True the first time a shader is seen in this run.
