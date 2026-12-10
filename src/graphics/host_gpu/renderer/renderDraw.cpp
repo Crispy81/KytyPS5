@@ -1065,6 +1065,14 @@ static void LogDrawStateIfNeeded(const CommandBuffer& buffer, const DrawCallInfo
 		     vp.window_scissor_left, vp.window_scissor_top, vp.window_scissor_right,
 		     vp.window_scissor_bottom, v0.viewport_scissor_left, v0.viewport_scissor_top,
 		     v0.viewport_scissor_right, v0.viewport_scissor_bottom);
+		const auto& mc = regs.GetModeControl();
+		const auto& po = regs.GetPolyOffset();
+		LOGF("TraceRaster: cull=%u%u face=%u polyoff=%u%u dbbits=%d float=%u clamp=%g "
+		     "front=%g/%g back=%g/%g zscale=%g zoffset=%g\n",
+		     mc.cull_front ? 1u : 0u, mc.cull_back ? 1u : 0u, mc.face ? 1u : 0u,
+		     mc.poly_offset_front_enable ? 1u : 0u, mc.poly_offset_back_enable ? 1u : 0u,
+		     static_cast<int>(po.neg_num_db_bits), po.db_is_float_fmt ? 1u : 0u, po.clamp,
+		     po.front_scale, po.front_offset, po.back_scale, po.back_offset, v0.zscale, v0.zoffset);
 	}
 
 	static const RenderColorInfo none {};
