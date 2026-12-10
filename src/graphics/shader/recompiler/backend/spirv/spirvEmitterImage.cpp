@@ -920,6 +920,11 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 		return;
 	}
 	if (op == IR::ValueOpcode::ImageRead) {
+		if (state.pixel_probe && ImageDimensionInfoFor(mem.image_dimension).coordinate_components >= 2u &&
+		    mem.image_address_components >= 2u) {
+			EmitPixelProbeComputeCoord(state, AddressU32(ctx, mem, *address, 0),
+			                           AddressU32(ctx, mem, *address, 1));
+		}
 		const auto condition = ctx.Arg(inst, 2);
 		ctx.Define(
 		    inst,

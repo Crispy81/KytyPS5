@@ -357,6 +357,11 @@ void EmitPixelProbeBegin(EmitterState& state) {
 	const auto u32    = TypeU32(state);
 	const auto f32    = TypeF32(state);
 	const auto bool_t = TypeBool(state);
+	if (state.program.stage == ShaderType::Compute) {
+		// Set by the first image read.
+		state.builder.AddFunction(spv::OpStore, state.probe_hit_variable, ConstantBool(state, false));
+		return;
+	}
 	const auto frag   = InputVariableForKind(state, IR::StageInputKind::FragCoord);
 	EXIT_IF(frag == 0);
 	const auto coordinate = [&](uint32_t component, uint32_t wanted) {
@@ -566,9 +571,38 @@ void EmitPixelProbeExport(EmitterState& state, uint32_t value, bool f32x4, uint3
 	});
 }
 
+// Compute shaders are probed only in writers mode and only KYTY_PIXEL_HEAP's shader: its
+// thread is chosen by the coordinates of its first image read (see EmitPixelProbeComputeCoord).
 bool PixelProbeSelected(const EmitterState& state) {
-	return g_pixel_probe_target.buffer_address != 0 && state.program.stage == ShaderType::Pixel &&
-	       state.lane_count == 1 && (PixelWritersMode() || NanTraceSelected(state));
+	static const uint64_t heap = [] {
+		const char* text = std::getenv("KYTY_PIXEL_HEAP");
+		return text != nullptr ? std::strtoull(text, nullptr, 16) : uint64_t {0};
+	}();
+	if (g_pixel_probe_target.buffer_address == 0 || state.lane_count != 1) {
+		return false;
+	}
+	if (state.program.stage == ShaderType::Compute) {
+		return PixelWritersMode() && heap != 0 && state.program.shader_hash == heap;
+	}
+	return state.program.stage == ShaderType::Pixel && (PixelWritersMode() || NanTraceSelected(state));
+}
+
+// A compute thread has no fragment position: the probed thread is the one whose first image
+// read is at the probed pixel. Values made before that read are not recorded.
+void EmitPixelProbeComputeCoord(EmitterState& state, uint32_t x, uint32_t y) {
+	if (!state.pixel_probe || state.program.stage != ShaderType::Compute || state.probe_coord_set) {
+		return;
+	}
+	state.probe_coord_set = true;
+	const auto bool_t     = TypeBool(state);
+	const auto hit        = Binary(state, spv::OpLogicalAnd, bool_t,
+	                               Binary(state, spv::OpIEqual, bool_t, x,
+	                                      ConstantU32(state, g_pixel_probe_target.x)),
+	                               Binary(state, spv::OpIEqual, bool_t, y,
+	                                      ConstantU32(state, g_pixel_probe_target.y)));
+	state.builder.AddFunction(spv::OpStore, state.probe_hit_variable, hit);
+	LOGF("PixelProbe: compute shader %016" PRIx64 " probes the thread whose first image read is at %u,%u\n",
+	     state.program.shader_hash, g_pixel_probe_target.x, g_pixel_probe_target.y);
 }
 
 // KYTY_PIXEL_VALUES=<lo>-<hi>[,<lo>-<hi>...] (hex block pcs; with KYTY_PIXEL_WRITERS and

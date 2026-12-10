@@ -165,6 +165,7 @@ struct EmitterState {
 	std::vector<std::pair<uint32_t, uint32_t>>    probe_pending;
 	uint32_t                                      probe_blocks = 0;
 	bool                                          probe_writer_logged = false;
+	bool                                          probe_coord_set     = false;
 	uint32_t                   mesh_allocation                       = 0;
 	std::array<uint32_t, 2>    mesh_primitive_data                   {};
 	uint32_t                   mesh_primitive_id                     = 0;
@@ -308,6 +309,7 @@ void               EmitNanTraceExport(EmitterState& state, uint32_t half, uint32
 // Records whether this float instruction created a NaN.
 void               EmitNanTrace(ValueEmitContext& ctx, const IR::Inst& inst);
 [[nodiscard]] bool PixelProbeSelected(const EmitterState& state);
+void               EmitPixelProbeComputeCoord(EmitterState& state, uint32_t x, uint32_t y);
 [[nodiscard]] bool PixelWritersMode();
 // Records an image heap slot read at the probed pixel (KYTY_PIXEL_HEAP=<shader hash>).
 void               EmitPixelProbeHeapSlot(EmitterState& state, uint32_t index);
