@@ -273,6 +273,33 @@ void WriteImage(uint32_t trace, const std::string& label, uint64_t frame, uint32
 		return;
 	}
 	g_state.last_hash[key] = hash;
+	// KYTY_CAPTURE_PIXEL=<x>,<y>: no pictures; each changed target logs its texel at that pixel,
+	// to find the draw that writes it.
+	static const std::pair<uint32_t, uint32_t> pixel = [] {
+		const char* text = Env("KYTY_CAPTURE_PIXEL");
+		if (text == nullptr) {
+			return std::pair<uint32_t, uint32_t> {UINT32_MAX, UINT32_MAX};
+		}
+		char*      end = nullptr;
+		const auto x   = static_cast<uint32_t>(std::strtoul(text, &end, 10));
+		const auto y   = *end == ',' ? static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 10)) : 0u;
+		return std::pair<uint32_t, uint32_t> {x, y};
+	}();
+	if (pixel.first != UINT32_MAX) {
+		const uint64_t texel_size = depth ? DepthTexelSize(format) : vk::blockSize(format);
+		std::array<double, 4> texel {};
+		uint32_t              texel_channels = 0;
+		const uint64_t        offset = (uint64_t {pixel.second} * width + pixel.first) * texel_size;
+		if (pixel.first < width && pixel.second < height && texel_size != 0 &&
+		    offset + texel_size <= data.size() &&
+		    TextureTrace::DecodeTexel(format, data.data() + offset, texel, texel_channels)) {
+			IndexLine(base + fmt::format(" px=({:.5g},{:.5g},{:.5g},{:.5g})", texel[0], texel[1],
+			                             texel[2], texel[3]));
+		} else {
+			IndexLine(base + " px=n/a");
+		}
+		return;
+	}
 	if (g_state.trace != trace) {
 		g_state.trace = trace;
 		g_state.files = 0;
