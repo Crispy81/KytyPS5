@@ -284,6 +284,33 @@ bool ImageHeap::Refresh(Memory& memory) {
 			     static_cast<size_t>((address - memory.base) / 4u + first),
 			     static_cast<size_t>((address - memory.base) / 4u + last), gpu_dirty ? " (gpu)" : "");
 		}
+		// KYTY_HEAP_CHANGES=1 logs each descriptor the guest rewrites (32-byte aligned).
+		static const bool log_changes = [] {
+			const char* text = std::getenv("KYTY_HEAP_CHANGES");
+			return text != nullptr && *text != '0';
+		}();
+		static std::atomic<uint32_t> change_lines {0};
+		if (log_changes && change_lines.load(std::memory_order_relaxed) < 200000u) {
+			const auto origin = (address - memory.base) / 4u;
+			for (size_t word = (origin + first) & ~size_t {7}; word < origin + last; word += 8u) {
+				if (word < origin || word + 8u > origin + words.size()) continue;
+				const auto at = word - origin;
+				if (std::equal(m_scratch.begin() + at, m_scratch.begin() + at + 8u, words.begin() + at)) {
+					continue;
+				}
+				ShaderTextureResource before {};
+				ShaderTextureResource after {};
+				std::copy_n(words.begin() + at, 8u, before.fields);
+				std::copy_n(m_scratch.begin() + at, 8u, after.fields);
+				change_lines.fetch_add(1u, std::memory_order_relaxed);
+				LOGF("HeapChange draw=%" PRIu64 " base=0x%" PRIx64 " slot=%zu 0x%" PRIx64 " %ux%u f%u -> 0x%" PRIx64
+				     " %ux%u f%u w5=%08x\n",
+				     m_draw, memory.base, static_cast<size_t>(word), before.Base40(), before.Width5() + 1u,
+				     before.Height5() + 1u, static_cast<uint32_t>(before.Format()), after.Base40(),
+				     after.Width5() + 1u, after.Height5() + 1u, static_cast<uint32_t>(after.Format()),
+				     after.fields[5]);
+			}
+		}
 		std::copy(m_scratch.begin() + first, m_scratch.begin() + last, words.begin() + first);
 		const auto offset = address - memory.base;
 		for (auto& view: memory.views) {
