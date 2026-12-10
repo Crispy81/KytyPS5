@@ -157,6 +157,7 @@ void RenderContext::ReportPixelProbe() {
 		std::string writers;
 		const auto  first = hits - std::min(hits - m_pixel_probe_reported, PixelProbeCapacity);
 		std::string values;
+		std::string exports;
 		for (uint32_t seq = first; seq != hits; seq++) {
 			const auto slot = seq & (PixelProbeCapacity - 1u);
 			if (data[PixelProbeHeaderWords + 2u * slot] != seq + 1u) {
@@ -164,6 +165,20 @@ void RenderContext::ReportPixelProbe() {
 			}
 			const auto entry = data[PixelProbeHeaderWords + 2u * slot + 1u];
 			const auto tag   = entry & 0xfff00000u;
+			if (tag == 0xff900000u) {
+				// A colour export: shader hash and red bits follow.
+				const auto at = [&](uint32_t n) {
+					const auto s = (seq + n) & (PixelProbeCapacity - 1u);
+					return data[PixelProbeHeaderWords + 2u * s] == seq + n + 1u
+					           ? data[PixelProbeHeaderWords + 2u * s + 1u]
+					           : 0xdeadbeefu;
+				};
+				const auto red = at(2u);
+				exports += fmt::format(" mrt{}:{:08x}:{:g}", entry & 0xffu, at(1u),
+				                       red == 0xffffffffu ? -1.0f : std::bit_cast<float>(red));
+				for (uint32_t n = 0; n < 2u && seq + 1u != hits; n++) seq++;
+				continue;
+			}
 			if (tag == 0xffa00000u || tag == 0xffe00000u) {
 				// A tagged pair: the next entry belongs to it.
 				const auto next = (seq + 1u) & (PixelProbeCapacity - 1u);
@@ -180,6 +195,9 @@ void RenderContext::ReportPixelProbe() {
 			}
 			writers += fmt::format(" {:08x}", entry);
 		}
+		if (!exports.empty()) {
+			LOGF("PixelExports: tick=%u%s\n", m_pixel_probe_tick, exports.c_str());
+		}
 		static std::string last_values;
 		if (!values.empty() && values != last_values) {
 			LOGF("PixelValues: tick=%u%s\n", m_pixel_probe_tick, values.c_str());
@@ -193,6 +211,15 @@ void RenderContext::ReportPixelProbe() {
 		for (uint32_t seq = first; seq != hits; seq++) {
 			const auto slot  = seq & (PixelProbeCapacity - 1u);
 			const auto value = data[PixelProbeHeaderWords + 2u * slot + 1u];
+			if (data[PixelProbeHeaderWords + 2u * slot] == seq + 1u) {
+				// Skip the payload entries of tagged records.
+				const auto tag  = value & 0xfff00000u;
+				const auto skip = tag == 0xff900000u ? 2u : tag == 0xffa00000u ? 1u : 0u;
+				if (skip != 0u) {
+					for (uint32_t n = 0; n < skip && seq + 1u != hits; n++) seq++;
+					continue;
+				}
+			}
 			if (data[PixelProbeHeaderWords + 2u * slot] != seq + 1u ||
 			    ((value & 0xfff00000u) != 0xfff00000u && (value & 0xfff00000u) != 0xffe00000u)) {
 				continue;

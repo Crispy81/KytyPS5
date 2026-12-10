@@ -530,6 +530,42 @@ void EmitPixelProbeAtomic(EmitterState& state, uint32_t index, uint32_t value, u
 	     state.program.shader_hash);
 }
 
+// Writers mode: each colour export at the pixel records three entries, 0xff900000 | MRT,
+// the low 32 bits of the shader hash, and the bits of the exported red (0xffffffff when the
+// export is not a float vector).
+void EmitPixelProbeExport(EmitterState& state, uint32_t value, bool f32x4, uint32_t target) {
+	if (!PixelWritersMode() || !state.pixel_probe || state.probe_hit_variable == 0) {
+		return;
+	}
+	const auto u32 = TypeU32(state);
+	uint32_t   red = ConstantU32(state, 0xffffffffu);
+	if (f32x4) {
+		const auto x = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), x, value, 0u);
+		red = Unary(state, spv::OpBitcast, u32, x);
+	}
+	const auto hit = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, TypeBool(state), hit, state.probe_hit_variable);
+	EmitIfCondition(state, hit, [&] {
+		const auto previous =
+		    PixelProbeAtomic(state, spv::OpAtomicIAdd, ConstantU32(state, 0u), ConstantU32(state, 3u));
+		const auto record = [&](uint32_t offset, uint32_t payload) {
+			const auto seq  = Binary(state, spv::OpIAdd, u32, previous, ConstantU32(state, offset));
+			const auto slot = Binary(state, spv::OpBitwiseAnd, u32, seq,
+			                         ConstantU32(state, PixelProbeCapacity - 1u));
+			const auto word = Binary(state, spv::OpIAdd, u32, ConstantU32(state, PixelProbeHeaderWords),
+			                         Binary(state, spv::OpShiftLeftLogical, u32, slot, ConstantU32(state, 1u)));
+			PixelProbeAtomic(state, spv::OpAtomicExchange, word,
+			                 Binary(state, spv::OpIAdd, u32, seq, ConstantU32(state, 1u)));
+			PixelProbeAtomic(state, spv::OpAtomicExchange,
+			                 Binary(state, spv::OpIAdd, u32, word, ConstantU32(state, 1u)), payload);
+		};
+		record(0u, ConstantU32(state, 0xff900000u | (target & 0xffu)));
+		record(1u, ConstantU32(state, static_cast<uint32_t>(state.program.shader_hash)));
+		record(2u, red);
+	});
+}
+
 bool PixelProbeSelected(const EmitterState& state) {
 	return g_pixel_probe_target.buffer_address != 0 && state.program.stage == ShaderType::Pixel &&
 	       state.lane_count == 1 && (PixelWritersMode() || NanTraceSelected(state));

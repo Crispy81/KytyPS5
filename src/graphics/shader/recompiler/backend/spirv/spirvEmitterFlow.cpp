@@ -594,6 +594,9 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 		const auto vector_type = MrtOutputMode(state, exp) != 0u ? MrtOutputType(state, exp.index)
 		                                                         : TypeF32Vector(state, 4);
 		auto       value       = ExportVector(ctx, data, exp, vector_type);
+		if (state.program.stage == ShaderType::Pixel && exp.kind == IR::ExportTargetKind::Mrt) {
+			EmitPixelProbeExport(state, value, vector_type == TypeF32Vector(state, 4), exp.index);
+		}
 		if (state.nan_trace && state.program.stage == ShaderType::Pixel &&
 		    exp.kind == IR::ExportTargetKind::Mrt && vector_type == TypeF32Vector(state, 4)) {
 			EmitNanTraceExport(state, ctx.half, value, exp.index);
