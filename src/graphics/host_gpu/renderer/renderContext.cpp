@@ -360,10 +360,17 @@ bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {
 
 void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
 	WatchAddressLog("map", vaddr, size, 0);
-	std::lock_guard lock(m_mapped_ranges_mutex);
-	m_mapped_ranges.Add(vaddr, size);
-	m_buffer_cache.QueueBdaSync(vaddr, size);
-	m_buffer_cache.QueueBdaFallback(vaddr, size);
+	{
+		std::lock_guard lock(m_mapped_ranges_mutex);
+		m_mapped_ranges.Add(vaddr, size);
+		m_buffer_cache.QueueBdaSync(vaddr, size);
+		m_buffer_cache.QueueBdaFallback(vaddr, size);
+	}
+	// PPSA31246: streamed textures map their 64 KiB pages one by one. An image cached while
+	// part of its range was unmapped holds zeros there; mapping the page changes what the
+	// GPU reads at once, so the cached copy must be uploaded again.
+	m_texture_cache.InvalidateMemory(vaddr, size);
+	m_image_heap.InvalidateMemory(vaddr, size);
 }
 
 void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
