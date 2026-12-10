@@ -105,7 +105,9 @@ public:
 	[[nodiscard]] bool ClaimMetaRange(uint64_t address, uint64_t size);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
 
-	void UnmapMemory(uint64_t address, uint64_t size);
+	// Returns true when GPU-written image data was queued for write-back: the caller must finish
+	// the GPU work and its priority operations before the range is unmapped.
+	[[nodiscard]] bool UnmapMemory(uint64_t address, uint64_t size);
 	void ProcessDownloadImages();
 	// With storage readback, a GL2 writeback makes GPU-written images visible to the CPU; returns
 	// whether a download was recorded.

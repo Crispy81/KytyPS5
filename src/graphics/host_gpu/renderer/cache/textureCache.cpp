@@ -2729,8 +2729,9 @@ bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
 	return registered;
 }
 
-void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
+bool TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
+	bool             written_back = false;
 	m_surface_metas.erase(m_surface_metas.lower_bound(address),
 	                      m_surface_metas.lower_bound(address + size));
 	Common::SmallVector<ImageId, 16> deleted_images;
@@ -2740,8 +2741,24 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 		if (owner == nullptr) {
 			continue;
 		}
+		// Unmapping a virtual range keeps its physical pages: a guest can fill pages through one
+		// mapping, then map them at another address (PPSA31246 streams textures this way). Write
+		// GPU-written data back before its mapping goes away.
+		if (owner->registered && !owner->depth_id && owner->SafeToDownload() &&
+		    DownloadImageMemory(id)) {
+			written_back = true;
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+				LOGF("TextureCache: unmap writes back GPU image addr=0x%016" PRIx64
+				     " size=0x%" PRIx64 " format=%u %ux%u\n",
+				     owner->info.data.address, owner->info.data.size,
+				     static_cast<uint32_t>(owner->info.pixel_format), owner->info.extent.width,
+				     owner->info.extent.height);
+			}
+		}
 		FreeImage(id);
 	}
+	return written_back;
 }
 
 void TextureCache::RunGarbageCollector() {
