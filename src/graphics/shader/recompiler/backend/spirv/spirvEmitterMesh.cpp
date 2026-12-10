@@ -3,6 +3,11 @@
 
 #include <cstdlib>
 #include <cstdio>
+#include <algorithm>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
 #include <array>
 #include <atomic>
 #include <cinttypes>
@@ -530,9 +535,81 @@ bool PixelProbeSelected(const EmitterState& state) {
 	       state.lane_count == 1 && (PixelWritersMode() || NanTraceSelected(state));
 }
 
+// KYTY_PIXEL_VALUES=<lo>-<hi>[,<lo>-<hi>...] (hex block pcs; with KYTY_PIXEL_WRITERS and
+// KYTY_PIXEL_HEAP=<hash>): that shader records each value of those blocks at the pixel as it is
+// made, as two entries: 0xffa00000 | index, then the raw bits. No block flush is needed.
+static void EmitPixelProbeValueInline(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto&      state = ctx.state;
+	const auto type  = inst.GetType();
+	static const uint64_t wanted = [] {
+		const char* text = std::getenv("KYTY_PIXEL_HEAP");
+		return text != nullptr ? std::strtoull(text, nullptr, 16) : uint64_t {0};
+	}();
+	static const std::vector<std::pair<uint32_t, uint32_t>> ranges = [] {
+		std::vector<std::pair<uint32_t, uint32_t>> result;
+		const char* text = std::getenv("KYTY_PIXEL_VALUES");
+		while (text != nullptr && *text != '\0') {
+			unsigned lo = 0, hi = 0;
+			if (std::sscanf(text, "%x-%x", &lo, &hi) != 2) break;
+			result.emplace_back(lo, hi);
+			text = std::strchr(text, ',');
+			if (text != nullptr) text++;
+		}
+		return result;
+	}();
+	if (ranges.empty() || !state.pixel_probe || state.probe_hit_variable == 0 || wanted == 0 ||
+	    state.program.shader_hash != wanted || (type != IR::Type::F32 && type != IR::Type::U32) ||
+	    inst.GetOpcode() == IR::ValueOpcode::Phi) {
+		return;
+	}
+	const uint32_t pc = state.current_block != nullptr ? state.current_block->start_pc : 0u;
+	if (std::none_of(ranges.begin(), ranges.end(),
+	                 [&](const auto& r) { return pc >= r.first && pc <= r.second; })) {
+		return;
+	}
+	auto [found, inserted] =
+	    state.probe_index.try_emplace(&inst, static_cast<uint32_t>(state.probe_index.size()));
+	const auto index = found->second;
+	if (index >= 1024u) return;
+	if (inserted) {
+		std::string args;
+		for (size_t arg = 0; arg < inst.NumArgs(); arg++) {
+			args += (arg == 0 ? "" : ",") + PixelProbeArgText(state, inst.Arg(arg));
+		}
+		LOGF("PixelValueDef: shader %016" PRIx64 " index=%u op=%s type=%s pc=0x%x args=%s\n",
+		     state.program.shader_hash, index, std::string(IR::ValueOpcodeName(inst.GetOpcode())).c_str(),
+		     type == IR::Type::F32 ? "f32" : "u32", pc, args.c_str());
+	}
+	const auto u32    = TypeU32(state);
+	const auto result = ctx.Def(IR::Value(const_cast<IR::Inst*>(&inst)));
+	const auto bits   = type == IR::Type::F32 ? Unary(state, spv::OpBitcast, u32, result) : result;
+	const auto hit    = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, TypeBool(state), hit, state.probe_hit_variable);
+	EmitIfCondition(state, hit, [&] {
+		const auto previous =
+		    PixelProbeAtomic(state, spv::OpAtomicIAdd, ConstantU32(state, 0u), ConstantU32(state, 2u));
+		const auto record = [&](uint32_t seq, uint32_t payload) {
+			const auto slot = Binary(state, spv::OpBitwiseAnd, u32, seq,
+			                         ConstantU32(state, PixelProbeCapacity - 1u));
+			const auto word = Binary(state, spv::OpIAdd, u32, ConstantU32(state, PixelProbeHeaderWords),
+			                         Binary(state, spv::OpShiftLeftLogical, u32, slot, ConstantU32(state, 1u)));
+			PixelProbeAtomic(state, spv::OpAtomicExchange, word,
+			                 Binary(state, spv::OpIAdd, u32, seq, ConstantU32(state, 1u)));
+			PixelProbeAtomic(state, spv::OpAtomicExchange,
+			                 Binary(state, spv::OpIAdd, u32, word, ConstantU32(state, 1u)), payload);
+		};
+		record(previous, ConstantU32(state, 0xffa00000u | index));
+		record(Binary(state, spv::OpIAdd, u32, previous, ConstantU32(state, 1u)), bits);
+	});
+}
+
 void EmitPixelProbe(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state = ctx.state;
 	const auto type  = inst.GetType();
+	if (PixelWritersMode()) {
+		EmitPixelProbeValueInline(ctx, inst);
+		return;
+	}
 	if (PixelWritersMode() || (type != IR::Type::F32 && type != IR::Type::U32) || inst.GetOpcode() == IR::ValueOpcode::Phi ||
 	    !PixelProbeBlockSelected(state)) {
 		return;

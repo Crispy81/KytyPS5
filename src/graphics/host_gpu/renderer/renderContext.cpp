@@ -156,11 +156,34 @@ void RenderContext::ReportPixelProbe() {
 		// Each entry: [sequence + 1, low 32 bits of the shader hash].
 		std::string writers;
 		const auto  first = hits - std::min(hits - m_pixel_probe_reported, PixelProbeCapacity);
+		std::string values;
 		for (uint32_t seq = first; seq != hits; seq++) {
 			const auto slot = seq & (PixelProbeCapacity - 1u);
-			if (data[PixelProbeHeaderWords + 2u * slot] == seq + 1u) {
-				writers += fmt::format(" {:08x}", data[PixelProbeHeaderWords + 2u * slot + 1u]);
+			if (data[PixelProbeHeaderWords + 2u * slot] != seq + 1u) {
+				continue;
 			}
+			const auto entry = data[PixelProbeHeaderWords + 2u * slot + 1u];
+			const auto tag   = entry & 0xfff00000u;
+			if (tag == 0xffa00000u || tag == 0xffe00000u) {
+				// A tagged pair: the next entry belongs to it.
+				const auto next = (seq + 1u) & (PixelProbeCapacity - 1u);
+				if (tag == 0xffa00000u && seq + 1u != hits &&
+				    data[PixelProbeHeaderWords + 2u * next] == seq + 2u) {
+					values += fmt::format(" {}={:08x}", entry & 0xfffffu,
+					                      data[PixelProbeHeaderWords + 2u * next + 1u]);
+				}
+				if (tag == 0xffa00000u && seq + 1u != hits) seq++;
+				continue;
+			}
+			if (tag == 0xfff00000u || tag == 0xffd00000u || tag == 0xffc00000u) {
+				continue;
+			}
+			writers += fmt::format(" {:08x}", entry);
+		}
+		static std::string last_values;
+		if (!values.empty() && values != last_values) {
+			LOGF("PixelValues: tick=%u%s\n", m_pixel_probe_tick, values.c_str());
+			last_values = values;
 		}
 		LOGF("PixelWriters: tick=%u hits=%u:%s\n", m_pixel_probe_tick, hits - m_pixel_probe_reported,
 		     writers.c_str());
