@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <bit>
 #include <cinttypes>
+#include <chrono>
 #include <cstdlib>
 #include <fmt/format.h>
 #include <string>
@@ -203,8 +204,12 @@ void RenderContext::ReportPixelProbe() {
 			LOGF("PixelValues: tick=%u%s\n", m_pixel_probe_tick, values.c_str());
 			last_values = values;
 		}
-		LOGF("PixelWriters: tick=%u hits=%u:%s\n", m_pixel_probe_tick, hits - m_pixel_probe_reported,
-		     writers.c_str());
+		LOGF("PixelWriters: tick=%u ms=%llu hits=%u:%s\n", m_pixel_probe_tick,
+		     static_cast<unsigned long long>(
+		         std::chrono::duration_cast<std::chrono::milliseconds>(
+		             std::chrono::steady_clock::now().time_since_epoch())
+		             .count()),
+		     hits - m_pixel_probe_reported, writers.c_str());
 		// KYTY_PIXEL_HEAP marks image heap slots with 0xfff00000: describe each one whose
 		// descriptor, image or data changed since it was last described.
 		static std::unordered_map<uint32_t, std::string> described;
