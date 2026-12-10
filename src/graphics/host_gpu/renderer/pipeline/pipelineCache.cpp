@@ -124,6 +124,25 @@ void PipelineCacheLog(fmt::format_string<Args...> format, Args&&... args) {
 	Log::WriteToConsoleAndLog(message);
 }
 
+// KYTY_SKIP_SHADERS=<hex hash>[,...]: workaround for compute shaders the recompiler cannot
+// translate yet; their dispatches are skipped, so that pass's output is missing.
+bool SkipComputeShader(uint64_t hash) {
+	static const std::vector<uint64_t> skip_hashes = [] {
+		std::vector<uint64_t> hashes;
+		if (const char* text = std::getenv("KYTY_SKIP_SHADERS"); text != nullptr) {
+			for (const char* cursor = text; *cursor != '\0';) {
+				char* end = nullptr;
+				const auto value = std::strtoull(cursor, &end, 16);
+				if (end == cursor) break;
+				hashes.push_back(value);
+				cursor = *end == ',' ? end + 1 : end;
+			}
+		}
+		return hashes;
+	}();
+	return std::ranges::find(skip_hashes, hash) != skip_hashes.end();
+}
+
 bool ReadShaderGuestMemory(void*, uint64_t address, std::span<uint32_t> values) {
 	// Scalar and unformatted buffer dependencies use the same backing as native raw loads.
 	// Image synchronization belongs to formatted buffer bindings, not these reads.
@@ -670,6 +689,12 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	bool source_changed = false;
 	if (entry != m_program_cache.end()) {
 		auto& cached = entry->second;
+		// A program loaded from the disk cache is skipped too.
+		if (!cached.skip_dispatch && SkipComputeShader(params.hash)) {
+			PipelineCacheLog("Compute shader 0x{:016x} skipped (KYTY_SKIP_SHADERS); rendering is incomplete",
+			                 params.hash);
+			cached.skip_dispatch = true;
+		}
 		if (cached.skip_dispatch) return nullptr;
 		ShaderModule* module = nullptr;
 		if (cached.call_source) {
@@ -706,23 +731,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	                  std::ranges::find(dump_hashes, params.hash) != dump_hashes.end();
 	options.emit_debug_info = Config::GraphicsDebugDumpEnabled();
 	ShaderRecompiler::ShaderSource source;
-	// KYTY_SKIP_SHADERS=<hex hash>[,...]: workaround for compute shaders the recompiler cannot
-	// translate yet; their dispatches are skipped, so that pass's output is missing.
-	static const std::vector<uint64_t> skip_hashes = [] {
-		std::vector<uint64_t> hashes;
-		if (const char* text = std::getenv("KYTY_SKIP_SHADERS"); text != nullptr) {
-			for (const char* cursor = text; *cursor != '\0';) {
-				char* end = nullptr;
-				const auto hash = std::strtoull(cursor, &end, 16);
-				if (end == cursor) break;
-				hashes.push_back(hash);
-				cursor = *end == ',' ? end + 1 : end;
-			}
-		}
-		return hashes;
-	}();
-	if (entry == m_program_cache.end() &&
-	    std::ranges::find(skip_hashes, params.hash) != skip_hashes.end()) {
+	if (entry == m_program_cache.end() && SkipComputeShader(params.hash)) {
 		PipelineCacheLog("Compute shader 0x{:016x} skipped (KYTY_SKIP_SHADERS); rendering is incomplete",
 		                 params.hash);
 		m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
