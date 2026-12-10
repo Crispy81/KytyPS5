@@ -148,6 +148,25 @@ void RenderContext::ReportPixelProbe() {
 	if (hits == m_pixel_probe_reported) {
 		return;
 	}
+	static const bool writers_mode = [] {
+		const char* text = std::getenv("KYTY_PIXEL_WRITERS");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	if (writers_mode) {
+		// Each entry: [sequence + 1, low 32 bits of the shader hash].
+		std::string writers;
+		const auto  first = hits - std::min(hits - m_pixel_probe_reported, PixelProbeCapacity);
+		for (uint32_t seq = first; seq != hits; seq++) {
+			const auto slot = seq & (PixelProbeCapacity - 1u);
+			if (data[PixelProbeHeaderWords + 2u * slot] == seq + 1u) {
+				writers += fmt::format(" {:08x}", data[PixelProbeHeaderWords + 2u * slot + 1u]);
+			}
+		}
+		LOGF("PixelWriters: tick=%u hits=%u:%s\n", m_pixel_probe_tick, hits - m_pixel_probe_reported,
+		     writers.c_str());
+		m_pixel_probe_reported = hits;
+		return;
+	}
 	m_pixel_probe_reported = hits;
 	uint32_t    count      = 0;
 	std::string text;

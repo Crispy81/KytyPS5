@@ -282,6 +282,18 @@ bool NanTraceSelected(const EmitterState& state) {
 
 void DefineNanTrace(EmitterState& state) {
 	uint32_t region = 0;
+	if (PixelWritersMode()) {
+		// Every pixel shader logs its hash at the probed pixel; no NaN trace.
+		if (PixelProbeSelected(state)) {
+			state.pixel_probe         = true;
+			state.pixel_probe_address = g_pixel_probe_target.buffer_address;
+			state.probe_hit_variable  = state.builder.DefineGlobalVariable(
+			    TypePointer(state, spv::StorageClassPrivate, TypeBool(state)), spv::StorageClassPrivate);
+			state.probe_id_variable = state.builder.DefineGlobalVariable(
+			    TypePointer(state, spv::StorageClassPrivate, TypeU32(state)), spv::StorageClassPrivate);
+		}
+		return;
+	}
 	if (!NanTraceSelected(state) || !NanTraceRegion(state.program.shader_hash, region)) {
 		return;
 	}
@@ -356,6 +368,10 @@ void EmitPixelProbeBegin(EmitterState& state) {
 	                        coordinate(0u, g_pixel_probe_target.x),
 	                        coordinate(1u, g_pixel_probe_target.y));
 	state.builder.AddFunction(spv::OpStore, state.probe_hit_variable, hit);
+	if (PixelWritersMode()) {
+		// The first block's flush logs the shader: a branch cannot go here.
+		return;
+	}
 	// Other pixels add 0 to a spare header word.
 	const auto previous = PixelProbeAtomic(
 	    state, spv::OpAtomicIAdd, Select(state, u32, hit, ConstantU32(state, 0u), ConstantU32(state, 1u)),
@@ -429,15 +445,25 @@ static bool PixelProbeBlockSelected(const EmitterState& state) {
 	return pc >= range[0] && pc <= range[1];
 }
 
+// KYTY_PIXEL_WRITERS=1 (with KYTY_PIXEL_PROBE): every pixel shader that runs at the probed
+// pixel logs the low 32 bits of its hash, in order, to find which draw writes that pixel.
+bool PixelWritersMode() {
+	static const bool writers = [] {
+		const char* text = std::getenv("KYTY_PIXEL_WRITERS");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return writers;
+}
+
 bool PixelProbeSelected(const EmitterState& state) {
 	return g_pixel_probe_target.buffer_address != 0 && state.program.stage == ShaderType::Pixel &&
-	       state.lane_count == 1 && NanTraceSelected(state);
+	       state.lane_count == 1 && (PixelWritersMode() || NanTraceSelected(state));
 }
 
 void EmitPixelProbe(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state = ctx.state;
 	const auto type  = inst.GetType();
-	if ((type != IR::Type::F32 && type != IR::Type::U32) || inst.GetOpcode() == IR::ValueOpcode::Phi ||
+	if (PixelWritersMode() || (type != IR::Type::F32 && type != IR::Type::U32) || inst.GetOpcode() == IR::ValueOpcode::Phi ||
 	    !PixelProbeBlockSelected(state)) {
 		return;
 	}
@@ -466,6 +492,32 @@ void EmitPixelProbe(ValueEmitContext& ctx, const IR::Inst& inst) {
 // One branch per block: the probed pixel stores the block's values (a loop header keeps no
 // branch before its merge instruction, so its values are dropped).
 void EmitPixelProbeFlush(EmitterState& state, bool drop) {
+	if (PixelWritersMode()) {
+		if (drop || state.probe_writer_logged) {
+			return;
+		}
+		state.probe_writer_logged = true;
+		const auto u32 = TypeU32(state);
+		const auto hit = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, TypeBool(state), hit, state.probe_hit_variable);
+		EmitIfCondition(state, hit, [&] {
+			const auto previous = PixelProbeAtomic(state, spv::OpAtomicIAdd, ConstantU32(state, 0u),
+			                                       ConstantU32(state, 1u));
+			const auto slot = Binary(state, spv::OpBitwiseAnd, u32, previous,
+			                         ConstantU32(state, PixelProbeCapacity - 1u));
+			const auto word = Binary(state, spv::OpIAdd, u32, ConstantU32(state, PixelProbeHeaderWords),
+			                         Binary(state, spv::OpShiftLeftLogical, u32, slot,
+			                                ConstantU32(state, 1u)));
+			PixelProbeAtomic(state, spv::OpAtomicExchange, word,
+			                 Binary(state, spv::OpIAdd, u32, previous, ConstantU32(state, 1u)));
+			PixelProbeAtomic(state, spv::OpAtomicExchange,
+			                 Binary(state, spv::OpIAdd, u32, word, ConstantU32(state, 1u)),
+			                 ConstantU32(state, static_cast<uint32_t>(state.program.shader_hash)));
+		});
+		LOGF("PixelProbe: writers mode instruments pixel shader %016" PRIx64 "\n",
+		     state.program.shader_hash);
+		return;
+	}
 	if (PixelProbeBlocksOnly() && !drop && state.probe_blocks < PixelProbeCapacity) {
 		const uint32_t pc = state.current_block != nullptr ? state.current_block->start_pc : 0u;
 		state.probe_pending.emplace_back(state.probe_blocks++, ConstantU32(state, pc));
@@ -500,7 +552,7 @@ void EmitPixelProbeFlush(EmitterState& state, bool drop) {
 
 // Lanes start with no origin.
 void EmitNanTraceBegin(EmitterState& state) {
-	for (uint32_t half = 0; half < state.lane_count; half++) {
+	for (uint32_t half = 0; state.nan_trace && half < state.lane_count; half++) {
 		for (const auto variable:
 		     {state.nan_first_variable, state.nan_last_variable, state.inf_last_variable,
 		      state.big_last_variable}) {

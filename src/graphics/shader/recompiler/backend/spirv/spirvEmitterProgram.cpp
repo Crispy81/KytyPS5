@@ -760,7 +760,7 @@ void EmitProgram(EmitterState& state) {
 		}
 	}
 	// The mesh entry point starts the trace before it calls this function.
-	if (state.nan_trace &&
+	if ((state.nan_trace || state.pixel_probe) &&
 	    (state.program.stage == ShaderType::Pixel || state.program.stage == ShaderType::Compute)) {
 		EmitNanTraceBegin(state);
 	}
