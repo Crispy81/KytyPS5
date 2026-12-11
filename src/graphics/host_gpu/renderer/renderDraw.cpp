@@ -844,6 +844,29 @@ static void NoteFrameDrop(const char* reason, const DrawCallInfo& draw, uint64_t
 	     FrameDiffFrame(), reason, shader, ps, draw.index_count, draw.instance_count);
 }
 
+// KYTY_FORCE_DEPTH_ALWAYS=<hex hash>[,...]: diagnostic, draws whose pixel shader has one of these
+// hashes use depth compare ALWAYS (depth write and stencil unchanged), to see what a draw that
+// fails its depth test would contribute.
+static bool ForceDepthAlways(uint64_t ps) {
+	static const auto hashes = [] {
+		std::vector<uint64_t> list;
+		if (const char* text = std::getenv("KYTY_FORCE_DEPTH_ALWAYS"); text != nullptr) {
+			for (const char* cursor = text; *cursor != '\0';) {
+				char*          end  = nullptr;
+				const uint64_t hash = std::strtoull(cursor, &end, 16);
+				if (end == cursor || end == nullptr) {
+					break;
+				}
+				list.push_back(hash);
+				Log::WriteToConsoleAndLog(fmt::format("ForceDepthAlways: 0x{:016x}\n", hash));
+				cursor = *end == ',' ? end + 1 : end;
+			}
+		}
+		return list;
+	}();
+	return ps != 0 && std::ranges::find(hashes, ps) != hashes.end();
+}
+
 // See KYTY_SKIP_DEPTH_RANGE in PrepareDrawRenderState.
 static bool SkipDepthRange(uint64_t address) {
 	static const auto ranges = [] {
@@ -1445,6 +1468,11 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	auto& dynamic_state = m_context.GetCommandScheduler().GetDynamicState();
 	UpdateGraphicsDynamicState(buffer, dynamic_state, vertex_stages.back(), m_targets.depth,
 	                           rendering);
+	if (m_targets.depth.depth_test_enable && state.ps_active &&
+	    state.ps_input_info.stage.module != nullptr &&
+	    ForceDepthAlways(state.ps_input_info.stage.module->info.shader_hash)) {
+		dynamic_state.SetDepthCompareOp(vk::CompareOp::eAlways);
+	}
 	dynamic_state.SetAttachmentFeedbackLoopAspects(feedback_aspects);
 	dynamic_state.Commit(m_context.GetGraphics(), vk_buffer);
 
