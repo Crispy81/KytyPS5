@@ -64,7 +64,7 @@ uint32_t EmitImageHeapEntry(EmitterState& state, uint32_t key, uint32_t mapping_
 	const auto entry = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpLoad, TypeU32(state), entry, pointer,
 	                          spv::MemoryAccessAlignedMask, 4u);
-	EmitPixelProbeHeapSlot(state, index);
+	EmitPixelProbeHeapSlot(state, index, entry);
 	return entry;
 }
 

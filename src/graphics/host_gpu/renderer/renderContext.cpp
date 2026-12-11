@@ -191,7 +191,20 @@ void RenderContext::ReportPixelProbe() {
 				if (tag == 0xffa00000u && seq + 1u != hits) seq++;
 				continue;
 			}
-			if (tag == 0xfff00000u || tag == 0xffd00000u || tag == 0xffc00000u) {
+			if (tag == 0xfff00000u) {
+				// An image heap table index, then the element the shader loaded from it: in order
+				// with the values, so each sample shows the descriptor it used.
+				const auto next = (seq + 1u) & (PixelProbeCapacity - 1u);
+				if (seq + 1u != hits) {
+					values += data[PixelProbeHeaderWords + 2u * next] == seq + 2u
+					              ? fmt::format(" H{}:{:x}", entry & 0xfffffu,
+					                            data[PixelProbeHeaderWords + 2u * next + 1u])
+					              : fmt::format(" H{}:lost", entry & 0xfffffu);
+					seq++;
+				}
+				continue;
+			}
+			if (tag == 0xffd00000u || tag == 0xffc00000u) {
 				continue;
 			}
 			writers += fmt::format(" {:08x}", entry);
@@ -220,6 +233,23 @@ void RenderContext::ReportPixelProbe() {
 				// Skip the payload entries of tagged records.
 				const auto tag  = value & 0xfff00000u;
 				const auto skip = tag == 0xff900000u ? 2u : tag == 0xffa00000u ? 1u : 0u;
+				if (tag == 0xfff00000u && seq + 1u != hits) {
+					// The heap element after a table index.
+					const auto next = (seq + 1u) & (PixelProbeCapacity - 1u);
+					const auto gpu  = data[PixelProbeHeaderWords + 2u * next] == seq + 2u
+					                      ? fmt::format(" gpu_entry={:x}",
+					                                    data[PixelProbeHeaderWords + 2u * next + 1u])
+					                      : std::string(" gpu_entry=lost");
+					auto  text = m_image_heap.DescribeSlot(value & 0xfffffu) + gpu;
+					auto& last = described[value & 0xfffffu];
+					if (text != last) {
+						LOGF("PixelHeapSlot: tick=%u slot=%u%s\n", m_pixel_probe_tick,
+						     value & 0xfffffu, text.c_str());
+						last = std::move(text);
+					}
+					seq++;
+					continue;
+				}
 				if (skip != 0u) {
 					for (uint32_t n = 0; n < skip && seq + 1u != hits; n++) seq++;
 					continue;

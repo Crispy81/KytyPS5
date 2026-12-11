@@ -312,7 +312,7 @@ void               EmitNanTrace(ValueEmitContext& ctx, const IR::Inst& inst);
 void               EmitPixelProbeComputeCoord(EmitterState& state, uint32_t x, uint32_t y);
 [[nodiscard]] bool PixelWritersMode();
 // Records an image heap slot read at the probed pixel (KYTY_PIXEL_HEAP=<shader hash>).
-void               EmitPixelProbeHeapSlot(EmitterState& state, uint32_t index);
+void               EmitPixelProbeHeapSlot(EmitterState& state, uint32_t index, uint32_t entry);
 void               EmitPixelProbeExport(EmitterState& state, uint32_t value, bool f32x4, uint32_t target);
 void               EmitPixelProbeAtomic(EmitterState& state, uint32_t index, uint32_t value,
                                         uint32_t in_bounds);
