@@ -727,6 +727,7 @@ TextureBinding RenderExecutor::ResolveTextureUncached(
 	desc.type = storage ? TextureCache::BindingType::Storage : TextureCache::BindingType::Texture;
 	desc.heap = resource.heap;
 
+	TextureCache::NoteImageOrigin(storage ? "storage" : "texture", descriptor.fields, 8);
 	auto id = texture_cache.FindImage(desc);
 	if (!id) {
 		// Another extent at the address holds it; the heap retries once an image is created.

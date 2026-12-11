@@ -159,6 +159,8 @@ bool                   TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t
 bool                   CopySparseMemory(uint64_t vaddr, void* data, uint64_t size);
 // Stops at the first hole, or with span_holes at the end of the last committed range.
 [[nodiscard]] uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes = false);
+// Bytes from vaddr to the end of the guest mapping holding it, or zero (unmapped or busy).
+[[nodiscard]] uint64_t MappingExtent(uint64_t vaddr);
 void                   WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept;
 void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 void                   InstallGpuResources(Graphics::RenderContext* renderer) noexcept;

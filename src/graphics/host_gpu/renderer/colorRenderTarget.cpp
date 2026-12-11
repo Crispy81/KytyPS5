@@ -250,6 +250,12 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 	auto& texture_cache        = m_context.GetTextureCache();
 	r.guest_mip_level          = mip;
 	r.guest_array_layer        = view.base_layer;
+	{
+		const uint32_t origin[] = {rt.view.base_array_slice_index, rt.view.last_array_slice_index,
+		                           rt.attrib3.depth, rt.attrib3.dimension, levels,
+		                           rt.view.current_mip_level, rt_slot};
+		TextureCache::NoteImageOrigin("rt", origin, 7);
+	}
 	r.image_id                 = texture_cache.FindImage(r.desc, exact_format);
 	r.export_mapping           = target_format.export_mapping;
 	BindRenderTarget(r.image_id);

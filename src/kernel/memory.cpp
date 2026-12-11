@@ -416,6 +416,27 @@ public:
 		return clamped_size;
 	}
 
+	// Bytes from virtual_addr to the end of its mapping. A direct mapping continues through
+	// neighbours that map the following physical pages.
+	uint64_t MappingExtent(uint64_t virtual_addr) {
+		auto vma = FindContaining(virtual_addr);
+		if (vma == m_ranges.end() || !IsCommittedRangeType(vma->second.type)) {
+			return 0;
+		}
+		auto end = End(vma->second.start, vma->second.size);
+		if (vma->second.type == VirtualRangeType::Direct) {
+			auto next_offset = vma->second.offset + vma->second.size;
+			for (auto next = std::next(vma);
+			     next != m_ranges.end() && next->second.start == end &&
+			     next->second.type == VirtualRangeType::Direct && next->second.offset == next_offset;
+			     ++next) {
+				end += next->second.size;
+				next_offset += next->second.size;
+			}
+		}
+		return end - virtual_addr;
+	}
+
 	uint64_t CountPageTableEntries(bool gpu) {
 		return gpu ? m_gpu_page_table_entries : m_cpu_page_table_entries;
 	}
@@ -1027,6 +1048,14 @@ uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes) {
 		     vaddr, size);
 	}
 	return clamped_size;
+}
+
+uint64_t MappingExtent(uint64_t vaddr) {
+	std::shared_lock state(g_memory_state_mutex, std::try_to_lock);
+	if (!state.owns_lock() || g_virtual_ranges == nullptr) {
+		return 0;
+	}
+	return g_virtual_ranges->MappingExtent(vaddr);
 }
 
 void WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept {

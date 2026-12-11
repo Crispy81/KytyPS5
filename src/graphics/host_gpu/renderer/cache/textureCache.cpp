@@ -592,10 +592,45 @@ TextureCache::BindingType TextureCache::UploadBinding(const Image& image) {
 	return BindingType::Texture;
 }
 
+namespace {
+struct ImageOriginNote {
+	const char*             kind  = "other";
+	std::array<uint32_t, 8> words = {};
+	uint32_t                count = 0;
+};
+thread_local ImageOriginNote t_image_origin;
+} // namespace
+
+void TextureCache::NoteImageOrigin(const char* kind, const uint32_t* words,
+                                   uint32_t count) noexcept {
+	t_image_origin.kind  = kind;
+	t_image_origin.count = std::min<uint32_t>(count, 8u);
+	std::copy_n(words, t_image_origin.count, t_image_origin.words.begin());
+}
+
 ImageId TextureCache::InsertImage(const ImageInfo& info) {
 	KYTY_HOST_SCOPE("tex.create-image");
 	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info);
 	RegisterImage(id);
+	// An image larger than the guest mapping it starts in covers unrelated allocations: CPU
+	// writes there re-upload it over GPU-written contents.
+	if (const auto extent = Libs::LibKernel::Memory::MappingExtent(info.data.address);
+	    extent != 0 && info.data.size > extent) {
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 256) {
+			std::string words;
+			for (uint32_t i = 0; i < t_image_origin.count; ++i) {
+				words += fmt::format("{}{:08x}", i == 0 ? "" : ",", t_image_origin.words[i]);
+			}
+			LOGF("ImageBeyondMapping: frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " size=0x%" PRIx64
+			     " mapping=0x%" PRIx64 " %s %ux%ux%u mips=%u layers=%u type=%u from=%s words=%s\n",
+			     m_gc_tick, id.index, info.data.address, info.data.size, extent,
+			     vk::to_string(info.pixel_format).c_str(), info.extent.width, info.extent.height,
+			     info.extent.depth, info.resources.levels, info.resources.layers,
+			     static_cast<uint32_t>(info.type), t_image_origin.kind, words.c_str());
+		}
+	}
+	t_image_origin = {};
 	return id;
 }
 
