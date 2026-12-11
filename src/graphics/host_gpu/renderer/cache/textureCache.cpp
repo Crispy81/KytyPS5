@@ -2908,6 +2908,24 @@ bool TextureCache::DownloadQueuedImages() {
 	return downloaded;
 }
 
+// KYTY_CAPTURE_MIPS_2D=<width>x<height>:<format>, with KYTY_CAPTURE_MIPS=1: in an F9 trace, every
+// level of each single-layer 2D image of that size and Vulkan format (e.g. 512x512:Bc4UnormBlock),
+// as the host holds it, to check detiling of textures that are not cubes.
+[[nodiscard]] static bool CaptureMips2DWanted(const Image& image) {
+	static const std::string wanted = [] {
+		const char* text = std::getenv("KYTY_CAPTURE_MIPS_2D");
+		return std::string(text != nullptr ? text : "");
+	}();
+	if (wanted.empty() || image.info.IsDepth() || image.backing.image == nullptr ||
+	    image.backing.image_type != vk::ImageType::e2D || image.backing.layers != 1 ||
+	    image.backing.samples != 1) {
+		return false;
+	}
+	return wanted == fmt::format("{}x{}:{}", image.backing.extent.width,
+	                             image.backing.extent.height,
+	                             vk::to_string(image.backing.format));
+}
+
 bool TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::string& label,
                                       bool per_work) {
 	static const bool mips_dump = [] {
@@ -2929,8 +2947,8 @@ bool TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::str
 	if (capture && mips_mode) {
 		if (!per_work && !depth && !image.depth_id &&
 		    backing.image_type == vk::ImageType::e2D &&
-		    backing.layers >= 6 && backing.layers % 6 == 0 && backing.samples == 1 &&
-		    backing.image != nullptr) {
+		    ((backing.layers >= 6 && backing.layers % 6 == 0) || CaptureMips2DWanted(image)) &&
+		    backing.samples == 1 && backing.image != nullptr) {
 			return TraceSnapshotBlockMips(id, frame, label);
 		}
 		return true;
@@ -3185,9 +3203,11 @@ void TextureCache::TraceImageStatistics(uint64_t frame) {
 	if (mips_mode && TraceCapture::Enabled()) {
 		static std::unordered_set<uint32_t> taken;
 		m_slot_images.ForEach([&](ImageId id, Image& image) {
-			if (!image.info.IsDepth() && image.backing.image != nullptr &&
-			    image.backing.image_type == vk::ImageType::e2D && image.backing.layers >= 6 &&
-			    image.backing.layers % 6 == 0 && taken.insert(id.index).second) {
+			if (((!image.info.IsDepth() && image.backing.image != nullptr &&
+			      image.backing.image_type == vk::ImageType::e2D && image.backing.layers >= 6 &&
+			      image.backing.layers % 6 == 0) ||
+			     CaptureMips2DWanted(image)) &&
+			    taken.insert(id.index).second) {
 				sampled.push_back(id.index);
 			}
 		});
