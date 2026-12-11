@@ -2910,8 +2910,12 @@ bool TextureCache::DownloadQueuedImages() {
 
 bool TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::string& label,
                                       bool per_work) {
+	static const bool mips_dump = [] {
+		const char* text = std::getenv("KYTY_CAPTURE_MIPS");
+		return text != nullptr && text[0] == '1';
+	}();
 	const auto* found = m_slot_images.try_get(id);
-	if (found == nullptr || !found->registered) {
+	if (found == nullptr || (!found->registered && !mips_dump)) {
 		return true;
 	}
 	auto&       image   = m_slot_images[id];
@@ -3091,9 +3095,11 @@ bool TextureCache::TraceSnapshotBlockMips(ImageId id, uint64_t frame, const std:
 	m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
 	                                               vk::PipelineStageFlagBits::eHost, {}, 0,
 	                                               nullptr, 1, &barrier, 0, nullptr);
-	LOGF("CaptureMips: frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " %s %ux%u layers=%u levels=%u\n",
+	LOGF("CaptureMips: frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " %s %ux%u layers=%u levels=%u "
+	     "reg=%d serial=%" PRIu64 "\n",
 	     frame, id.index, image.info.data.address, vk::to_string(backing.format).c_str(),
-	     backing.extent.width, backing.extent.height, layers, levels);
+	     backing.extent.width, backing.extent.height, layers, levels, image.registered ? 1 : 0,
+	     image.serial);
 	m_scheduler.DeferPriorityOperation(
 	    [download = std::move(download), label, frame, index = id.index,
 	     address = image.info.data.address, offsets, size, levels, layers,
@@ -3152,7 +3158,7 @@ void TextureCache::TraceImageStatistics(uint64_t frame) {
 	if (mips_mode && TraceCapture::Enabled()) {
 		static std::unordered_set<uint32_t> taken;
 		m_slot_images.ForEach([&](ImageId id, Image& image) {
-			if (image.registered && !image.info.IsDepth() && image.backing.image != nullptr &&
+			if (!image.info.IsDepth() && image.backing.image != nullptr &&
 			    image.backing.image_type == vk::ImageType::e2D && image.backing.layers >= 6 &&
 			    image.backing.layers % 6 == 0 && taken.insert(id.index).second) {
 				sampled.push_back(id.index);

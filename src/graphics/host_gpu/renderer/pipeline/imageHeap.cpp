@@ -914,6 +914,40 @@ void ImageHeap::Revive() {
 
 void ImageHeap::RunGarbageCollector() {
 	std::scoped_lock lock {m_mutex};
+	// KYTY_CAPTURE_MIPS=1, in an F9 trace: each cube element shaders select, and whether its image
+	// is still the registered, current one, to tell a stale element from a stale texture.
+	static const bool mips_mode = [] {
+		const char* text = std::getenv("KYTY_CAPTURE_MIPS");
+		return text != nullptr && text[0] == '1';
+	}();
+	static uint32_t cube_logs = 0;
+	if (mips_mode && TextureCacheTraceActive() && cube_logs < 3) {
+		cube_logs++;
+		auto& textures = m_context.GetTextureCache();
+		for (uint32_t index = 0; index < m_elements.size(); ++index) {
+			const auto& element = m_elements[index];
+			if (!element.image || element.refs == 0) {
+				continue;
+			}
+			const auto* image = textures.m_slot_images.try_get(element.image);
+			if (image == nullptr) {
+				LOGF("HeapCube elem=%u img=%u freed state=%u refs=%u\n", index, element.image.index,
+				     static_cast<uint32_t>(element.state), element.refs);
+				continue;
+			}
+			if (image->backing.layers < 6 || image->backing.layers % 6 != 0) {
+				continue;
+			}
+			LOGF("HeapCube elem=%u img=%u reg=%d serial=%" PRIu64 "/%" PRIu64 " state=%u refs=%u "
+			     "addr=0x%" PRIx64 "+0x%" PRIx64 " %s %ux%u layers=%u levels=%u cpu_dirty=%d gpu=%d\n",
+			     index, element.image.index, image->registered ? 1 : 0, element.serial, image->serial,
+			     static_cast<uint32_t>(element.state), element.refs, image->info.data.address,
+			     image->info.data.size, vk::to_string(image->backing.format).c_str(),
+			     image->backing.extent.width, image->backing.extent.height, image->backing.layers,
+			     image->backing.mip_levels, image->IsCpuDirty() ? 1 : 0,
+			     image->IsGpuModified() ? 1 : 0);
+		}
+	}
 	std::erase_if(m_memories, [&](const std::unique_ptr<Memory>& memory) {
 		memory->idle = memory->draw > m_suspend_draw ? 0u : memory->idle + 1u;
 		if (memory->idle < (memory->size < MinTableBytes ? 1u : LargeTableIdleFrames)) {
