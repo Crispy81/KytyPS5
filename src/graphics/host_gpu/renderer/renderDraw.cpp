@@ -867,6 +867,45 @@ static bool ForceDepthAlways(uint64_t ps) {
 	return ps != 0 && std::ranges::find(hashes, ps) != hashes.end();
 }
 
+// KYTY_DEPTH_BIAS_SHADERS=<hex hash>[,...]: diagnostic, draws whose vertex/mesh or pixel shader
+// has one of these hashes get a depth bias of KYTY_DEPTH_BIAS_CONSTANT (default 8) plus
+// KYTY_DEPTH_BIAS_SLOPE (default 0), to test whether a pass that should match an earlier depth
+// pre-pass loses its depth test by a few ulps.
+struct DiagnosticDepthBias {
+	std::vector<uint64_t> hashes;
+	float                 constant = 8.0f;
+	float                 slope    = 0.0f;
+};
+
+static const DiagnosticDepthBias& GetDiagnosticDepthBias() {
+	static const DiagnosticDepthBias bias = [] {
+		DiagnosticDepthBias result;
+		if (const char* text = std::getenv("KYTY_DEPTH_BIAS_SHADERS"); text != nullptr) {
+			for (const char* cursor = text; *cursor != '\0';) {
+				char*          end  = nullptr;
+				const uint64_t hash = std::strtoull(cursor, &end, 16);
+				if (end == cursor || end == nullptr) {
+					break;
+				}
+				result.hashes.push_back(hash);
+				cursor = *end == ',' ? end + 1 : end;
+			}
+		}
+		if (const char* text = std::getenv("KYTY_DEPTH_BIAS_CONSTANT"); text != nullptr) {
+			result.constant = std::strtof(text, nullptr);
+		}
+		if (const char* text = std::getenv("KYTY_DEPTH_BIAS_SLOPE"); text != nullptr) {
+			result.slope = std::strtof(text, nullptr);
+		}
+		for (const auto hash: result.hashes) {
+			Log::WriteToConsoleAndLog(fmt::format("DepthBias: 0x{:016x} constant={} slope={}\n", hash,
+			                                      result.constant, result.slope));
+		}
+		return result;
+	}();
+	return bias;
+}
+
 // See KYTY_SKIP_DEPTH_RANGE in PrepareDrawRenderState.
 static bool SkipDepthRange(uint64_t address) {
 	static const auto ranges = [] {
@@ -1472,6 +1511,22 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	    state.ps_input_info.stage.module != nullptr &&
 	    ForceDepthAlways(state.ps_input_info.stage.module->info.shader_hash)) {
 		dynamic_state.SetDepthCompareOp(vk::CompareOp::eAlways);
+	}
+	if (const auto& bias = GetDiagnosticDepthBias();
+	    !bias.hashes.empty() && m_targets.depth.depth_test_enable) {
+		const uint64_t vs = state.vertex_info[0].stage.module != nullptr
+		                        ? state.vertex_info[0].stage.module->info.shader_hash
+		                        : 0;
+		const uint64_t ps = state.ps_active && state.ps_input_info.stage.module != nullptr
+		                        ? state.ps_input_info.stage.module->info.shader_hash
+		                        : 0;
+		const auto listed = [&](uint64_t hash) {
+			return hash != 0 && std::ranges::find(bias.hashes, hash) != bias.hashes.end();
+		};
+		if (listed(vs) || listed(ps)) {
+			dynamic_state.SetDepthBiasEnabled(true);
+			dynamic_state.SetDepthBias(bias.constant, 0.0f, bias.slope);
+		}
 	}
 	dynamic_state.SetAttachmentFeedbackLoopAspects(feedback_aspects);
 	dynamic_state.Commit(m_context.GetGraphics(), vk_buffer);
