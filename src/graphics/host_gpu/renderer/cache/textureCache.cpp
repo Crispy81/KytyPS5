@@ -3003,8 +3003,8 @@ bool TextureCache::DownloadQueuedImages() {
 	return downloaded;
 }
 
-// KYTY_CAPTURE_MIPS_2D=<width>x<height>:<format>, with KYTY_CAPTURE_MIPS=1: in an F9 trace, every
-// level of each single-layer 2D image of that size and Vulkan format (e.g. 512x512:Bc4UnormBlock),
+// KYTY_CAPTURE_MIPS_2D=<width>x<height>:<format>[,...], with KYTY_CAPTURE_MIPS=1: in an F9 trace,
+// every level and layer of each 2D image of that size and Vulkan format (e.g. 512x512:Bc4UnormBlock),
 // as the host holds it, to check detiling of textures that are not cubes.
 [[nodiscard]] static bool CaptureMips2DWanted(const Image& image) {
 	static const std::string wanted = [] {
@@ -3012,13 +3012,20 @@ bool TextureCache::DownloadQueuedImages() {
 		return std::string(text != nullptr ? text : "");
 	}();
 	if (wanted.empty() || image.info.IsDepth() || image.backing.image == nullptr ||
-	    image.backing.image_type != vk::ImageType::e2D || image.backing.layers != 1 ||
-	    image.backing.samples != 1) {
+	    image.backing.image_type != vk::ImageType::e2D || image.backing.samples != 1) {
 		return false;
 	}
-	return wanted == fmt::format("{}x{}:{}", image.backing.extent.width,
-	                             image.backing.extent.height,
-	                             vk::to_string(image.backing.format));
+	const auto key = fmt::format("{}x{}:{}", image.backing.extent.width,
+	                             image.backing.extent.height, vk::to_string(image.backing.format));
+	size_t start = 0;
+	while (start <= wanted.size()) {
+		const auto end = std::min(wanted.find(',', start), wanted.size());
+		if (wanted.compare(start, end - start, key) == 0) {
+			return true;
+		}
+		start = end + 1;
+	}
+	return false;
 }
 
 bool TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::string& label,
