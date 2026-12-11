@@ -1519,6 +1519,10 @@ void TextureCache::InitializeImage(ImageId id) {
 			     total);
 		}
 	}
+	if (upload && UploadCpuDirtyLayers(id)) {
+		image.RefreshComplete();
+		return;
+	}
 	if (upload) {
 		const auto [source, source_offset] =
 		    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
@@ -1529,6 +1533,62 @@ void TextureCache::InitializeImage(ImageId id) {
 		image.ClearBufferModified();
 	}
 	image.RefreshComplete();
+}
+
+bool TextureCache::UploadCpuDirtyLayers(ImageId id) {
+	auto&       image = m_slot_images[id];
+	const auto& info  = image.info;
+	// A texture array can describe more layers than its allocation holds, so its range covers
+	// unrelated memory. A CPU write there must not replace the layers the GPU rendered.
+	const auto layers = info.resources.layers;
+	if (!image.IsGpuModified() || image.IsBufferModified() || image.IsMaybeCpuDirty() ||
+	    image.depth_id || layers < 2 || info.data.size % layers != 0 || !info.IsTiled() ||
+	    info.IsVolume() || info.IsDepth() || info.IsBlock() || info.HasMetadata() ||
+	    info.samples != 1 || image.CpuDirtyEnd() == UINT64_MAX ||
+	    image.CpuDirtyBegin() >= image.CpuDirtyEnd()) {
+		return false;
+	}
+	const auto stride = info.data.size / layers;
+	const auto begin  = std::max(image.CpuDirtyBegin(), info.data.address) - info.data.address;
+	const auto end    = std::min(image.CpuDirtyEnd(), info.data.End()) - info.data.address;
+	if (begin >= end) {
+		return false;
+	}
+	const auto first = static_cast<uint32_t>(begin / stride);
+	const auto last  = static_cast<uint32_t>((end - 1) / stride);
+	if (first == 0 && last + 1 >= layers) {
+		return false;
+	}
+	for (uint32_t level = 0; level < info.resources.levels; level++) {
+		const auto& mip = info.mip_layout[level];
+		if (mip.size % layers != 0 || mip.offset + mip.size / layers > stride) {
+			return false;
+		}
+	}
+	for (uint32_t layer = first; layer <= last; layer++) {
+		ImageInfo part     = info;
+		part.data          = {info.data.address + layer * stride, stride};
+		part.resources     = {info.resources.levels, 1};
+		for (uint32_t level = 0; level < info.resources.levels; level++) {
+			part.mip_layout[level].size /= layers;
+		}
+		const auto [buffer, source_offset] = m_buffer_cache.ObtainBuffer(part.data.address, stride, false);
+		const auto texels = m_tiler.Detile(buffer->Handle(), source_offset, part);
+		auto       copies = part.BufferCopies(texels.offset);
+		for (auto& copy: copies) {
+			copy.imageSubresource.baseArrayLayer = layer;
+		}
+		image.Upload(copies, texels.buffer, texels.offset, texels.size);
+		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, texels.size);
+	}
+	static std::unordered_map<uint64_t, uint32_t> logged;
+	if (++logged[info.data.address] <= 3u && logged.size() <= 1024u) {
+		LOGF("LayerUpload: frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " %s %ux%u layers=%u-%u of %u"
+		     " kept GPU layers\n",
+		     m_gc_tick, id.index, info.data.address, vk::to_string(info.pixel_format).c_str(),
+		     info.extent.width, info.extent.height, first, last, layers);
+	}
+	return true;
 }
 
 void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
@@ -2652,7 +2712,7 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 	for (const auto id: image_ids) {
 		auto& owner = m_slot_images[id];
 		if (owner.Overlaps(address, size)) {
-			owner.MarkCpuDirty();
+			owner.MarkCpuDirtyRange(address, size);
 			UntrackImage(id);
 			continue;
 		}

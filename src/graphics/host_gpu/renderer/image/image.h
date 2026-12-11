@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 
+#include <algorithm>
 #include <atomic>
 #include <compare>
 #include <limits>
@@ -72,13 +73,34 @@ public:
 	void MarkCpuDirty() {
 		m_cpu_dirty       = true;
 		m_maybe_cpu_dirty = false;
+		m_cpu_dirty_begin = 0;
+		m_cpu_dirty_end   = UINT64_MAX;
 		HeapChanged();
 	}
+	// A CPU write to [address, address + size): uploads may skip layers it does not reach.
+	void MarkCpuDirtyRange(uint64_t address, uint64_t size) {
+		const bool was_dirty = IsCpuDirty();
+		const auto begin     = m_cpu_dirty_begin;
+		const auto end       = m_cpu_dirty_end;
+		MarkCpuDirty();
+		if (!was_dirty) {
+			m_cpu_dirty_begin = address;
+			m_cpu_dirty_end   = address + size;
+		} else if (begin != 0 || end != UINT64_MAX) {
+			m_cpu_dirty_begin = std::min(begin, address);
+			m_cpu_dirty_end   = std::max(end, address + size);
+		}
+	}
+	// The guest bytes CPU writes reached since the last upload; the whole range when unknown.
+	[[nodiscard]] uint64_t CpuDirtyBegin() const noexcept { return m_cpu_dirty_begin; }
+	[[nodiscard]] uint64_t CpuDirtyEnd() const noexcept { return m_cpu_dirty_end; }
 
 	[[nodiscard]] bool IsCpuDirty() const { return m_cpu_dirty || m_maybe_cpu_dirty; }
 	[[nodiscard]] bool IsDefinitelyCpuDirty() const { return m_cpu_dirty; }
 	[[nodiscard]] bool IsMaybeCpuDirty() const { return m_maybe_cpu_dirty; }
 	void               MarkMaybeCpuDirty() {
+		m_cpu_dirty_begin = 0;
+		m_cpu_dirty_end   = UINT64_MAX;
 		if (!IsCpuDirty()) {
 			m_maybe_cpu_hash  = HashGuestEdges();
 			m_maybe_cpu_dirty = true;
@@ -93,6 +115,8 @@ public:
 	void RefreshComplete() {
 		m_cpu_dirty       = false;
 		m_maybe_cpu_dirty = false;
+		m_cpu_dirty_begin = 0;
+		m_cpu_dirty_end   = UINT64_MAX;
 	}
 
 	[[nodiscard]] bool IsGpuModified() const noexcept { return m_gpu_modified; }
@@ -189,6 +213,8 @@ private:
 	GraphicContext&   m_graphics;
 	CommandScheduler& m_scheduler;
 	uint64_t          m_maybe_cpu_hash  = 0;
+	uint64_t          m_cpu_dirty_begin = 0;
+	uint64_t          m_cpu_dirty_end   = UINT64_MAX;
 	bool              m_cpu_dirty       = false;
 	bool              m_maybe_cpu_dirty = false;
 	bool              m_gpu_modified    = false;
