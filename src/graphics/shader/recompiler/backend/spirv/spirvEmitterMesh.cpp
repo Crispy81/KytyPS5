@@ -374,9 +374,28 @@ void EmitPixelProbeBegin(EmitterState& state) {
 		return Binary(state, spv::OpIEqual, bool_t, Unary(state, spv::OpConvertFToU, u32, value),
 		              ConstantU32(state, wanted));
 	};
-	const auto hit = Binary(state, spv::OpLogicalAnd, bool_t,
-	                        coordinate(0u, g_pixel_probe_target.x),
-	                        coordinate(1u, g_pixel_probe_target.y));
+	auto hit = Binary(state, spv::OpLogicalAnd, bool_t, coordinate(0u, g_pixel_probe_target.x),
+	                  coordinate(1u, g_pixel_probe_target.y));
+	// KYTY_PIXEL_PROBE_CLAIM=<hex mask> (writers mode): KYTY_PIXEL_HEAP's pixel shader probes
+	// whichever of its fragments draws a claim ticket with (ticket & mask) == 0, wherever it is,
+	// for draws whose pixels move between shots or resolutions. Header word 7 counts tickets.
+	static const uint32_t claim_mask = [] {
+		const char* text = std::getenv("KYTY_PIXEL_PROBE_CLAIM");
+		return text != nullptr ? static_cast<uint32_t>(std::strtoul(text, nullptr, 16)) : 0u;
+	}();
+	static const uint64_t claim_shader = [] {
+		const char* text = std::getenv("KYTY_PIXEL_HEAP");
+		return text != nullptr ? std::strtoull(text, nullptr, 16) : uint64_t {0};
+	}();
+	if (claim_mask != 0u && PixelWritersMode() && state.program.shader_hash == claim_shader) {
+		const auto ticket = PixelProbeAtomic(state, spv::OpAtomicIAdd, ConstantU32(state, 7u),
+		                                     ConstantU32(state, 1u));
+		hit = Binary(state, spv::OpIEqual, bool_t,
+		             Binary(state, spv::OpBitwiseAnd, u32, ticket, ConstantU32(state, claim_mask)),
+		             ConstantU32(state, 0u));
+		LOGF("PixelProbe: pixel shader %016" PRIx64 " probes claimed fragments (mask 0x%x)\n",
+		     state.program.shader_hash, claim_mask);
+	}
 	state.builder.AddFunction(spv::OpStore, state.probe_hit_variable, hit);
 	if (PixelWritersMode()) {
 		// The first block's flush logs the shader: a branch cannot go here.
