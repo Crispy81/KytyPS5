@@ -688,11 +688,14 @@ public:
 
 private:
 	void                                  ReclaimAutomatic(uint64_t start, uint64_t size);
+	void                                  ZeroReused(uint64_t start, uint64_t size);
 	std::map<uint64_t, Mapping>::iterator SplitMapping(uint64_t vaddr);
 
 	std::map<uint64_t, AllocatedBlock> m_physical;
 	std::map<uint64_t, uint64_t>       m_free;
 	std::map<uint64_t, uint64_t>       m_automatic_free;
+	// Ranges handed out before: their backing keeps what the last owner wrote.
+	std::map<uint64_t, uint64_t> m_issued;
 	// Track backing ownership while a transaction changes views before publishing VirtualRanges.
 	// Names, protections and memory types live only in VirtualRanges. Physical offsets may alias.
 	std::map<uint64_t, Mapping> m_mappings;
@@ -1230,6 +1233,7 @@ bool PhysicalMemory::Alloc(uint64_t search_start, uint64_t search_end, size_t le
 		b.kind           = kind;
 
 		RemoveFreeRange(m_free, free_pos, len);
+		ZeroReused(free_pos, len);
 		EXIT_IF(!m_physical.emplace(b.start_addr, b).second);
 		if (kind == AllocationKind::Automatic) {
 			AddFreeRange(m_automatic_free, free_pos, len);
@@ -1331,6 +1335,33 @@ void PhysicalMemory::ReclaimAutomatic(uint64_t start, uint64_t size) {
 			}
 		}
 	}
+}
+
+// A new allocation reads as zero, like flexible memory. The backing of a range released and
+// allocated again still holds its last owner's data, and games read cells they never wrote:
+// Dead Space's light-probe volumes filled with that data turn its cutscenes green or red.
+// Never-issued backing is already zero, so only reused parts are cleared.
+// KYTY_ZERO_DIRECT=0 keeps the old contents.
+void PhysicalMemory::ZeroReused(uint64_t start, uint64_t size) {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_ZERO_DIRECT");
+		return text == nullptr || *text != '0';
+	}();
+	const auto end = start + size;
+	if (enabled && g_guest_address_space != nullptr) {
+		auto range = m_issued.upper_bound(start);
+		if (range != m_issued.begin()) {
+			--range;
+		}
+		for (; range != m_issued.end() && range->first < end; ++range) {
+			const auto first = std::max(start, range->first);
+			const auto last  = std::min(end, range->first + range->second);
+			if (first < last) {
+				g_guest_address_space->ZeroBacking(first, last - first);
+			}
+		}
+	}
+	AddFreeRange(m_issued, start, size);
 }
 
 bool PhysicalMemory::Release(uint64_t start, size_t len) {
