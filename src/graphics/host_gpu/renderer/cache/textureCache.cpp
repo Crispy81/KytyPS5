@@ -2923,7 +2923,8 @@ bool TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::str
 		return text != nullptr && text[0] == '1';
 	}();
 	if (capture && mips_mode) {
-		if (!per_work && image.info.IsBlock() && backing.image_type == vk::ImageType::e2D &&
+		if (!per_work && !depth && !image.depth_id &&
+		    backing.image_type == vk::ImageType::e2D &&
 		    backing.layers >= 6 && backing.layers % 6 == 0 && backing.samples == 1 &&
 		    backing.image != nullptr) {
 			return TraceSnapshotBlockMips(id, frame, label);
@@ -3060,8 +3061,9 @@ bool TextureCache::TraceSnapshotBlockMips(ImageId id, uint64_t frame, const std:
 	uint64_t              size = 0;
 	for (uint32_t level = 0; level < levels; level++) {
 		offsets.push_back(size);
-		const uint64_t bw = (std::max(backing.extent.width >> level, 1u) + 3) / 4;
-		const uint64_t bh = (std::max(backing.extent.height >> level, 1u) + 3) / 4;
+		const auto     block = vk::blockExtent(backing.format);
+		const uint64_t bw = (std::max(backing.extent.width >> level, 1u) + block[0] - 1) / block[0];
+		const uint64_t bh = (std::max(backing.extent.height >> level, 1u) + block[1] - 1) / block[1];
 		size += bw * bh * layers * vk::blockSize(backing.format);
 	}
 	if (size == 0 || !TraceCapture::Reserve(size)) {
@@ -3150,7 +3152,8 @@ void TextureCache::TraceImageStatistics(uint64_t frame) {
 	if (mips_mode && TraceCapture::Enabled()) {
 		static std::unordered_set<uint32_t> taken;
 		m_slot_images.ForEach([&](ImageId id, Image& image) {
-			if (image.registered && image.info.IsBlock() && image.backing.layers >= 6 &&
+			if (image.registered && !image.info.IsDepth() && image.backing.image != nullptr &&
+			    image.backing.image_type == vk::ImageType::e2D && image.backing.layers >= 6 &&
 			    image.backing.layers % 6 == 0 && taken.insert(id.index).second) {
 				sampled.push_back(id.index);
 			}
