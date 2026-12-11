@@ -56,6 +56,8 @@ void Resolve(TextureCache& cache, ImageId cached, ImageId merged);
 
 class TextureCache {
 public:
+	// KYTY_PROBE_CUBE: the probed pixel's cube, every tick; files only when its blocks change.
+	void ProbeCubeSnapshot(ImageId id, uint64_t tick);
 	enum class BindingType : uint8_t { Texture, Storage, RenderTarget, DepthTarget, VideoOut };
 
 	struct ImageDesc {
@@ -295,7 +297,8 @@ private:
 	void TraceImageStatistics(uint64_t frame);
 	bool TraceSnapshotImage(ImageId id, uint64_t frame, const std::string& label, bool per_work);
 	// KYTY_CAPTURE_MIPS=1: every level of each colour cube, as its texels or blocks are held.
-	bool TraceSnapshotBlockMips(ImageId id, uint64_t frame, const std::string& label);
+	bool TraceSnapshotBlockMips(ImageId id, uint64_t frame, const std::string& label,
+	                            bool changed_only = false);
 	void TraceTakeSnapshots();
 	[[nodiscard]] bool DownloadQueuedImages();
 

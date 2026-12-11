@@ -240,6 +240,21 @@ void RenderContext::ReportPixelProbe() {
 					                      ? fmt::format(" gpu_entry={:x}",
 					                                    data[PixelProbeHeaderWords + 2u * next + 1u])
 					                      : std::string(" gpu_entry=lost");
+					// KYTY_PROBE_CUBE=<hash of the first 64 KiB, as PixelHeapSlot shows it>: dump
+					// that slot's image once a tick.
+					static const uint64_t probe_cube = [] {
+						const char* env = std::getenv("KYTY_PROBE_CUBE");
+						return env != nullptr ? std::strtoull(env, nullptr, 16) : uint64_t {0};
+					}();
+					static uint32_t probed_tick = ~0u;
+					if (probe_cube != 0 && probed_tick != m_pixel_probe_tick) {
+						uint64_t   guest = 0;
+						const auto image = m_image_heap.SlotImage(value & 0xfffffu, guest);
+						if (guest == probe_cube && image) {
+							probed_tick = m_pixel_probe_tick;
+							m_texture_cache.ProbeCubeSnapshot(image, m_pixel_probe_tick);
+						}
+					}
 					auto  text = m_image_heap.DescribeSlot(value & 0xfffffu) + gpu;
 					auto& last = described[value & 0xfffffu];
 					if (text != last) {

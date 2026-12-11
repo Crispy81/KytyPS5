@@ -52,6 +52,8 @@ public:
 	void MapMemory(uint64_t address, uint64_t size);
 	// Debug: the descriptor at a table dword in each table, its element, image and data hash.
 	[[nodiscard]] std::string DescribeSlot(uint32_t slot);
+	// The image a table slot selects, and a hash of the first 64 KiB of its guest data.
+	[[nodiscard]] ImageId SlotImage(uint32_t slot, uint64_t& guest_hash);
 	// At a suspend point.
 	void RunGarbageCollector();
 

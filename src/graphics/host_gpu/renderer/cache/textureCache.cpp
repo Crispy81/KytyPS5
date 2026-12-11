@@ -3054,7 +3054,17 @@ bool TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::str
 	return true;
 }
 
-bool TextureCache::TraceSnapshotBlockMips(ImageId id, uint64_t frame, const std::string& label) {
+// KYTY_PROBE_CUBE: the probed pixel's cube, every tick; files only when its blocks change.
+void TextureCache::ProbeCubeSnapshot(ImageId id, uint64_t tick) {
+	if (!m_scheduler.Active() || m_slot_images.try_get(id) == nullptr) {
+		LOGF("ProbeCube: tick=%" PRIu64 " id=%u skipped\n", tick, id.index);
+		return;
+	}
+	TraceSnapshotBlockMips(id, tick, "probecube", true);
+}
+
+bool TextureCache::TraceSnapshotBlockMips(ImageId id, uint64_t frame, const std::string& label,
+                                          bool changed_only) {
 	auto&          image   = m_slot_images[id];
 	const auto&    backing = image.backing;
 	const uint32_t layers  = backing.layers;
@@ -3095,16 +3105,33 @@ bool TextureCache::TraceSnapshotBlockMips(ImageId id, uint64_t frame, const std:
 	m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
 	                                               vk::PipelineStageFlagBits::eHost, {}, 0,
 	                                               nullptr, 1, &barrier, 0, nullptr);
-	LOGF("CaptureMips: frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " %s %ux%u layers=%u levels=%u "
-	     "reg=%d serial=%" PRIu64 "\n",
-	     frame, id.index, image.info.data.address, vk::to_string(backing.format).c_str(),
-	     backing.extent.width, backing.extent.height, layers, levels, image.registered ? 1 : 0,
-	     image.serial);
+	if (!changed_only) {
+		LOGF("CaptureMips: frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " %s %ux%u layers=%u levels=%u "
+		     "reg=%d serial=%" PRIu64 "\n",
+		     frame, id.index, image.info.data.address, vk::to_string(backing.format).c_str(),
+		     backing.extent.width, backing.extent.height, layers, levels, image.registered ? 1 : 0,
+		     image.serial);
+	}
 	m_scheduler.DeferPriorityOperation(
 	    [download = std::move(download), label, frame, index = id.index,
 	     address = image.info.data.address, offsets, size, levels, layers,
-	     format = backing.format, width = backing.extent.width, height = backing.extent.height] {
+	     format = backing.format, width = backing.extent.width, height = backing.extent.height,
+	     changed_only, serial = image.serial] {
 		    download.buffer->Invalidate(download.offset, size);
+		    if (changed_only) {
+			    static std::unordered_map<uint32_t, uint64_t> last;
+			    const auto hash = XXH3_64bits(download.mapped, static_cast<size_t>(size));
+			    const auto mip0 = XXH3_64bits(download.mapped, static_cast<size_t>(offsets.size() > 1 ? offsets[1] : size));
+			    const bool same = last.contains(index) && last[index] == hash;
+			    LOGF("ProbeCube: tick=%" PRIu64 " id=%u serial=%" PRIu64 " hash=%016" PRIx64
+			         " mip0=%016" PRIx64 "%s\n",
+			         frame, index, serial, hash, mip0, same ? "" : " written");
+			    last[index] = hash;
+			    if (same) {
+				    TraceCapture::Release(size);
+				    return;
+			    }
+		    }
 		    for (uint32_t level = 0; level < levels; level++) {
 			    const uint64_t next = level + 1 < levels ? offsets[level + 1] : size;
 			    TraceCapture::RawFile(

@@ -865,6 +865,25 @@ std::string ImageHeap::DescribeSlot(uint32_t slot) {
 	return text;
 }
 
+ImageId ImageHeap::SlotImage(uint32_t slot, uint64_t& guest_hash) {
+	guest_hash = 0;
+	static std::vector<uint8_t> bytes(0x10000u);
+	for (const auto& memory: m_memories) {
+		if (static_cast<size_t>(slot) + 8u > memory->words.size()) continue;
+		ShaderTextureResource texture {};
+		std::copy_n(memory->words.begin() + slot, 8u, texture.fields);
+		const auto address = texture.Base40();
+		if (address != 0 &&
+		    LibKernel::Memory::TryReadBufferBacking(address, bytes.data(), bytes.size(), "probe")) {
+			guest_hash = XXH3_64bits(bytes.data(), bytes.size());
+		}
+		if (!memory->views.empty() && slot < memory->views.front()->slots.size()) {
+			return m_elements[memory->views.front()->slots[slot] & ElementMask].image;
+		}
+	}
+	return {};
+}
+
 void ImageHeap::MapMemory(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_mutex};
 	if (m_mapped.size() < 4096u) {
