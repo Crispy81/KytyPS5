@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 
+#include <algorithm>
 #include <atomic>
 #include <compare>
 #include <limits>
@@ -72,13 +73,34 @@ public:
 	void MarkCpuDirty() {
 		m_cpu_dirty       = true;
 		m_maybe_cpu_dirty = false;
+		m_cpu_dirty_begin = 0;
+		m_cpu_dirty_end   = UINT64_MAX;
 		HeapChanged();
 	}
+	// A CPU write to [address, address + size): uploads may skip layers it does not reach.
+	void MarkCpuDirtyRange(uint64_t address, uint64_t size) {
+		const bool was_dirty = IsCpuDirty();
+		const auto begin     = m_cpu_dirty_begin;
+		const auto end       = m_cpu_dirty_end;
+		MarkCpuDirty();
+		if (!was_dirty) {
+			m_cpu_dirty_begin = address;
+			m_cpu_dirty_end   = address + size;
+		} else if (begin != 0 || end != UINT64_MAX) {
+			m_cpu_dirty_begin = std::min(begin, address);
+			m_cpu_dirty_end   = std::max(end, address + size);
+		}
+	}
+	// The guest bytes CPU writes reached since the last upload; the whole range when unknown.
+	[[nodiscard]] uint64_t CpuDirtyBegin() const noexcept { return m_cpu_dirty_begin; }
+	[[nodiscard]] uint64_t CpuDirtyEnd() const noexcept { return m_cpu_dirty_end; }
 
 	[[nodiscard]] bool IsCpuDirty() const { return m_cpu_dirty || m_maybe_cpu_dirty; }
 	[[nodiscard]] bool IsDefinitelyCpuDirty() const { return m_cpu_dirty; }
 	[[nodiscard]] bool IsMaybeCpuDirty() const { return m_maybe_cpu_dirty; }
 	void               MarkMaybeCpuDirty() {
+		m_cpu_dirty_begin = 0;
+		m_cpu_dirty_end   = UINT64_MAX;
 		if (!IsCpuDirty()) {
 			m_maybe_cpu_hash  = HashGuestEdges();
 			m_maybe_cpu_dirty = true;
@@ -93,6 +115,8 @@ public:
 	void RefreshComplete() {
 		m_cpu_dirty       = false;
 		m_maybe_cpu_dirty = false;
+		m_cpu_dirty_begin = 0;
+		m_cpu_dirty_end   = UINT64_MAX;
 	}
 
 	[[nodiscard]] bool IsGpuModified() const noexcept { return m_gpu_modified; }
@@ -135,8 +159,19 @@ public:
 		}
 	}
 
+	// KYTY_HELD_FILTER=1: registrations and unregistrations, so heaps retry only the held
+	// elements whose address one of them overlaps.
+	void HeapExtentChanged() const {
+		if (heap_extent_log) {
+			std::scoped_lock lock {heap_mutex};
+			heap_extents.push_back(info.data);
+		}
+	}
+
 	static inline std::mutex              heap_mutex; // After TextureCache::m_lock.
 	static inline std::vector<HeapChange> heap_changes;
+	static inline std::vector<GuestRange> heap_extents;
+	static inline bool                    heap_extent_log = false; // Set once at heap creation.
 	static inline std::atomic<uint64_t>   serials {0};
 
 	// Unique per image, unlike ImageId: freed slots are reused.
@@ -155,7 +190,19 @@ public:
 	// The current stencil plane's mapping into the depth image, also retained by its association.
 	ImageSubresourceRange stencil_subresources;
 	uint64_t         tick_accessed_last = 0;
+	// KYTY_REUPLOAD_TEXTURES test: the GC tick of the last forced upload.
+	uint64_t         forced_upload_tick = ~uint64_t {0};
+	// Guest bytes of each layer when the first CPU write faulted (track_array_layer_writes).
+	std::vector<uint64_t> layer_hashes;
+	// Start from zeros instead of the stale guest bytes (track_array_layer_writes).
+	bool zero_init = false;
 	size_t           lru_id             = 0;
+	// Counts GPU write bindings; a raw buffer read already given the image's data at this count
+	// skips the download.
+	uint64_t         gpu_write_serial = 1;
+	uint64_t         raw_sync_serial  = 0;
+	// The garbage-collector frame of the last GPU write binding.
+	uint64_t         tick_gpu_written = 0;
 	// Resident image heap elements that select this image.
 	std::atomic<uint32_t> heap_refs {0};
 
@@ -170,6 +217,8 @@ private:
 	GraphicContext&   m_graphics;
 	CommandScheduler& m_scheduler;
 	uint64_t          m_maybe_cpu_hash  = 0;
+	uint64_t          m_cpu_dirty_begin = 0;
+	uint64_t          m_cpu_dirty_end   = UINT64_MAX;
 	bool              m_cpu_dirty       = false;
 	bool              m_maybe_cpu_dirty = false;
 	bool              m_gpu_modified    = false;

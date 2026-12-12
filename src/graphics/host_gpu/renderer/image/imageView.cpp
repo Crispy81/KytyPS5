@@ -1,8 +1,13 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
 
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/image.h"
+
+#include <fmt/format.h>
+#include <mutex>
+#include <set>
 
 namespace Libs::Graphics {
 
@@ -303,6 +308,19 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 		     normalized.level_count, normalized.base_layer, normalized.layer_count,
 		     static_cast<vk::ImageUsageFlags::MaskType>(normalized.usage), image.mip_levels,
 		     image.layers);
+	}
+
+	if (is_storage && !(image.usage & vk::ImageUsageFlagBits::eStorage)) {
+		// A storage view of an image without storage usage is invalid Vulkan; drivers return
+		// undefined texels for it.
+		static std::mutex           mutex;
+		static std::set<vk::Format> warned;
+		std::scoped_lock            lock(mutex);
+		if (warned.insert(image.format).second) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Warning: storage view {} requested on {} image without storage usage\n",
+			    vk::to_string(normalized.format), vk::to_string(image.format)));
+		}
 	}
 
 	vk::ImageViewUsageCreateInfo usage {};

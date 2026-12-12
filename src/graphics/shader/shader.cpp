@@ -20,6 +20,7 @@
 #include "libs/errno.h"
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <bit>
 #include <cstdio>
@@ -52,6 +53,16 @@ struct ShaderMapEntry {
 
 static std::unique_ptr<std::unordered_map<uint64_t, ShaderMapEntry>> g_shader_map;
 static std::mutex                                                      g_shader_map_mutex;
+
+static std::atomic_bool g_stencil_export_supported = false;
+
+void ShaderSetStencilExportSupported(bool supported) {
+	g_stencil_export_supported.store(supported, std::memory_order_relaxed);
+}
+
+bool ShaderStencilExportSupported() {
+	return g_stencil_export_supported.load(std::memory_order_relaxed);
+}
 
 void ShaderInit() {
 	EXIT_IF(g_shader_map != nullptr);
@@ -370,9 +381,15 @@ static void ShaderGetStaticInputInfoPS(
 	ps_info.ps_pixel_kill_enable         = db.shader_kill_enable;
 	ps_info.ps_depth_export_enable       = db.shader_z_export_enable;
 	ps_info.ps_sample_mask_export_enable = db.shader_mask_export_enable;
+	ps_info.ps_stencil_export_enable =
+	    ShaderStencilExportSupported() &&
+	    (db.shader_stencil_test_export_enable || db.shader_stencil_op_export_enable);
+	ps_info.ps_stencil_export_op = ps_info.ps_stencil_export_enable &&
+	                               db.shader_stencil_op_export_enable;
 	ps_info.ps_early_z = db.depth_before_shader ||
 	                     (db.shader_z_behavior == 1 && !db.shader_kill_enable &&
 	                      !db.shader_z_export_enable && !db.shader_mask_export_enable &&
+	                      !ps_info.ps_stencil_export_enable &&
 	                      !sh.AlphaToMask());
 
 	for (uint32_t i = 0; i < ps_info.input_num; i++) {
@@ -514,6 +531,8 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 	key.push_back(static_cast<uint32_t>(info.parameter_mode));
 	key.push_back(static_cast<uint32_t>(info.ps_depth_export_enable));
 	key.push_back(static_cast<uint32_t>(info.ps_sample_mask_export_enable));
+	key.push_back(static_cast<uint32_t>(info.ps_stencil_export_enable));
+	key.push_back(static_cast<uint32_t>(info.ps_stencil_export_op));
 	key.push_back(static_cast<uint32_t>(info.ps_early_z));
 	key.push_back(static_cast<uint32_t>(info.dual_source_blending));
 	key.push_back(static_cast<uint32_t>(info.object_primitive_id));
@@ -522,6 +541,10 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 	key.push_back(info.target_packed_unorm_mask | (uint32_t {info.target_round_mode} << 8u) |
 	              (uint32_t {info.target_uint_mask} << 16u) |
 	              (uint32_t {info.target_sint_mask} << 24u));
+	key.push_back(info.target_ufloat_clamp_mask);
+	for (const auto format: info.target_truncate_format) {
+		key.push_back(static_cast<uint32_t>(format));
+	}
 	const auto mask = info.target_shader_mask;
 	key.push_back((mask | (mask >> 1u) | (mask >> 2u) | (mask >> 3u)) & 0x11111111u);
 	for (uint32_t base = 0; base < info.target_export_mapping.size(); base += 4u) {

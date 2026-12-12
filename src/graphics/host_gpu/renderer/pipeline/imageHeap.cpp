@@ -1,21 +1,29 @@
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
 
+#include "common/hostProfile.h"
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/logging/log.h"
+#include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/render.h"
+
+#include <cstdlib>
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "kernel/memory.h"
 
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
+#include <cinttypes>
 #include <iterator>
 #include <xxhash.h>
+#include <fmt/format.h>
 
 namespace Libs::Graphics {
 namespace {
@@ -82,6 +90,11 @@ size_t ImageHeap::KeyHash::operator()(const Key& key) const noexcept {
 
 ImageHeap::ImageHeap(RenderContext& context, PageManager& page_manager)
     : m_context(context), m_page_manager(page_manager) {
+	if (const char* text = std::getenv("KYTY_HELD_FILTER");
+	    text != nullptr && *text != '\0' && *text != '0') {
+		m_held_filter          = true;
+		Image::heap_extent_log = true;
+	}
 	auto& graphics = context.GetGraphics();
 	vk::PhysicalDeviceVulkan12Properties limits {};
 	vk::PhysicalDeviceProperties2        properties {};
@@ -139,17 +152,25 @@ ImageHeap::~ImageHeap() {
 }
 
 bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& result) {
+	KYTY_HOST_SCOPE("heap.acquire");
 	KYTY_PROFILER_FUNCTION();
 	const auto size = request.size & ~uint64_t {3};
 	if (request.count == 0u || request.step == 0u ||
 	    ((request.base | request.first | request.step) & 3u) != 0u) {
 		return false;
 	}
+	if (m_revive.load(std::memory_order_acquire)) Revive();
 	auto memory = std::ranges::find_if(
 	    m_memories, [&](const auto& candidate) { return candidate->base == request.base; });
 	// A table follows its descriptor's size, as the first program of a draw acquires it.
 	if (memory == m_memories.end() || ((*memory)->size != size && (*memory)->draw != m_draw)) {
-		if (!m_context.IsMapped(request.base, size)) return false;
+		if (!m_context.IsMapped(request.base, size)) {
+			if (TextureCacheTraceActive()) {
+				LOGF("TraceHeap acquire base=0x%" PRIx64 " size=0x%" PRIx64 " unmapped\n", request.base, size);
+			}
+			return false;
+		}
+		const bool known = memory != m_memories.end();
 		if (memory == m_memories.end()) {
 			// The guest republishes tables at new bases; a copy that idled a frame moves there,
 			// unless it buried words, which a new table resolves.
@@ -162,12 +183,25 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 			std::scoped_lock lock {m_mutex};
 			memory = m_memories.insert(m_memories.end(), std::make_unique<Memory>());
 		}
+		if (TextureCacheTraceActive()) {
+			LOGF("TraceHeap acquire base=0x%" PRIx64 " size=0x%" PRIx64 " %s tables=%zu\n",
+			     request.base, size,
+			     known ? "resized"
+			     : (*memory)->words.empty() ? "new"
+			                                : "moved",
+			     m_memories.size());
+		}
 		Resize(**memory, request.base, size);
 	}
 	// A draw refreshes a table and a view takes its changes once, so all programs of the draw see
 	// one snapshot and one set of kinds.
 	if ((*memory)->draw != m_draw) {
-		if (!Refresh(**memory)) return false;
+		if (!Refresh(**memory)) {
+			if (TextureCacheTraceActive()) {
+				LOGF("TraceHeap acquire base=0x%" PRIx64 " refresh failed\n", request.base);
+			}
+			return false;
+		}
 		(*memory)->draw = m_draw;
 	}
 	const auto root   = IR::ImageHeapResource(*request.root, 0u);
@@ -231,7 +265,8 @@ bool ImageHeap::Refresh(Memory& memory) {
 		const auto [address, end] = PageRange(memory.base, memory.size, m_runs[run].first,
 		                                      m_runs[run].second);
 		m_scratch.resize((end - address) / 4u);
-		if (!LibKernel::Memory::TryReadBufferBacking(address, m_scratch.data(), end - address)) {
+		if (!LibKernel::Memory::TryReadBufferBacking(address, m_scratch.data(), end - address,
+		                                             "image-heap")) {
 			std::scoped_lock lock {m_mutex};
 			for (; run < m_runs.size(); ++run) {
 				MarkDirty(memory, m_runs[run].first, m_runs[run].second);
@@ -245,6 +280,38 @@ bool ImageHeap::Refresh(Memory& memory) {
 		while (first < last && words[first] == m_scratch[first]) ++first;
 		while (first < last && words[last - 1u] == m_scratch[last - 1u]) --last;
 		if (first == last) continue;
+		if (TextureCacheTraceActive()) {
+			LOGF("TraceHeap refresh base=0x%" PRIx64 " words %zu..%zu changed%s\n", memory.base,
+			     static_cast<size_t>((address - memory.base) / 4u + first),
+			     static_cast<size_t>((address - memory.base) / 4u + last), gpu_dirty ? " (gpu)" : "");
+		}
+		// KYTY_HEAP_CHANGES=1 logs each descriptor the guest rewrites (32-byte aligned).
+		static const bool log_changes = [] {
+			const char* text = std::getenv("KYTY_HEAP_CHANGES");
+			return text != nullptr && *text != '0';
+		}();
+		static std::atomic<uint32_t> change_lines {0};
+		if (log_changes && change_lines.load(std::memory_order_relaxed) < 200000u) {
+			const auto origin = (address - memory.base) / 4u;
+			for (size_t word = (origin + first) & ~size_t {7}; word < origin + last; word += 8u) {
+				if (word < origin || word + 8u > origin + words.size()) continue;
+				const auto at = word - origin;
+				if (std::equal(m_scratch.begin() + at, m_scratch.begin() + at + 8u, words.begin() + at)) {
+					continue;
+				}
+				ShaderTextureResource before {};
+				ShaderTextureResource after {};
+				std::copy_n(words.begin() + at, 8u, before.fields);
+				std::copy_n(m_scratch.begin() + at, 8u, after.fields);
+				change_lines.fetch_add(1u, std::memory_order_relaxed);
+				LOGF("HeapChange draw=%" PRIu64 " base=0x%" PRIx64 " slot=%zu 0x%" PRIx64 " %ux%u f%u -> 0x%" PRIx64
+				     " %ux%u f%u w5=%08x\n",
+				     m_draw, memory.base, static_cast<size_t>(word), before.Base40(), before.Width5() + 1u,
+				     before.Height5() + 1u, static_cast<uint32_t>(before.Format()), after.Base40(),
+				     after.Width5() + 1u, after.Height5() + 1u, static_cast<uint32_t>(after.Format()),
+				     after.fields[5]);
+			}
+		}
 		std::copy(m_scratch.begin() + first, m_scratch.begin() + last, words.begin() + first);
 		const auto offset = address - memory.base;
 		for (auto& view: memory.views) {
@@ -309,13 +376,32 @@ void ImageHeap::UpdateProbe(View& view, uint64_t probe) {
 	// A buried word stays null in every view until its descriptor changes.
 	auto& dead = view.memory.dead;
 	if (const auto found = dead.find(offset); found != dead.end()) {
-		if (found->second == Hash(key.value)) {
+		if (found->second.hash == Hash(key.value)) {
+			if (TextureCacheTraceActive()) {
+				LOGF("TraceHeap probe base=0x%" PRIx64 " slot=%u buried\n", view.memory.base, offset);
+			}
 			Assign(view, offset, 0u);
 			return;
 		}
 		dead.erase(found);
 	}
 	const auto kind = IR::ImageHeapKind(view.root, key.value);
+	if (!key.r128) {
+		const auto texture = DecodeNativeDescriptor<ShaderTextureResource>(key.value);
+		static std::atomic<uint32_t> logged {0};
+		if (texture.MipStatsCntEn() && logged.fetch_add(1u, std::memory_order_relaxed) < 64u) {
+			LOGF("ImageHeap: mip stats texture slot=%u id=%u image=0x%" PRIx64 " %ux%u fmt=%u\n",
+			     offset, static_cast<uint32_t>(texture.MipStatsCntId()), texture.Base40(),
+			     texture.Width5() + 1u, texture.Height5() + 1u,
+			     static_cast<uint32_t>(texture.Format()));
+		}
+	}
+	if (TextureCacheTraceActive()) {
+		const auto texture = DecodeNativeDescriptor<ShaderTextureResource>(key.value);
+		LOGF("TraceHeap probe base=0x%" PRIx64 " slot=%u kind=%u image=0x%" PRIx64 " %ux%u fmt=%u\n",
+		     view.memory.base, offset, kind, texture.Base40(), texture.Width5() + 1u,
+		     texture.Height5() + 1u, static_cast<uint32_t>(texture.Format()));
+	}
 	if (kind == 0u) {
 		Assign(view, offset, 0u);
 		return;
@@ -360,6 +446,8 @@ void ImageHeap::Release(uint32_t entry) {
 	    image != nullptr && image->serial == element.serial) {
 		image->heap_refs.fetch_sub(1u, std::memory_order_relaxed);
 		image->tick_accessed_last = textures.m_gc_tick;
+		// An image that heaps stop selecting may stop holding its address for another extent.
+		if (m_held_filter) m_held_extents.push_back(image->info.data);
 	}
 	m_released.push_back(index);
 }
@@ -369,7 +457,7 @@ void ImageHeap::Release(uint32_t entry) {
 void ImageHeap::Retire() {
 	if (m_released.empty()) return;
 	const auto released = [&](uint32_t index) { return m_elements[index].refs == 0u; };
-	std::erase_if(m_held, released);
+	std::erase_if(m_held, [&](const Held& held) { return released(held.index); });
 	std::erase_if(m_dcc, released);
 	const auto tick = m_context.GetCommandScheduler().CurrentTick();
 	for (const auto index: m_released) m_retired.emplace_back(tick, index);
@@ -408,8 +496,21 @@ void ImageHeap::Repoint() {
 			for (uint64_t probe = 0; probe < view->count; ++probe) {
 				const auto  slot    = (view->first + probe * view->step) / 4u;
 				const auto& element = m_elements[view->slots[slot] & ElementMask];
+				if (element.state != State::Live && TextureCacheTraceActive()) {
+					LOGF("TraceHeap repoint base=0x%" PRIx64 " slot=%" PRIu64 " element=%u %s\n",
+					     memory->base, static_cast<uint64_t>(slot), view->slots[slot] & ElementMask,
+					     element.state == State::Buried ? "buried" : "stale");
+				}
 				if (element.state == State::Buried) {
-					memory->dead[slot] = Hash(element.key.value);
+					const auto freed = m_burying.find(view->slots[slot] & ElementMask);
+					const auto data  = freed != m_burying.end() ? freed->second : GuestRange {};
+					static std::atomic<uint32_t> logged {0};
+					if (logged.fetch_add(1u, std::memory_order_relaxed) < 64u) {
+						LOGF("ImageHeap: bury base=0x%" PRIx64 " slot=%" PRIu64 " texture=0x%" PRIx64
+						     " size=0x%" PRIx64 "\n",
+						     memory->base, static_cast<uint64_t>(slot), data.address, data.size);
+					}
+					memory->dead[slot] = {Hash(element.key.value), data};
 					Assign(*view, slot, 0u);
 				} else if (element.state == State::Stale) {
 					const auto key = element.key; // Intern may grow m_elements.
@@ -500,6 +601,7 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 }
 
 void ImageHeap::Rebind(RenderExecutor& executor) {
+	KYTY_HOST_SCOPE("heap.rebind");
 	KYTY_PROFILER_FUNCTION();
 	auto& textures = m_context.GetTextureCache();
 	// A changed image refreshes; one that changed identity needs new elements.
@@ -516,7 +618,12 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		}
 		return static_cast<bool>(id);
 	});
-	bool stale = ForEachChanged([&](uint32_t index) { Mark(index, State::Stale); });
+	bool stale = ForEachChanged([&](uint32_t index) {
+		if (TextureCacheTraceActive()) {
+			LOGF("TraceHeap element=%u image changed\n", index);
+		}
+		Mark(index, State::Stale);
+	});
 	const auto resolve = [&](const Element& element) {
 		const auto& key = element.key;
 		const auto resource = IR::ImageHeapResource(
@@ -537,13 +644,46 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		stale = true;
 		return true;
 	};
-	// Discovery applies the color metadata clears written since the last draw.
-	std::erase_if(m_dcc, retry);
+	// Discovery applies the color metadata clears written since the last draw. Unless their
+	// metadata may have changed or an image was created since the last pass, a pass finds the
+	// same images and no clears (KYTY_DCC_GATE=0 retries on every draw).
+	static const bool dcc_gate = [] {
+		const char* text = std::getenv("KYTY_DCC_GATE");
+		return text == nullptr || *text != '0';
+	}();
+	const std::pair<uint64_t, uint64_t> dcc_state {
+	    m_context.GetBufferCache().WatchedColorMetadataGeneration(),
+	    Image::serials.load(std::memory_order_relaxed)};
+	if (!dcc_gate || stale || dcc_state != m_dcc_gate) {
+		m_dcc_gate = dcc_state;
+		std::erase_if(m_dcc, retry);
+	}
 	// Held elements retry once an image is created, such as a render target of their extent.
-	if (const auto serial = Image::serials.load(std::memory_order_relaxed);
-	    m_held_serial != serial) {
+	// With KYTY_HELD_FILTER, only those whose data an image registration, unregistration or heap
+	// release overlapped retry, and all of them once per suspend point.
+	if (m_held_filter) {
+		{
+			std::scoped_lock lock {Image::heap_mutex};
+			m_held_extents.insert(m_held_extents.end(), Image::heap_extents.begin(),
+			                      Image::heap_extents.end());
+			Image::heap_extents.clear();
+		}
+		if (!m_held.empty() && (m_held_full || !m_held_extents.empty())) {
+			const auto overlaps = [&](const GuestRange& data) {
+				return std::ranges::any_of(m_held_extents, [&](const GuestRange& extent) {
+					return extent.address < data.End() && data.address < extent.End();
+				});
+			};
+			std::erase_if(m_held, [&](const Held& held) {
+				return (m_held_full || overlaps(held.data)) && retry(held.index);
+			});
+		}
+		m_held_full = false;
+		m_held_extents.clear();
+	} else if (const auto serial = Image::serials.load(std::memory_order_relaxed);
+	           m_held_serial != serial) {
 		m_held_serial = serial;
-		std::erase_if(m_held, retry);
+		std::erase_if(m_held, [&](const Held& held) { return retry(held.index); });
 	}
 	if (stale) Repoint();
 	for (const auto index: m_pending) {
@@ -558,10 +698,21 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			element.serial     = image.serial;
 			binding.layout     = image.ReadLayout();
 			binding.image_view = textures.FindTexture(binding.image_id, binding.desc);
-			if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) m_dcc.push_back(index);
+			if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) {
+				m_dcc.push_back(index);
+				m_context.GetBufferCache().WatchColorMetadata(
+				    binding.desc.info.metadata.range.address, binding.desc.info.metadata.range.size);
+			}
 			m_away.emplace_back(image.serial, binding.image_id);
 		} else if (!binding.desc.info.data.Empty()) {
-			m_held.push_back(index);
+			m_held.push_back({index, binding.desc.info.data});
+		}
+		if (TextureCacheTraceActive()) {
+			LOGF("TraceHeap element=%u image=0x%" PRIx64 " id=%u %s\n", index,
+			     binding.desc.info.data.address, binding.image_id.index,
+			     binding.image_id                     ? "bound"
+			     : binding.desc.info.data.Empty() ? "null"
+			                                      : "held");
 		}
 		m_writes.push_back({index, {nullptr, binding.image_view, binding.layout}});
 	}
@@ -586,6 +737,7 @@ void ImageHeap::WriteDescriptors() {
 
 void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
                        vk::PipelineLayout layout) {
+	KYTY_HOST_SCOPE("heap.commit");
 	KYTY_PROFILER_FUNCTION();
 	for (auto* view: m_active) {
 		if (view->dirty_begin == view->dirty_end) continue;
@@ -657,11 +809,164 @@ void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
 		Drop(*memory);
 		return true;
 	});
-	if (ForEachChanged([&](uint32_t index) { Mark(index, State::Buried); })) Repoint();
+	if (ForEachChanged([&](uint32_t index) {
+		    const auto serial = m_elements[index].serial;
+		    const auto change =
+		        std::ranges::lower_bound(m_changes, serial, {}, &Image::HeapChange::serial);
+		    if (change != m_changes.end() && change->serial == serial) {
+			    m_burying[index] = change->data;
+		    }
+		    Mark(index, State::Buried);
+	    })) {
+		Repoint();
+	}
+	m_burying.clear();
+}
+
+std::string ImageHeap::DescribeSlot(uint32_t slot) {
+	std::string text;
+	auto&       textures = m_context.GetTextureCache();
+	static std::vector<uint8_t> bytes(0x10000u);
+	for (const auto& memory: m_memories) {
+		if (static_cast<size_t>(slot) + 8u > memory->words.size()) continue;
+		ShaderTextureResource texture {};
+		std::copy_n(memory->words.begin() + slot, 8u, texture.fields);
+		const auto address = texture.Base40();
+		uint64_t   hash    = 0;
+		uint64_t   hashed  = 0;
+		for (uint64_t size = bytes.size(); address != 0 && size >= 0x1000u; size /= 4u) {
+			if (LibKernel::Memory::TryReadBufferBacking(address, bytes.data(), size, "probe")) {
+				hash   = XXH3_64bits(bytes.data(), size);
+				hashed = size;
+				break;
+			}
+		}
+		text += fmt::format(" [table=0x{:x} desc=0x{:x} {}x{} f{} lv{}-{} w={:08x},{:08x},{:08x},{:08x}"
+		                    " hash{:x}={:016x}",
+		                    memory->base, address, texture.Width5() + 1u, texture.Height5() + 1u,
+		                    static_cast<uint32_t>(texture.Format()), texture.BaseLevel(),
+		                    texture.LastLevel(), texture.fields[1], texture.fields[3],
+		                    texture.fields[4], texture.fields[5], hashed, hash);
+		if (!memory->views.empty() && slot < memory->views.front()->slots.size()) {
+			const auto  entry   = memory->views.front()->slots[slot] & ElementMask;
+			const auto& element = m_elements[entry];
+			text += fmt::format(" elem={} st={} img={}", entry, static_cast<uint32_t>(element.state),
+			                    element.image.index);
+			if (const auto* image = element.image ? textures.m_slot_images.try_get(element.image)
+			                                      : nullptr) {
+				text += fmt::format(" @0x{:x}+0x{:x} gpu={} buf={} cpu={} reg={}",
+				                    image->info.data.address, image->info.data.size,
+				                    image->IsGpuModified() ? 1 : 0, image->IsBufferModified() ? 1 : 0,
+				                    image->IsCpuDirty() ? 1 : 0, image->registered ? 1 : 0);
+			}
+		}
+		text += "]";
+	}
+	return text;
+}
+
+ImageId ImageHeap::SlotImage(uint32_t slot, uint64_t& guest_hash) {
+	guest_hash = 0;
+	static std::vector<uint8_t> bytes(0x10000u);
+	for (const auto& memory: m_memories) {
+		if (static_cast<size_t>(slot) + 8u > memory->words.size()) continue;
+		ShaderTextureResource texture {};
+		std::copy_n(memory->words.begin() + slot, 8u, texture.fields);
+		const auto address = texture.Base40();
+		if (address != 0 &&
+		    LibKernel::Memory::TryReadBufferBacking(address, bytes.data(), bytes.size(), "probe")) {
+			guest_hash = XXH3_64bits(bytes.data(), bytes.size());
+		}
+		if (!memory->views.empty() && slot < memory->views.front()->slots.size()) {
+			return m_elements[memory->views.front()->slots[slot] & ElementMask].image;
+		}
+	}
+	return {};
+}
+
+void ImageHeap::MapMemory(uint64_t address, uint64_t size) {
+	std::scoped_lock lock {m_mutex};
+	if (m_mapped.size() < 4096u) {
+		m_mapped.push_back({address, size});
+	} else {
+		m_mapped_all = true;
+	}
+	m_revive.store(true, std::memory_order_release);
+}
+
+// PPSA31246: a streamed texture's pages are unmapped and mapped again under the same
+// descriptor. The words buried by the unmap are probed again once memory is mapped over the
+// texture they bound.
+void ImageHeap::Revive() {
+	std::vector<GuestRange> mapped;
+	bool                    all = false;
+	{
+		std::scoped_lock lock {m_mutex};
+		mapped.swap(m_mapped);
+		all = std::exchange(m_mapped_all, false);
+		m_revive.store(false, std::memory_order_relaxed);
+	}
+	for (const auto& memory: m_memories) {
+		for (auto it = memory->dead.begin(); it != memory->dead.end();) {
+			const auto& data = it->second.data;
+			const bool  hit  = !data.Empty() &&
+			                 (all || std::ranges::any_of(mapped, [&](const GuestRange& range) {
+				                  return ImageRangeOverlaps(data, range);
+			                  }));
+			if (!hit) {
+				++it;
+				continue;
+			}
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1u, std::memory_order_relaxed) < 64u) {
+				LOGF("ImageHeap: revive base=0x%" PRIx64 " slot=%u texture=0x%" PRIx64 " size=0x%" PRIx64
+				     "\n", memory->base, it->first, data.address, data.size);
+			}
+			const auto bytes = static_cast<size_t>(it->first) * 4u;
+			for (auto& view: memory->views) {
+				Widen(view->changed_begin, view->changed_end, bytes, bytes + 32u);
+			}
+			it = memory->dead.erase(it);
+		}
+	}
 }
 
 void ImageHeap::RunGarbageCollector() {
 	std::scoped_lock lock {m_mutex};
+	// KYTY_CAPTURE_MIPS=1, in an F9 trace: each cube element shaders select, and whether its image
+	// is still the registered, current one, to tell a stale element from a stale texture.
+	static const bool mips_mode = [] {
+		const char* text = std::getenv("KYTY_CAPTURE_MIPS");
+		return text != nullptr && text[0] == '1';
+	}();
+	static uint32_t cube_logs = 0;
+	if (mips_mode && TextureCacheTraceActive() && cube_logs < 3) {
+		cube_logs++;
+		auto& textures = m_context.GetTextureCache();
+		for (uint32_t index = 0; index < m_elements.size(); ++index) {
+			const auto& element = m_elements[index];
+			if (!element.image || element.refs == 0) {
+				continue;
+			}
+			const auto* image = textures.m_slot_images.try_get(element.image);
+			if (image == nullptr) {
+				LOGF("HeapCube elem=%u img=%u freed state=%u refs=%u\n", index, element.image.index,
+				     static_cast<uint32_t>(element.state), element.refs);
+				continue;
+			}
+			if (image->backing.layers < 6 || image->backing.layers % 6 != 0) {
+				continue;
+			}
+			LOGF("HeapCube elem=%u img=%u reg=%d serial=%" PRIu64 "/%" PRIu64 " state=%u refs=%u "
+			     "addr=0x%" PRIx64 "+0x%" PRIx64 " %s %ux%u layers=%u levels=%u cpu_dirty=%d gpu=%d\n",
+			     index, element.image.index, image->registered ? 1 : 0, element.serial, image->serial,
+			     static_cast<uint32_t>(element.state), element.refs, image->info.data.address,
+			     image->info.data.size, vk::to_string(image->backing.format).c_str(),
+			     image->backing.extent.width, image->backing.extent.height, image->backing.layers,
+			     image->backing.mip_levels, image->IsCpuDirty() ? 1 : 0,
+			     image->IsGpuModified() ? 1 : 0);
+		}
+	}
 	std::erase_if(m_memories, [&](const std::unique_ptr<Memory>& memory) {
 		memory->idle = memory->draw > m_suspend_draw ? 0u : memory->idle + 1u;
 		if (memory->idle < (memory->size < MinTableBytes ? 1u : LargeTableIdleFrames)) {
@@ -671,6 +976,7 @@ void ImageHeap::RunGarbageCollector() {
 		return true;
 	});
 	m_suspend_draw = m_draw;
+	m_held_full    = true;
 }
 
 void ImageHeap::Drop(Memory& memory) {

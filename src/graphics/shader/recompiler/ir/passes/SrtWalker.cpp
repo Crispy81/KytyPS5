@@ -1,6 +1,7 @@
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
 #include "common/abi.h"
+#include "common/common.h"
 #include "common/assert.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
@@ -374,6 +375,8 @@ private:
 // referenced is tested first and its call runs out of line. Operands that are unknown, constant or
 // plain user data are folded at emission. Registers: rdi user data, rsi flat buffer, rdx scratch
 // plus m_bias, r8 capture cursor.
+SrtWalkerLoadHook g_load_hook = nullptr;
+
 class WalkerCompiler {
 public:
 	WalkerCompiler(ResourcePlan& plan, Xbyak::CodeGenerator& code): m_plan(plan), m_code(code) {}
@@ -1023,8 +1026,42 @@ void WalkerCompiler::EmitRead(const Node& node) {
 			c.cmp(c.r11, c.rcx);
 			c.ja(zero, Near);
 		}
-		// Every guest load is mov eax, [r10] (41 8b 02), which the fault handler completes.
-		c.mov(c.eax, c.dword[c.r10]);
+		if (g_load_hook != nullptr) {
+			// eax = hook(r10), every register the walker may hold preserved, the stack aligned.
+			c.push(c.rcx);
+			c.push(c.rdx);
+			c.push(c.rsi);
+			c.push(c.rdi);
+			c.push(c.r8);
+			c.push(c.r9);
+			c.push(c.r10);
+			c.push(c.r11);
+			c.mov(c.rax, c.rsp);
+			c.and_(c.rsp, -16);
+			c.push(c.rax);
+			c.push(c.rax);
+			c.sub(c.rsp, 32); // Windows shadow space; harmless elsewhere.
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+			c.mov(c.rcx, c.r10);
+#else
+			c.mov(c.rdi, c.r10);
+#endif
+			c.mov(c.rax, reinterpret_cast<uint64_t>(g_load_hook));
+			c.call(c.rax);
+			c.add(c.rsp, 40);
+			c.pop(c.rsp);
+			c.pop(c.r11);
+			c.pop(c.r10);
+			c.pop(c.r9);
+			c.pop(c.r8);
+			c.pop(c.rdi);
+			c.pop(c.rsi);
+			c.pop(c.rdx);
+			c.pop(c.rcx);
+		} else {
+			// Every guest load is mov eax, [r10] (41 8b 02), which the fault handler completes.
+			c.mov(c.eax, c.dword[c.r10]);
+		}
 		++m_captures;
 		c.mov(c.qword[c.r8], c.r10);
 		c.add(c.r8, 8);
@@ -1520,6 +1557,10 @@ bool ValidateRuntimeValue(const ResourcePlan& program, Value value, RuntimeValue
 
 bool ValidateWaveUniformValue(const ResourcePlan& program, Value value) {
 	return RuntimeValidator(program, RuntimeValueType::Any, true).Run(value);
+}
+
+void SetSrtWalkerLoadHook(SrtWalkerLoadHook hook) {
+	g_load_hook = hook;
 }
 
 uint32_t SrtWalkerLoadLength(uint64_t rip) {

@@ -6,6 +6,7 @@
 #include <QDialogButtonBox>
 #include <QFile>
 #include <QFileInfo>
+#include <QFileSystemWatcher>
 #include <QHeaderView>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -13,6 +14,7 @@
 #include <QListWidget>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QSplitter>
 #include <QStringList>
 #include <QTabWidget>
@@ -112,10 +114,13 @@ PatchesDialog::PatchesDialog(const Configuration& game, QWidget* parent)
 	m_apply = local_buttons->addButton(tr("Apply selection"), QDialogButtonBox::ActionRole);
 	local_layout->addWidget(local_buttons);
 	auto set_all = [this](Qt::CheckState state) {
-		for (int i = 0; i < m_patches->count(); ++i)
 		{
-			m_patches->item(i)->setCheckState(state);
+			const QSignalBlocker blocker(m_patches);
+			for (int i = 0; i < m_patches->count(); ++i) {
+				m_patches->item(i)->setCheckState(state);
+			}
 		}
+		Save();
 	};
 	connect(enable_all, &QPushButton::clicked, this, [set_all] { set_all(Qt::Checked); });
 	connect(disable_all, &QPushButton::clicked, this, [set_all] { set_all(Qt::Unchecked); });
@@ -187,16 +192,30 @@ PatchesDialog::PatchesDialog(const Configuration& game, QWidget* parent)
 		                 root.value(QStringLiteral("version")).toString());
 		    m_preview_status->setText(
 		        metadata + QStringLiteral("\n\n") +
-		        (error.isEmpty() ? tr("Import to Local, then select the cheats to enable. Changes "
-		                              "take effect on the next game launch.")
+		        (error.isEmpty() ? tr("Import to Local, then switch the cheats on. A running game "
+		                              "picks them up within a second.")
 		                         : error));
 		    m_import->setEnabled(error.isEmpty());
 	    });
+	// Each switch saves at once; a running game applies the file within a second, and the
+	// list follows switches made in game (F3 panel).
+	connect(m_patches, &QListWidget::itemChanged, this, [this] { Save(); });
+	m_watcher = new QFileSystemWatcher(this);
+	connect(m_watcher, &QFileSystemWatcher::fileChanged, this, [this](const QString& path) {
+		QFile file(path);
+		if (file.open(QIODevice::ReadOnly) && file.readAll() != m_local_data) {
+			Load();
+		}
+		if (!m_watcher->files().contains(path) && QFile::exists(path)) {
+			m_watcher->addPath(path); // Replaced files drop out of the watch.
+		}
+	});
 	Load();
 	LoadRemote();
 }
 
 void PatchesDialog::Load() {
+	const QSignalBlocker blocker(m_patches);
 	m_patches->clear();
 	m_local_data.clear();
 	m_local_document = {};
@@ -230,7 +249,12 @@ void PatchesDialog::Load() {
 	}
 	ShowMods(m_patches, m_local_document, true);
 	m_apply->setEnabled(m_patches->count() > 0);
-	m_status->setText(tr("Loaded %1 cheat(s) from %2.").arg(m_patches->count()).arg(path));
+	m_status->setText(tr("Loaded %1 cheat(s) from %2. Switches apply to a running game at once.")
+	                      .arg(m_patches->count())
+	                      .arg(path));
+	if (m_watcher != nullptr && !m_watcher->files().contains(path)) {
+		m_watcher->addPath(path);
+	}
 }
 
 void PatchesDialog::Save() {
@@ -246,7 +270,7 @@ void PatchesDialog::Save() {
 	}
 	m_local_document = document;
 	m_local_data     = document.toJson();
-	m_status->setText(tr("Cheat selection saved. Changes take effect on the next game launch."));
+	m_status->setText(tr("Cheat selection saved. A running game applies it within a second."));
 }
 
 void PatchesDialog::LoadRemote() {
@@ -319,7 +343,7 @@ void PatchesDialog::ImportRemote() {
 	}
 	Load();
 	m_status->setText(
-	    tr("Imported %1 cheat(s). Select cheats and apply your selection for the next game launch.")
+	    tr("Imported %1 cheat(s). Switch them on below; a running game picks them up within a second.")
 	        .arg(m_remote_document.object().value(QStringLiteral("mods")).toArray().size()));
 	m_tabs->setCurrentIndex(1);
 }

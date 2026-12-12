@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/guestSync.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -5,11 +6,13 @@
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/shader/shader.h"
 #include "libs/agc.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <bit>
 #include <cstring>
 
@@ -437,6 +440,7 @@ KYTY_CP_OP_PARSER(CpOpAcquireMem) {
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0055800 && cmd_id != 0xc0065800);
+	Libs::Graphics::RequestGuestBarrier();
 	// GCR_CNTL GL2_WB (bit 15) over the whole GL2 (GL2_RANGE, bits 11-12, zero) makes GPU writes
 	// visible to the CPU.
 	if (cmd_id == 0xc0065800 && (buffer[6] & 0x9800u) == 0x8000u) {
@@ -486,6 +490,29 @@ KYTY_CP_OP_PARSER(CpOpGetLodStats) {
 	auto* dst = reinterpret_cast<volatile uint32_t*>((buffer[1] & 0xffffffc0u) |
 	                                                 (static_cast<uint64_t>(buffer[2]) << 32u));
 
+	// KYTY_LOD_STATS_FULL=1 reports every slot as sampled at mip 0, for games that stream their
+	// textures from these reports.
+	static const bool full = [] {
+		const char* text = std::getenv("KYTY_LOD_STATS_FULL");
+		return text != nullptr && *text != '0';
+	}();
+	static std::atomic<uint32_t> logged {0};
+	if (logged.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+		LOGF("LodStats: report dst=%p size=%u flags=0x%08x mode=%s\n",
+		     static_cast<const volatile void*>(dst), buffer_size, buffer[3],
+		     Config::LodStatsEnabled() ? "collected" : full ? "full" : "none");
+	}
+	if (full && !Config::LodStatsEnabled()) {
+		if (dst != nullptr && buffer_size >= 64) {
+			const auto slots = std::min((buffer_size - 64) / 8, 256u);
+			for (uint32_t slot = 0; slot < slots; slot++) {
+				dst[16 + slot * 2]     = (slot << 24u) | 1u;
+				dst[16 + slot * 2 + 1] = 1u;
+			}
+			dst[0] = 1;
+		}
+		return 4;
+	}
 	if (Config::LodStatsEnabled()) {
 		// Bit 18 or 19 resets the counters after the report.
 		cp.GetLodStats(dst, buffer_size, (buffer[3] & 0xc0000u) != 0);
@@ -1192,6 +1219,7 @@ KYTY_CP_OP_PARSER(CpOpReleaseMem) {
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0064900);
+	Libs::Graphics::RequestGuestBarrier();
 
 	// The event type, cache actions and destination cache only order GPU work, which the renderer's
 	// resource barriers already order. A GL2 writeback (GCR_CNTL bit 9) also makes shader writes
@@ -1380,12 +1408,14 @@ static uint32_t CpOpWaitRegMemSized(CommandProcessor& cp, uint32_t cmd_id, const
 KYTY_CP_OP_PARSER(CpOpWaitRegMem32) {
 	KYTY_PROFILER_FUNCTION();
 
+	Libs::Graphics::RequestGuestBarrier();
 	return CpOpWaitRegMemSized<uint32_t>(cp, cmd_id, buffer);
 }
 
 KYTY_CP_OP_PARSER(CpOpWaitRegMem64) {
 	KYTY_PROFILER_FUNCTION();
 
+	Libs::Graphics::RequestGuestBarrier();
 	return CpOpWaitRegMemSized<uint64_t>(cp, cmd_id, buffer);
 }
 
@@ -1854,7 +1884,18 @@ static constexpr auto MakeContextIndirectTable() {
 	table[Pm4::SPI_BARYC_CNTL]    = [](KYTY_HW_REG_ARGS) { cp.GetCtx().SetBarycCntl(value); };
 
 	table[Pm4::DB_SHADER_CONTROL] = [](KYTY_HW_REG_ARGS) {
+		// STENCIL_TEST_VAL_EXPORT_ENABLE (bit 1) and STENCIL_OP_VAL_EXPORT_ENABLE (bit 2) let the
+		// pixel shader choose the stencil value (VK_EXT_shader_stencil_export).
+		if ((value & 0x6u) != 0) {
+			static std::atomic_uint logged = 0;
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+				LOGF("DB_SHADER_CONTROL 0x%08" PRIx32 " exports stencil from the shader (%s)\n",
+				     value, ShaderStencilExportSupported() ? "emulated" : "not supported by the GPU");
+			}
+		}
 		HW::DepthShaderControl db_shader_control {};
+		db_shader_control.shader_stencil_test_export_enable = (value & 0x2u) != 0;
+		db_shader_control.shader_stencil_op_export_enable   = (value & 0x4u) != 0;
 		db_shader_control.shader_z_behavior = KYTY_PM4_GET(value, DB_SHADER_CONTROL, Z_ORDER);
 		db_shader_control.shader_kill_enable =
 		    KYTY_PM4_GET(value, DB_SHADER_CONTROL, KILL_ENABLE) != 0;

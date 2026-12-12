@@ -1,12 +1,24 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 
+#include "common/alignment.h"
 #include "common/assert.h"
+#include "common/hostException.h"
+#include "loader/x64InstructionEmulator.h"
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/presentation/videoOut.h"
+#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "libs/errno.h"
 
 #include <algorithm>
+#include <bit>
+#include <cinttypes>
+#include <chrono>
+#include <cstdlib>
+#include <fmt/format.h>
+#include <string>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -21,6 +33,331 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	if (graphics.ray_query_enabled) {
 		m_ray_tracing = std::make_unique<RayTracing>(*this);
+	}
+	if (const char* text = std::getenv("KYTY_EXPORT_WATCH"); text != nullptr && *text != '\0' &&
+	    *text != '0') {
+		constexpr uint32_t words = ShaderRecompiler::Spirv::ExportWatchWords *
+		                           ShaderRecompiler::Spirv::ExportWatchMaxSlots;
+		m_export_watch_buffer = std::make_unique<Buffer>(
+		    graphics, m_command_scheduler, MemoryUsage::Download, 0,
+		    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress,
+		    uint64_t {words} * 4u);
+		auto* data = reinterpret_cast<uint32_t*>(m_export_watch_buffer->Mapped().data());
+		std::fill_n(data, words, 0u);
+		m_export_watch_buffer->Flush(0, uint64_t {words} * 4u);
+		m_export_watch_reported.assign(ShaderRecompiler::Spirv::ExportWatchMaxSlots, 0u);
+		ShaderRecompiler::Spirv::SetExportWatchAddress(m_export_watch_buffer->BufferDeviceAddress());
+		LOGF("ExportWatch: enabled\n");
+	}
+	// KYTY_NAN_TRACE_SHADER=<hex hash>[,<hex hash>...] instruments those mesh and pixel shaders
+	// to find the instruction that first creates a NaN.
+	if (const char* text = std::getenv("KYTY_NAN_TRACE_SHADER"); text != nullptr) {
+		ShaderRecompiler::Spirv::NanTraceTarget target {};
+		uint32_t                                count = 0;
+		for (const char* cursor = text; *cursor != '\0' && count < target.shader_hashes.size();) {
+			char*      end  = nullptr;
+			const auto hash = std::strtoull(cursor, &end, 16);
+			if (end == cursor) {
+				break;
+			}
+			if (hash != 0) {
+				target.shader_hashes[count++] = hash;
+			}
+			cursor = *end == ',' ? end + 1 : end;
+		}
+		if (count != 0) {
+			constexpr uint32_t capacity = 32768;
+			const auto region_words = ShaderRecompiler::Spirv::NanTraceRegionWords(capacity);
+			const auto words        = region_words * count;
+			m_nan_trace_buffer      = std::make_unique<Buffer>(
+			    graphics, m_command_scheduler, MemoryUsage::Download, 0,
+			    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress,
+			    uint64_t {words} * 4u);
+			auto* data = reinterpret_cast<uint32_t*>(m_nan_trace_buffer->Mapped().data());
+			std::fill_n(data, words, 0u);
+			for (uint32_t region = 0; region < count; region++) {
+				data[region * region_words] = UINT32_MAX;
+			}
+			m_nan_trace_buffer->Flush(0, uint64_t {words} * 4u);
+			target.buffer_address = m_nan_trace_buffer->BufferDeviceAddress();
+			target.capacity       = capacity;
+			m_nan_trace_targets   = target.shader_hashes;
+			m_nan_trace_count     = count;
+			ShaderRecompiler::Spirv::SetNanTraceTarget(target);
+			for (uint32_t region = 0; region < count; region++) {
+				LOGF("NanTrace: region %u traces shader %016" PRIx64 "\n", region,
+				     target.shader_hashes[region]);
+			}
+			// KYTY_PIXEL_PROBE=<x>,<y>: record the traced pixel shaders' values at that pixel.
+			if (const char* probe = std::getenv("KYTY_PIXEL_PROBE"); probe != nullptr) {
+				char*      end = nullptr;
+				const auto x   = static_cast<uint32_t>(std::strtoul(probe, &end, 10));
+				const auto y   = *end == ',' ? static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 10)) : 0u;
+				constexpr uint32_t probe_words = ShaderRecompiler::Spirv::PixelProbeWords();
+				m_pixel_probe_buffer           = std::make_unique<Buffer>(
+				    graphics, m_command_scheduler, MemoryUsage::Download, 0,
+				    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress,
+				    uint64_t {probe_words} * 4u);
+				auto* probe_data = reinterpret_cast<uint32_t*>(m_pixel_probe_buffer->Mapped().data());
+				std::fill_n(probe_data, probe_words, 0u);
+				m_pixel_probe_buffer->Flush(0, uint64_t {probe_words} * 4u);
+				ShaderRecompiler::Spirv::SetPixelProbeTarget(
+				    {m_pixel_probe_buffer->BufferDeviceAddress(), x, y});
+				LOGF("PixelProbe: pixel %u,%u\n", x, y);
+			}
+		}
+	}
+}
+
+void RenderContext::ReportExportWatch() {
+	if (m_export_watch_buffer == nullptr || (++m_export_watch_tick % 120u) != 0u) {
+		return;
+	}
+	using ShaderRecompiler::Spirv::ExportWatchWords;
+	m_export_watch_buffer->Invalidate(0, m_export_watch_buffer->Size());
+	const auto* base = reinterpret_cast<const uint32_t*>(m_export_watch_buffer->Mapped().data());
+	for (uint32_t slot = 0; slot < ShaderRecompiler::Spirv::ExportWatchMaxSlots; slot++) {
+		const auto* data = base + slot * ExportWatchWords;
+		const auto  bad  = data[1] + data[2] + data[3];
+		if (bad == 0 || bad == m_export_watch_reported[slot]) {
+			continue;
+		}
+		m_export_watch_reported[slot] = bad;
+		LOGF("ExportWatch: shader %016" PRIx64 " exports=%u inf=%u nan=%u over_64512=%u "
+		     "bad_mrt_mask=0x%x\n",
+		     ShaderRecompiler::Spirv::ExportWatchShader(slot), data[0], data[1], data[2], data[3],
+		     data[4]);
+	}
+}
+
+// Every 120 collections with a new hit: the latest hit's values, as index=bits.
+void RenderContext::ReportPixelProbe() {
+	// KYTY_PIXEL_PROBE_EVERY=<ticks>: report interval (default 120); 1 catches short shots.
+	static const uint32_t interval = [] {
+		const char* text  = std::getenv("KYTY_PIXEL_PROBE_EVERY");
+		const auto  value = text != nullptr ? std::strtoul(text, nullptr, 10) : 0ul;
+		return value != 0ul ? static_cast<uint32_t>(value) : 120u;
+	}();
+	if (m_pixel_probe_buffer == nullptr || (++m_pixel_probe_tick % interval) != 0u) {
+		return;
+	}
+	using ShaderRecompiler::Spirv::PixelProbeCapacity;
+	using ShaderRecompiler::Spirv::PixelProbeHeaderWords;
+	m_pixel_probe_buffer->Invalidate(0, m_pixel_probe_buffer->Size());
+	const auto* data = reinterpret_cast<const uint32_t*>(m_pixel_probe_buffer->Mapped().data());
+	const auto  hits = data[0];
+	if (hits == m_pixel_probe_reported) {
+		return;
+	}
+	static const bool writers_mode = [] {
+		const char* text = std::getenv("KYTY_PIXEL_WRITERS");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	if (writers_mode) {
+		// Each entry: [sequence + 1, low 32 bits of the shader hash].
+		std::string writers;
+		const auto  first = hits - std::min(hits - m_pixel_probe_reported, PixelProbeCapacity);
+		std::string values;
+		std::string exports;
+		for (uint32_t seq = first; seq != hits; seq++) {
+			const auto slot = seq & (PixelProbeCapacity - 1u);
+			if (data[PixelProbeHeaderWords + 2u * slot] != seq + 1u) {
+				continue;
+			}
+			const auto entry = data[PixelProbeHeaderWords + 2u * slot + 1u];
+			const auto tag   = entry & 0xfff00000u;
+			if (tag == 0xff900000u) {
+				// A colour export: shader hash and red bits follow.
+				const auto at = [&](uint32_t n) {
+					const auto s = (seq + n) & (PixelProbeCapacity - 1u);
+					return data[PixelProbeHeaderWords + 2u * s] == seq + n + 1u
+					           ? data[PixelProbeHeaderWords + 2u * s + 1u]
+					           : 0xdeadbeefu;
+				};
+				const auto red = at(2u);
+				exports += fmt::format(" mrt{}:{:08x}:{:g}", entry & 0xffu, at(1u),
+				                       red == 0xffffffffu ? -1.0f : std::bit_cast<float>(red));
+				for (uint32_t n = 0; n < 2u && seq + 1u != hits; n++) seq++;
+				continue;
+			}
+			if (tag == 0xffa00000u || tag == 0xffe00000u) {
+				// A tagged pair: the next entry belongs to it.
+				const auto next = (seq + 1u) & (PixelProbeCapacity - 1u);
+				if (tag == 0xffa00000u && seq + 1u != hits &&
+				    data[PixelProbeHeaderWords + 2u * next] == seq + 2u) {
+					values += fmt::format(" {}={:08x}", entry & 0xfffffu,
+					                      data[PixelProbeHeaderWords + 2u * next + 1u]);
+				}
+				if (tag == 0xffa00000u && seq + 1u != hits) seq++;
+				continue;
+			}
+			if (tag == 0xfff00000u) {
+				// An image heap table index, then the element the shader loaded from it: in order
+				// with the values, so each sample shows the descriptor it used.
+				const auto next = (seq + 1u) & (PixelProbeCapacity - 1u);
+				if (seq + 1u != hits) {
+					values += data[PixelProbeHeaderWords + 2u * next] == seq + 2u
+					              ? fmt::format(" H{}:{:x}", entry & 0xfffffu,
+					                            data[PixelProbeHeaderWords + 2u * next + 1u])
+					              : fmt::format(" H{}:lost", entry & 0xfffffu);
+					seq++;
+				}
+				continue;
+			}
+			if (tag == 0xffd00000u || tag == 0xffc00000u) {
+				continue;
+			}
+			writers += fmt::format(" {:08x}", entry);
+		}
+		if (!exports.empty()) {
+			LOGF("PixelExports: tick=%u%s\n", m_pixel_probe_tick, exports.c_str());
+		}
+		static std::string last_values;
+		if (!values.empty() && values != last_values) {
+			LOGF("PixelValues: tick=%u%s\n", m_pixel_probe_tick, values.c_str());
+			last_values = values;
+		}
+		LOGF("PixelWriters: tick=%u ms=%llu hits=%u:%s\n", m_pixel_probe_tick,
+		     static_cast<unsigned long long>(
+		         std::chrono::duration_cast<std::chrono::milliseconds>(
+		             std::chrono::steady_clock::now().time_since_epoch())
+		             .count()),
+		     hits - m_pixel_probe_reported, writers.c_str());
+		// KYTY_PIXEL_HEAP marks image heap slots with 0xfff00000: describe each one whose
+		// descriptor, image or data changed since it was last described.
+		static std::unordered_map<uint32_t, std::string> described;
+		for (uint32_t seq = first; seq != hits; seq++) {
+			const auto slot  = seq & (PixelProbeCapacity - 1u);
+			const auto value = data[PixelProbeHeaderWords + 2u * slot + 1u];
+			if (data[PixelProbeHeaderWords + 2u * slot] == seq + 1u) {
+				// Skip the payload entries of tagged records.
+				const auto tag  = value & 0xfff00000u;
+				const auto skip = tag == 0xff900000u ? 2u : tag == 0xffa00000u ? 1u : 0u;
+				if (tag == 0xfff00000u && seq + 1u != hits) {
+					// The heap element after a table index.
+					const auto next = (seq + 1u) & (PixelProbeCapacity - 1u);
+					const auto gpu  = data[PixelProbeHeaderWords + 2u * next] == seq + 2u
+					                      ? fmt::format(" gpu_entry={:x}",
+					                                    data[PixelProbeHeaderWords + 2u * next + 1u])
+					                      : std::string(" gpu_entry=lost");
+					// KYTY_PROBE_CUBE=<hash of the first 64 KiB, as PixelHeapSlot shows it>: dump
+					// that slot's image once a tick.
+					static const uint64_t probe_cube = [] {
+						const char* env = std::getenv("KYTY_PROBE_CUBE");
+						return env != nullptr ? std::strtoull(env, nullptr, 16) : uint64_t {0};
+					}();
+					static uint32_t probed_tick = ~0u;
+					if (probe_cube != 0 && probed_tick != m_pixel_probe_tick) {
+						uint64_t   guest = 0;
+						const auto image = m_image_heap.SlotImage(value & 0xfffffu, guest);
+						if (guest == probe_cube && image) {
+							probed_tick = m_pixel_probe_tick;
+							m_texture_cache.ProbeCubeSnapshot(image, m_pixel_probe_tick);
+						}
+					}
+					auto  text = m_image_heap.DescribeSlot(value & 0xfffffu) + gpu;
+					auto& last = described[value & 0xfffffu];
+					if (text != last) {
+						LOGF("PixelHeapSlot: tick=%u slot=%u%s\n", m_pixel_probe_tick,
+						     value & 0xfffffu, text.c_str());
+						last = std::move(text);
+					}
+					seq++;
+					continue;
+				}
+				if (skip != 0u) {
+					for (uint32_t n = 0; n < skip && seq + 1u != hits; n++) seq++;
+					continue;
+				}
+			}
+			if (data[PixelProbeHeaderWords + 2u * slot] != seq + 1u ||
+			    ((value & 0xfff00000u) != 0xfff00000u && (value & 0xfff00000u) != 0xffe00000u)) {
+				continue;
+			}
+			if ((value & 0xfff00000u) == 0xffe00000u) {
+				// A buffer atomic: the next entry holds its value.
+				const auto next  = (seq + 1u) & (PixelProbeCapacity - 1u);
+				const auto valid = seq + 1u != hits && data[PixelProbeHeaderWords + 2u * next] == seq + 2u;
+				const auto word  = valid ? data[PixelProbeHeaderWords + 2u * next + 1u] : 0u;
+				static std::string last_atomic;
+				auto text = fmt::format("index={} value={} {}", value & 0xfffffu, word & 0xfffffu,
+				                        !valid ? "lost" : (word & 0xfff00000u) == 0xffd00000u ? "in" : "OUT");
+				if (text != last_atomic) {
+					LOGF("PixelAtomic: tick=%u %s\n", m_pixel_probe_tick, text.c_str());
+					last_atomic = std::move(text);
+				}
+				continue;
+			}
+			auto text = m_image_heap.DescribeSlot(value & 0xfffffu);
+			auto& last = described[value & 0xfffffu];
+			if (text != last) {
+				LOGF("PixelHeapSlot: tick=%u slot=%u%s\n", m_pixel_probe_tick, value & 0xfffffu,
+				     text.c_str());
+				last = std::move(text);
+			}
+		}
+		m_pixel_probe_reported = hits;
+		return;
+	}
+	m_pixel_probe_reported = hits;
+	uint32_t    count      = 0;
+	std::string text;
+	for (uint32_t index = 0; index < PixelProbeCapacity; index++) {
+		if (data[PixelProbeHeaderWords + 2u * index] != hits) {
+			continue;
+		}
+		text += fmt::format(" {}={:08x}", index, data[PixelProbeHeaderWords + 2u * index + 1u]);
+		if (++count % 128u == 0u) {
+			LOGF("PixelProbe: hit=%u values:%s\n", hits, text.c_str());
+			text.clear();
+		}
+	}
+	LOGF("PixelProbe: hit=%u values:%s (end, %u values)\n", hits, text.c_str(), count);
+}
+
+void RenderContext::ReportNanTrace() {
+	if (m_nan_trace_buffer == nullptr) {
+		return;
+	}
+	constexpr uint32_t header       = ShaderRecompiler::Spirv::NanTraceHeaderWords;
+	constexpr uint32_t capacity     = 32768;
+	const auto         region_words = ShaderRecompiler::Spirv::NanTraceRegionWords(capacity);
+	m_nan_trace_buffer->Invalidate(0, m_nan_trace_buffer->Size());
+	const auto* base = reinterpret_cast<const uint32_t*>(m_nan_trace_buffer->Mapped().data());
+	for (uint32_t region = 0; region < m_nan_trace_count; region++) {
+		const auto* data      = base + region * region_words;
+		const auto  lanes     = data[1];
+		const auto  heartbeat = data[8];
+		auto&       reported  = m_nan_trace_reported[region];
+		// Log new origins, and the first time a traced shader reports at all.
+		if (lanes == reported.first && (heartbeat == 0 || reported.second != 0)) {
+			continue;
+		}
+		reported = {lanes, heartbeat};
+		const auto top = [&](uint32_t table) {
+			std::vector<std::pair<uint32_t, uint32_t>> histogram;
+			const auto base = header + table * (capacity + 1u);
+			for (uint32_t slot = 0; slot <= capacity; slot++) {
+				if (data[base + slot] != 0) {
+					histogram.emplace_back(data[base + slot], slot);
+				}
+			}
+			std::sort(histogram.rbegin(), histogram.rend());
+			std::string text;
+			for (size_t i = 0; i < std::min<size_t>(histogram.size(), 10); i++) {
+				text += fmt::format(" {}x{}", histogram[i].second, histogram[i].first);
+			}
+			return text;
+		};
+		const auto as_float = [](uint32_t bits) { return std::bit_cast<float>(bits); };
+		LOGF("NanTrace: shader %016" PRIx64 " reports=%u with_origin=%u first_index=%u origins:%s | "
+		     "sample index=%u inputs=%g,%g,%g (0x%08x,0x%08x,0x%08x) result=0x%08x | "
+		     "nan_exports=%u (mrt mask 0x%x) latest_origin:%s first_origin:%s | inf_exports=%u "
+		     "(mrt mask 0x%x) inf_origin:%s | exports=%u negative=%u (min %g) over_64512=%u (max %g) big_origin:%s\n",
+		     m_nan_trace_targets[region], heartbeat, lanes, data[0], top(0).c_str(), data[3],
+		     as_float(data[4]), as_float(data[5]), as_float(data[6]), data[4], data[5], data[6],
+		     data[7], data[9], data[12], top(1).c_str(), top(2).c_str(), data[11], data[13],
+		     top(3).c_str(), data[19], data[14], as_float(data[18]), data[16], as_float(data[17]), top(4).c_str());
 	}
 }
 
@@ -59,7 +396,12 @@ VideoOut::VideoOutDriver& RenderContext::GetVideoOut() const {
 	return *m_video_out;
 }
 
-bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept {
+bool RenderContext::HandleStep() noexcept {
+	return m_buffer_cache.EndPreciseAccess();
+}
+
+bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr,
+                                void* native_context) noexcept {
 	// The host reports the faulting byte, not the instruction's access width. Both caches
 	// resolve its page; guessing a width can cross the end of a valid guest mapping.
 	constexpr uint64_t fault_size = 1;
@@ -70,12 +412,46 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	if (WaitWriteBacks(fault_vaddr, fault_size)) {
 		return true;
 	}
+	// KYTY_PRECISE_FAULTS=1: an access to bytes the GPU did not write runs with its page open
+	// for one instruction, rather than waiting on the GPU for the page's other bytes.
+	if (native_context != nullptr && access != PageFaultAccess::Execute &&
+	    !GuestGpu::IsGpuThread() && BufferCache::PreciseFaultsEnabled()) {
+		const bool is_write = access == PageFaultAccess::Write;
+		if (is_write) {
+			m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
+			m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
+		}
+		uint32_t store_width = 0;
+		bool     write_only  = false;
+		if (is_write &&
+		    !(Loader::X64InstructionEmulator::DecodeStore(native_context, store_width, write_only) &&
+		      write_only)) {
+			store_width = 0;
+		}
+		if (m_buffer_cache.BeginPreciseAccess(fault_vaddr, is_write, store_width)) {
+			if (Common::HostException::RequestSingleStep(native_context)) {
+				return true;
+			}
+			(void)m_buffer_cache.EndPreciseAccess();
+		}
+	}
 	if (access == PageFaultAccess::Write) {
+		WatchAddressLog("cpu-write-fault", fault_vaddr, fault_size, 0);
 		m_buffer_cache.InvalidateMemory(fault_vaddr, fault_size);
 		m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
 		m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
 	} else {
-		m_buffer_cache.ReadMemory(fault_vaddr, fault_size);
+		static const bool async_readbacks = [] {
+			const char* text  = std::getenv("KYTY_ASYNC_READBACKS");
+			const char* relax = std::getenv("KYTY_RELAXED_SYNC");
+			return (text != nullptr && *text != '\0' && *text != '0') ||
+			       (relax != nullptr && *relax != '\0' && *relax != '0');
+		}();
+		if (async_readbacks && !GuestGpu::IsGpuThread()) {
+			m_buffer_cache.ReadMemoryAsync(fault_vaddr, fault_size);
+		} else {
+			m_buffer_cache.ReadMemory(fault_vaddr, fault_size, false, "fault");
+		}
 	}
 	return true;
 }
@@ -95,12 +471,29 @@ bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
 	return true;
 }
 
+namespace {
+bool BdaPrebackEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_BDA_PREBACK");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+} // namespace
+
 bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	// Host I/O into the range, even one running past its mapping, would fail on its inaccessible
 	// pages, and a later write-back would overwrite it.
 	(void)WaitWriteBacks(vaddr, size);
 	if (!IsMapped(vaddr, size)) {
 		return false;
+	}
+	WatchAddressLog("host-write", vaddr, size, 0);
+	if (BdaPrebackEnabled()) {
+		const auto begin = Common::AlignDown(vaddr, BufferCache::CACHING_PAGESIZE);
+		const auto end   = Common::AlignUp(vaddr + size, BufferCache::CACHING_PAGESIZE);
+		std::lock_guard lock(m_preback_mutex);
+		m_preback.Add(begin, end - begin);
 	}
 	m_buffer_cache.InvalidateMemory(vaddr, size);
 	m_texture_cache.InvalidateMemory(vaddr, size);
@@ -116,10 +509,28 @@ bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {
 	return m_mapped_ranges.Contains(vaddr, size);
 }
 
+bool RenderContext::IsAnyMapped(uint64_t vaddr, uint64_t size) const noexcept {
+	if (!GuestRange {vaddr, size}.Valid()) {
+		return false;
+	}
+	std::shared_lock lock(m_mapped_ranges_mutex);
+	return m_mapped_ranges.Intersects(vaddr, size);
+}
+
 void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
-	std::lock_guard lock(m_mapped_ranges_mutex);
-	m_mapped_ranges.Add(vaddr, size);
-	m_buffer_cache.QueueBdaSync(vaddr, size);
+	WatchAddressLog("map", vaddr, size, 0);
+	{
+		std::lock_guard lock(m_mapped_ranges_mutex);
+		m_mapped_ranges.Add(vaddr, size);
+		m_buffer_cache.QueueBdaSync(vaddr, size);
+		m_buffer_cache.QueueBdaFallback(vaddr, size);
+	}
+	// PPSA31246: streamed textures map their 64 KiB pages one by one. An image cached while
+	// part of its range was unmapped holds zeros there; mapping the page changes what the
+	// GPU reads at once, so the cached copy must be uploaded again.
+	m_texture_cache.InvalidateMemory(vaddr, size);
+	m_image_heap.InvalidateMemory(vaddr, size);
+	m_image_heap.MapMemory(vaddr, size);
 }
 
 void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
@@ -128,6 +539,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
 	}
+	WatchAddressLog("unmap", vaddr, size, 0);
 	const auto unmap = [this, vaddr, size] {
 		// Check cache ownership on the GPU thread. Guest-memory callbacks can still
 		// access a range with no cached data, so they must finish before it is unmapped.
@@ -140,7 +552,13 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 			m_command_scheduler.WaitPriorityOperations(tick);
 		}
 		m_buffer_cache.InvalidateMemory(vaddr, size);
-		m_texture_cache.UnmapMemory(vaddr, size);
+		m_buffer_cache.UnmapZeroCopy(vaddr, size);
+		m_buffer_cache.ClearBdaFallback(vaddr, size);
+		if (m_texture_cache.UnmapMemory(vaddr, size)) {
+			const auto tick = m_command_scheduler.CurrentTick();
+			m_command_scheduler.Finish();
+			m_command_scheduler.WaitPriorityOperations(tick);
+		}
 		m_image_heap.UnmapMemory(vaddr, size);
 		std::lock_guard lock(m_mapped_ranges_mutex);
 		m_mapped_ranges.Subtract(vaddr, size);
@@ -164,7 +582,41 @@ void RenderContext::PrepareBda() {
 	m_fault_process_pending = true;
 }
 
+void RenderContext::PrebackBda() {
+	if (!BdaPrebackEnabled()) {
+		return;
+	}
+	const auto ranges = [this] {
+		std::lock_guard lock(m_preback_mutex);
+		return std::exchange(m_preback, {});
+	}();
+	// Shaders read runtime-addressed memory through the BDA page table; a page no buffer backs
+	// reads as zero the first time. Data the game loads from files is backed before it is used.
+	static constexpr uint64_t chunk = uint64_t {64} << 20u;
+	ranges.ForEach([this](uint64_t start, uint64_t end) {
+		for (auto at = start; at < end; at += chunk) {
+			const auto size = std::min(chunk, end - at);
+			if (!IsMapped(at, size)) {
+				continue;
+			}
+			(void)m_buffer_cache.FindBuffer(at, size);
+			m_buffer_cache.PinForBda(at, size);
+			m_preback_bytes += size;
+			m_preback_ranges++;
+		}
+	});
+	if ((++m_preback_tick % 300u) == 0u && m_preback_ranges != m_preback_logged) {
+		m_preback_logged = m_preback_ranges;
+		LOGF("BdaPreback: %" PRIu64 " ranges, %" PRIu64 " MiB backed so far\n", m_preback_ranges,
+		     m_preback_bytes >> 20u);
+	}
+}
+
 void RenderContext::RunGarbageCollector() {
+	ReportNanTrace();
+	ReportPixelProbe();
+	ReportExportWatch();
+	PrebackBda();
 	if (m_fault_process_pending) {
 		m_fault_process_pending = false;
 		m_buffer_cache.ProcessFaultBuffer();

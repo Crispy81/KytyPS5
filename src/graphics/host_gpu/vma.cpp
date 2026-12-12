@@ -20,7 +20,13 @@
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cinttypes>
+#include <cstdlib>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -146,35 +152,165 @@ uint64_t GraphicContext::GetTotalMemoryBudget() const {
 	return std::max(local, available > system_reserve ? available - system_reserve : uint64_t {0});
 }
 
-bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image) {
+namespace {
+
+// KYTY_IMAGE_POOL=1: deleted images wait a while for a new image with the same creation
+// parameters, which takes them over instead of allocating device memory again. Streamed textures
+// come and go with the same shapes, and each fresh allocation can cost a driver call.
+bool ImagePoolEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_IMAGE_POOL");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+
+struct PooledImage {
+	vk::Image                             image;
+	VmaAllocation                         allocation = nullptr;
+	uint64_t                              size       = 0;
+	std::chrono::steady_clock::time_point freed;
+};
+
+struct ImagePool {
+	std::mutex                                          mutex;
+	std::unordered_map<std::string, std::vector<PooledImage>> images;
+	uint64_t                                            bytes = 0;
+	uint64_t                                            hits  = 0;
+	uint64_t                                            misses = 0;
+	std::chrono::steady_clock::time_point               reported = std::chrono::steady_clock::now();
+};
+
+ImagePool& GetImagePool() {
+	static ImagePool pool;
+	return pool;
+}
+
+constexpr uint64_t ImagePoolLimit = uint64_t {1024} * 1024 * 1024;
+
+// The creation parameters an image can be reused for, or empty when they can't be compared.
+std::string ImagePoolKey(const vk::ImageCreateInfo& info) {
+	std::vector<vk::Format> view_formats;
+	if (info.pNext != nullptr) {
+		const auto* list = static_cast<const vk::ImageFormatListCreateInfo*>(info.pNext);
+		if (list->sType != vk::StructureType::eImageFormatListCreateInfo || list->pNext != nullptr) {
+			return {};
+		}
+		view_formats.assign(list->pViewFormats, list->pViewFormats + list->viewFormatCount);
+	}
+	if (info.sharingMode != vk::SharingMode::eExclusive) {
+		return {};
+	}
+	const uint64_t fields[] = {static_cast<uint64_t>(static_cast<VkImageCreateFlags>(info.flags)),
+	                           static_cast<uint64_t>(info.imageType),
+	                           static_cast<uint64_t>(info.format),
+	                           info.extent.width,
+	                           info.extent.height,
+	                           info.extent.depth,
+	                           info.mipLevels,
+	                           info.arrayLayers,
+	                           static_cast<uint64_t>(info.samples),
+	                           static_cast<uint64_t>(info.tiling),
+	                           static_cast<uint64_t>(static_cast<VkImageUsageFlags>(info.usage))};
+	std::string key(reinterpret_cast<const char*>(fields), sizeof(fields));
+	key.append(reinterpret_cast<const char*>(view_formats.data()),
+	           view_formats.size() * sizeof(vk::Format));
+	return key;
+}
+
+// Frees pooled images older than `age`, or all of them. Call with the pool locked.
+void TrimImagePool(VmaAllocator allocator, ImagePool& pool, std::chrono::seconds age, bool all) {
+	const auto now = std::chrono::steady_clock::now();
+	for (auto it = pool.images.begin(); it != pool.images.end();) {
+		auto& list = it->second;
+		std::erase_if(list, [&](const PooledImage& entry) {
+			if (!all && now - entry.freed < age) {
+				return false;
+			}
+			vmaDestroyImage(allocator, entry.image, entry.allocation);
+			pool.bytes -= entry.size;
+			return true;
+		});
+		it = list.empty() ? pool.images.erase(it) : std::next(it);
+	}
+}
+
+} // namespace
+
+bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image,
+                                 bool reusable) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
+
+	const auto fill = [&] {
+		image.format     = image_info.format;
+		image.image_type = image_info.imageType;
+		image.extent     = image_info.extent;
+		image.layers     = image_info.arrayLayers;
+		image.mip_levels = image_info.mipLevels;
+		image.samples    = static_cast<uint32_t>(image_info.samples);
+		image.usage      = image_info.usage;
+		image.flags      = image_info.flags;
+		// A reused image keeps its old texels: UNDEFINED drops only the layout, not the bytes.
+		image.state      = {.layout = image_info.initialLayout};
+		image.subresource_states.clear();
+	};
+
+	// Only images whose every texel is written first are pooled (both ways): a new allocation
+	// reads as zeros, a reused one as another image's leftovers. Render targets and depth that
+	// started from that memory showed the old image's pixels, and the culling built on them made
+	// objects vanish for a frame.
+	const auto key = ImagePoolEnabled() && reusable ? ImagePoolKey(image_info) : std::string {};
+	if (!key.empty()) {
+		auto&            pool = GetImagePool();
+		std::scoped_lock lock(pool.mutex);
+		if (const auto it = pool.images.find(key); it != pool.images.end()) {
+			auto entry = it->second.back();
+			it->second.pop_back();
+			if (it->second.empty()) {
+				pool.images.erase(it);
+			}
+			pool.bytes -= entry.size;
+			pool.hits++;
+			image.image      = entry.image;
+			image.allocation = entry.allocation;
+			fill();
+			return true;
+		}
+		pool.misses++;
+	}
 
 	VmaAllocationCreateInfo alloc_info {};
 	alloc_info.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
 	alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 
 	vk::Image::CType native_image = VK_NULL_HANDLE;
-	const auto        result       = static_cast<vk::Result>(
+	auto              result       = static_cast<vk::Result>(
 	    vmaCreateImage(allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
 	                   &alloc_info, &native_image, &image.allocation, nullptr));
+	if (result != vk::Result::eSuccess && ImagePoolEnabled()) {
+		// Pooled images hold memory the budget may need.
+		auto&            pool = GetImagePool();
+		std::scoped_lock lock(pool.mutex);
+		if (pool.bytes != 0) {
+			TrimImagePool(allocator, pool, std::chrono::seconds(0), true);
+			native_image = VK_NULL_HANDLE;
+			result       = static_cast<vk::Result>(vmaCreateImage(
+                allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
+                &alloc_info, &native_image, &image.allocation, nullptr));
+		}
+	}
 	image.image = native_image;
 	if (result != vk::Result::eSuccess) {
 		LogMemoryBudget();
 		return false;
 	}
+	if (!key.empty()) {
+		std::scoped_lock lock(GetImagePool().mutex);
+		m_pool_keys[image.allocation] = key;
+	}
 
-	image.format     = image_info.format;
-	image.image_type = image_info.imageType;
-	image.extent     = image_info.extent;
-	image.layers     = image_info.arrayLayers;
-	image.mip_levels = image_info.mipLevels;
-	image.samples    = static_cast<uint32_t>(image_info.samples);
-	image.usage      = image_info.usage;
-	image.flags      = image_info.flags;
-	image.state      = {.layout = image_info.initialLayout};
-	image.subresource_states.clear();
-
+	fill();
 	return true;
 }
 
@@ -182,6 +318,46 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image == nullptr || image.allocation == nullptr);
 
+	if (ImagePoolEnabled()) {
+		auto&            pool = GetImagePool();
+		std::scoped_lock lock(pool.mutex);
+		const auto       key_it = m_pool_keys.find(image.allocation);
+		if (key_it != m_pool_keys.end()) {
+			VmaAllocationInfo info {};
+			vmaGetAllocationInfo(allocator, image.allocation, &info);
+			pool.images[key_it->second].push_back(
+			    {image.image, image.allocation, info.size, std::chrono::steady_clock::now()});
+			pool.bytes += info.size;
+			m_pool_keys.erase(key_it);
+			TrimImagePool(allocator, pool, std::chrono::seconds(10), false);
+			while (pool.bytes > ImagePoolLimit && !pool.images.empty()) {
+				// Over the limit: free the oldest entry.
+				auto oldest = pool.images.begin();
+				for (auto it = pool.images.begin(); it != pool.images.end(); ++it) {
+					if (it->second.front().freed < oldest->second.front().freed) {
+						oldest = it;
+					}
+				}
+				const auto entry = oldest->second.front();
+				oldest->second.erase(oldest->second.begin());
+				if (oldest->second.empty()) {
+					pool.images.erase(oldest);
+				}
+				vmaDestroyImage(allocator, entry.image, entry.allocation);
+				pool.bytes -= entry.size;
+			}
+			const auto now = std::chrono::steady_clock::now();
+			if (now - pool.reported > std::chrono::seconds(10)) {
+				pool.reported = now;
+				LOGF("ImagePool: %" PRIu64 " reused, %" PRIu64 " allocated, %" PRIu64
+				     " MiB pooled\n",
+				     pool.hits, pool.misses, pool.bytes >> 20u);
+			}
+			image.image      = nullptr;
+			image.allocation = nullptr;
+			return;
+		}
+	}
 	vmaDestroyImage(allocator, image.image, image.allocation);
 	image.image      = nullptr;
 	image.allocation = nullptr;

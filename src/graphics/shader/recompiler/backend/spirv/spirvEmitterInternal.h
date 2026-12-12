@@ -113,6 +113,8 @@ struct EmitterState {
 
 	uint32_t                                         lane_count              = 1;
 	uint32_t                                         lane_half               = 0;
+	// A compute workgroup that ends mid-wave runs this many host invocations (0: as declared).
+	uint32_t                                         padded_threads          = 0;
 	std::array<BufferDefinition, 4>                  storage_buffers {};
 	std::vector<uint32_t>                           memory_byte_offsets;
 	std::vector<uint32_t>                           memory_byte_sizes;
@@ -144,6 +146,26 @@ struct EmitterState {
 	uint32_t                   sampler_pointer_type                  = 0;
 	uint32_t                   main_func                             = 0;
 	uint32_t                   mesh_guest_func                       = 0;
+	// NaN trace (diagnostics): per-lane first origin index and its operand/result bits.
+	bool                                          nan_trace          = false;
+	uint64_t                                      nan_trace_address  = 0;
+	uint32_t                                      nan_trace_capacity = 0;
+	uint32_t                                      nan_first_variable = 0;
+	uint32_t                                      nan_last_variable  = 0;
+	uint32_t                                      inf_last_variable  = 0;
+	uint32_t                                      big_last_variable  = 0;
+	std::array<uint32_t, 4>                       nan_sample_variables {};
+	std::unordered_map<const IR::Inst*, uint32_t> nan_trace_index;
+	// Pixel probe (diagnostics): whether this invocation is the probed pixel, and its hit number.
+	bool                                          pixel_probe         = false;
+	uint64_t                                      pixel_probe_address = 0;
+	uint32_t                                      probe_hit_variable  = 0;
+	uint32_t                                      probe_id_variable   = 0;
+	std::unordered_map<const IR::Inst*, uint32_t> probe_index;
+	std::vector<std::pair<uint32_t, uint32_t>>    probe_pending;
+	uint32_t                                      probe_blocks = 0;
+	bool                                          probe_writer_logged = false;
+	bool                                          probe_coord_set     = false;
 	uint32_t                   mesh_allocation                       = 0;
 	std::array<uint32_t, 2>    mesh_primitive_data                   {};
 	uint32_t                   mesh_primitive_id                     = 0;
@@ -167,6 +189,7 @@ struct EmitterState {
 	uint32_t                   depth_variable                        = 0;
 	uint32_t                   object_primitive_id_variable          = 0;
 	uint32_t                   sample_mask_variable                  = 0;
+	uint32_t                   stencil_ref_variable                  = 0;
 	std::vector<InputBinding>  inputs;
 	std::vector<OutputBinding> outputs;
 	std::vector<uint32_t>      interface_variables;
@@ -209,6 +232,17 @@ inline void EmitLabel(EmitterState& state, uint32_t label) {
 
 uint32_t TypeId(EmitterState& state, IR::Type type);
 
+// The guest GPU never fuses a multiply and a following add. Letting the host compiler do it
+// makes the same position math round differently in two shaders, so a depth pre-pass and a
+// later GEQUAL/EQUAL pass disagree. KYTY_SPIRV_FP_CONTRACT=1 allows the fusing again.
+inline bool SpirvExactFloat() {
+	static const bool exact = [] {
+		const char* text = std::getenv("KYTY_SPIRV_FP_CONTRACT");
+		return text == nullptr || text[0] != '1';
+	}();
+	return exact;
+}
+
 // Shared instruction construction; typed aliases add no forwarding functions.
 template <spv::Op opcode, IR::Type type, typename... Args>
 uint32_t EmitNative(EmitterState& state, Args... args) {
@@ -217,6 +251,12 @@ uint32_t EmitNative(EmitterState& state, Args... args) {
 	if constexpr (type == IR::Type::F64 &&
 	              (opcode == spv::OpFMul || opcode == spv::OpFDiv || opcode == spv::OpExtInst)) {
 		state.builder.AddAnnotation(spv::OpDecorate, result, spv::DecorationNoContraction);
+	} else if constexpr ((type == IR::Type::F32 || type == IR::Type::F16) &&
+	                     (opcode == spv::OpFMul || opcode == spv::OpFAdd ||
+	                      opcode == spv::OpFSub)) {
+		if (SpirvExactFloat()) {
+			state.builder.AddAnnotation(spv::OpDecorate, result, spv::DecorationNoContraction);
+		}
 	}
 	return result;
 }
@@ -253,6 +293,31 @@ inline uint32_t Select(EmitterState& state, uint32_t type, uint32_t condition, u
 	state.builder.AddFunction(spv::OpSelect, type, result, condition, true_value, false_value);
 	return result;
 }
+
+struct ValueEmitContext;
+// NaN trace (diagnostics). Selected: the shader is a trace target (it needs device addresses).
+[[nodiscard]] bool NanTraceSelected(const EmitterState& state);
+void               DefineNanTrace(EmitterState& state);
+void               EmitNanTraceBegin(EmitterState& state);
+// Branch-free, so it is valid anywhere: reports each lane's first NaN-creating instruction.
+void               EmitNanTraceReport(EmitterState& state);
+// Branch-free: counts a NaN in an exported colour against the lane's origins.
+[[nodiscard]] bool ExportWatchSelected(const EmitterState& state);
+void               EmitExportWatch(EmitterState& state, uint32_t value, uint32_t target);
+void               EmitNanTraceExport(EmitterState& state, uint32_t half, uint32_t value,
+                                      uint32_t target);
+// Records whether this float instruction created a NaN.
+void               EmitNanTrace(ValueEmitContext& ctx, const IR::Inst& inst);
+[[nodiscard]] bool PixelProbeSelected(const EmitterState& state);
+void               EmitPixelProbeComputeCoord(EmitterState& state, uint32_t x, uint32_t y);
+[[nodiscard]] bool PixelWritersMode();
+// Records an image heap slot read at the probed pixel (KYTY_PIXEL_HEAP=<shader hash>).
+void               EmitPixelProbeHeapSlot(EmitterState& state, uint32_t index, uint32_t entry);
+void               EmitPixelProbeExport(EmitterState& state, uint32_t value, bool f32x4, uint32_t target);
+void               EmitPixelProbeAtomic(EmitterState& state, uint32_t index, uint32_t value,
+                                        uint32_t in_bounds);
+void               EmitPixelProbe(ValueEmitContext& ctx, const IR::Inst& inst);
+void               EmitPixelProbeFlush(EmitterState& state, bool drop);
 
 struct ValueEmitContext {
 	explicit ValueEmitContext(EmitterState& state_): state(state_) {}

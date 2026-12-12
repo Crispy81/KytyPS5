@@ -695,6 +695,51 @@ void TestPushConsumesPcm() {
 	AudioOut2::AudioOut2ContextDestroy(context);
 }
 
+// PS5: an advance latches each channel port's PCM for the grain it reserves. Resident Evil
+// Requiem (PPSA31246) sets the next grain's PCM before it pushes; the push plays the latched
+// grain and the next advance latches the new PCM, so no grain is lost. PCM set between an
+// advance and its push still plays with that push.
+void TestAdvanceLatchesPcm() {
+	const auto         context = CreateContext();
+	const auto         port    = CreatePort(context, MakeParam());
+	std::vector<float> scratch(512 * 2);
+	const auto         bytes = scratch.size() * sizeof(float);
+	const auto         set   = [&](float value) {
+        std::fill(scratch.begin(), scratch.end(), value);
+        SetPcm(port, scratch.data());
+	};
+	const auto pushed = [&](const char* message) {
+		const auto output = OutputPcm();
+		Check(output.size() == 1, message);
+		float sample = 0.0f;
+		std::memcpy(&sample, output[0].data(), sizeof(sample));
+		CaptureOutputPcm(bytes);
+		return sample;
+	};
+
+	CaptureOutputPcm(bytes);
+	set(0.25f);
+	Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "first advance failed");
+	set(0.5f);
+	Check(AudioOut2::AudioOut2ContextPush(context, 1) == OK, "first push failed");
+	Check(pushed("first push output count") == 0.25f,
+	      "PCM set after an advance replaced the grain the advance latched");
+
+	Check(AdvanceAndPush(context, 1) == OK, "second push failed");
+	Check(pushed("second push output count") == 0.5f,
+	      "the next advance did not latch the PCM set before it");
+
+	Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "third advance failed");
+	set(-0.5f);
+	Check(AudioOut2::AudioOut2ContextPush(context, 1) == OK, "third push failed");
+	Check(pushed("third push output count") == -0.5f,
+	      "PCM set between an advance and its push did not play");
+
+	CaptureOutputPcm(0);
+	AudioOut2::AudioOut2PortDestroy(port);
+	AudioOut2::AudioOut2ContextDestroy(context);
+}
+
 void TestQueueDrainsAtExactGrainRate() {
 	// Reserved grains wait for their push, which commits them all. Three 512-sample grains then
 	// play in exactly 32000 us.
@@ -1371,6 +1416,7 @@ int main() {
 	TestAsynchronousDevicePushKeepsQueueBounded();
 	TestHandleWithoutPcmDoesNotBypassQueue();
 	TestPushConsumesPcm();
+	TestAdvanceLatchesPcm();
 	TestQueueDrainsAtExactGrainRate();
 	TestQueueLevelResults();
 	TestPcmCopiedBeforeScratchBufferReuse();

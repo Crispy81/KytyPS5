@@ -98,6 +98,7 @@ struct ConfigOptions {
 	bool                   gpu_assisted_validation_enabled = false;
 	bool                   renderdoc_enabled           = false;
 	bool                   readback_linear_images      = false;
+	bool                   track_array_layer_writes    = false;
 	bool                   readback_tiled_images       = false;
 	bool                   readback_storage_images     = false;
 	bool                   sync_raw_image_buffers      = false;
@@ -181,6 +182,12 @@ bool GpuAssistedValidationEnabled();
 
 bool RenderDocEnabled();
 bool ReadbackLinearImagesEnabled();
+// Per-title defaults: turns linear image readback on for this run (see emulator.cpp).
+void ForceReadbackLinearImages();
+// Per-title defaults: a CPU write into a GPU-written texture array also uploads every other layer
+// whose guest bytes changed while the image was untracked (see emulator.cpp).
+bool TrackArrayLayerWritesEnabled();
+void ForceTrackArrayLayerWrites();
 bool ReadbackTiledImagesEnabled();
 bool ReadbackStorageImagesEnabled();
 bool SyncRawImageBuffersEnabled();

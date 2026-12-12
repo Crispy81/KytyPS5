@@ -5,7 +5,7 @@
 
 namespace Common::HostException {
 
-enum class ExceptionType { Unknown, AccessViolation, IllegalInstruction };
+enum class ExceptionType { Unknown, AccessViolation, IllegalInstruction, SingleStep };
 
 enum class AccessViolationType { Unknown, Read, Write, Execute };
 
@@ -38,6 +38,15 @@ struct ExceptionInfo {
 using Handler = bool (*)(const ExceptionInfo&);
 
 bool InstallHandler(Handler handler);
+
+// Arms a single-step trap: the retried instruction completes, then the handler sees a SingleStep
+// exception on the same thread. Only valid on a handler's native_context. Returns false where
+// unsupported.
+bool RequestSingleStep(void* native_context);
+
+// The calling thread's faults skip the emulator's handler (a profiler thread that guards its own
+// reads must never trigger guest-memory handling).
+void BypassHandlerOnThisThread();
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 bool InitializeThreadSignalStack();

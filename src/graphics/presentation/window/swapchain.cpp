@@ -16,6 +16,7 @@
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/videoOut.h"
+#include "graphics/presentation/videoRecorder.h"
 #include "graphics/presentation/window/windowInternal.h"
 
 #include <algorithm>
@@ -243,7 +244,8 @@ public:
 	[[nodiscard]] Status AcquireNextImage(CommandScheduler& scheduler);
 	[[nodiscard]] bool   PrepareSystemOverlay();
 	void     RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
-	                               const Presenter::Layer& overlay, bool draw_system_overlay);
+	                               const Presenter::Layer& overlay, bool draw_system_overlay,
+	                               bool draw_record_border = false);
 	uint64_t Submit(CommandScheduler& scheduler);
 	[[nodiscard]] Status Present();
 
@@ -263,6 +265,7 @@ private:
 	void Destroy();
 	void DrawLayer(vk::CommandBuffer command, const Presenter::Layer& layer,
 	               const vk::Rect2D& rect);
+	void DrawRecordBorder(vk::CommandBuffer command);
 
 	WindowContext&   m_window;
 	vk::SwapchainKHR m_handle = nullptr;
@@ -330,6 +333,10 @@ struct Presenter::Impl {
 	Swapchain             swapchain;
 	CommandScheduler      present_scheduler;
 	FramePool             frames;
+	// After the frames and scheduler it waits on, so it is destroyed first.
+	FrameRecorder         recorder {window.graphic_ctx, present_scheduler};
+	// A new main-bus frame that the video recording has not seen yet.
+	bool                  record_main = false;
 	Common::Mutex         present_mutex;
 	std::array<Layer, 2>  layers {};
 	std::atomic<uint64_t> presented_overlay_revision {0};
@@ -753,14 +760,59 @@ void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& lay
 	command.endRendering();
 }
 
+// A blue frame around the window while a video is recorded (only on screen, not in the video).
+void Swapchain::DrawRecordBorder(vk::CommandBuffer command) {
+	vk::RenderingAttachmentInfo attachment {};
+	attachment.imageView   = m_image_views[m_image_index];
+	attachment.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
+	attachment.loadOp      = vk::AttachmentLoadOp::eLoad;
+	attachment.storeOp     = vk::AttachmentStoreOp::eStore;
+	vk::RenderingInfo rendering {};
+	rendering.renderArea.extent    = m_extent;
+	rendering.layerCount           = 1;
+	rendering.colorAttachmentCount = 1;
+	rendering.pColorAttachments    = &attachment;
+	command.beginRendering(&rendering);
+	const uint32_t w = m_extent.width;
+	const uint32_t h = m_extent.height;
+	const uint32_t t = std::min({std::max(4u, h / 216u), w / 2u, h / 2u});
+	vk::ClearAttachment clear {};
+	clear.aspectMask      = vk::ImageAspectFlagBits::eColor;
+	clear.colorAttachment = 0;
+	clear.clearValue.color.float32[0] = 0.05f;
+	clear.clearValue.color.float32[1] = 0.35f;
+	clear.clearValue.color.float32[2] = 1.0f;
+	clear.clearValue.color.float32[3] = 1.0f;
+	const auto rect = [](int32_t x, int32_t y, uint32_t rw, uint32_t rh) {
+		vk::ClearRect r {};
+		r.rect.offset     = vk::Offset2D {x, y};
+		r.rect.extent     = vk::Extent2D {rw, rh};
+		r.baseArrayLayer = 0;
+		r.layerCount     = 1;
+		return r;
+	};
+	const std::array rects {
+	    rect(0, 0, w, t),
+	    rect(0, static_cast<int32_t>(h - t), w, t),
+	    rect(0, static_cast<int32_t>(t), t, h - 2u * t),
+	    rect(static_cast<int32_t>(w - t), static_cast<int32_t>(t), t, h - 2u * t),
+	};
+	if (w > 2u * t && h > 2u * t) {
+		command.clearAttachments(1, &clear, static_cast<uint32_t>(rects.size()), rects.data());
+	}
+	command.endRendering();
+}
+
 void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
-                                      const Presenter::Layer& overlay, bool draw_system_overlay) {
+                                      const Presenter::Layer& overlay, bool draw_system_overlay,
+                                      bool draw_record_border) {
 	auto       vk_command      = command.Handle();
 	const bool convert_source =
 	    source != nullptr && VideoOutSourceNeedsDraw(source->source_flags, m_hdr_active);
 	const bool blit_source     = source != nullptr && !convert_source;
 	const bool draw_overlay    = overlay.frame != nullptr;
-	const bool draw_attachment = convert_source || draw_overlay || draw_system_overlay;
+	const bool draw_attachment =
+	    convert_source || draw_overlay || draw_system_overlay || draw_record_border;
 	if (blit_source) {
 		source->Transit(vk_command, vk::ImageLayout::eTransferSrcOptimal,
 		                vk::AccessFlagBits2::eTransferRead);
@@ -879,6 +931,12 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		}
 		if (draw_system_overlay) {
 			m_system_overlay->Record(vk_command, m_image_views[m_image_index]);
+		}
+		if (draw_record_border) {
+			if (convert_source || draw_overlay || draw_system_overlay) {
+				attachment_barrier();
+			}
+			DrawRecordBorder(vk_command);
 		}
 		to_present.dstAccessMask = vk::AccessFlagBits::eMemoryRead;
 		to_present.newLayout     = vk::ImageLayout::ePresentSrcKHR;
@@ -1023,6 +1081,9 @@ void Presenter::Present(std::span<const Layer> layers) {
 			m_impl->frames.Release(previous.frame);
 		}
 		previous = layer;
+		if (layer.bus == 0) {
+			m_impl->record_main = true;
+		}
 	}
 	m_impl->Present();
 }
@@ -1054,6 +1115,7 @@ void Presenter::Impl::Present() {
 	if (hdr_changed || swapchain.NeedsResize()) {
 		RecoverSwapchain(Swapchain::Status::Recreate);
 	}
+	recorder.Update();
 	for (uint32_t attempt = 0; attempt < 2; attempt++) {
 		if (swapchain.ImageCount() == 0) {
 			return;
@@ -1074,9 +1136,18 @@ void Presenter::Impl::Present() {
 			return (overlay_visual.active || PerformanceOverlayEnabled()) &&
 			       swapchain.PrepareSystemOverlay();
 		}();
-		swapchain.RecordPresentCommands(command, layers[0].frame, layers[1],
-		                                draw_system_overlay);
+		swapchain.RecordPresentCommands(command, layers[0].frame, layers[1], draw_system_overlay,
+		                                recorder.Wanted());
+		int record_slot = -1;
+		if (record_main && recorder.Wanted() && layers[0].frame != nullptr) {
+			auto* frame = layers[0].frame;
+			frame->Transit(command.Handle(), vk::ImageLayout::eTransferSrcOptimal,
+			               vk::AccessFlagBits2::eTransferRead);
+			record_slot = recorder.Record(command.Handle(), frame->image);
+		}
+		record_main     = false;
 		const auto tick = swapchain.Submit(present_scheduler);
+		recorder.Submitted(record_slot, tick);
 		for (const auto& layer: layers) {
 			if (layer.frame != nullptr) {
 				layer.frame->present_tick = tick;

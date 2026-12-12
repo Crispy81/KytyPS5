@@ -88,6 +88,40 @@ static void MountSandboxDirs() {
 	MountOrCreateDir("_TempData/" + title_id, "/temp");
 }
 
+// Settings a title needs to render correctly, applied whatever the launcher chose, for that title
+// only. KYTY_NO_TITLE_DEFAULTS=1 turns them off (to check a title without them).
+static void ApplyTitleDefaults() {
+	if (const char* off = std::getenv("KYTY_NO_TITLE_DEFAULTS");
+	    off != nullptr && *off != '\0' && *off != '0') {
+		return;
+	}
+	std::string title_id;
+	if (!Loader::SystemContentParamSfoGetString("TITLE_ID", &title_id) || title_id.empty()) {
+		std::string content_id;
+		if (Loader::SystemContentParamSfoGetString("CONTENT_ID", &content_id) &&
+		    content_id.size() == 36 && content_id[6] == '-' && content_id[16] == '_') {
+			title_id = content_id.substr(7, 9);
+		}
+	}
+	// Dead Space (PPSA03845) reads small GPU-written linear images on the CPU (1x1 exposure
+	// targets, 16x16 cube probes) to compute its lighting probes. Without readback its CPU sees
+	// stale memory and the probes blow up into green, red or blue tints.
+	if (title_id == "PPSA03845" && !Config::ReadbackLinearImagesEnabled()) {
+		Config::ForceReadbackLinearImages();
+		Log::WriteToConsoleAndLog("Title defaults: linear image readback on for PPSA03845\n");
+	}
+	// The Callisto Protocol (PPSA03352) writes each reflection capture into its cube array on the
+	// CPU, one face after another. Only the first face's page faults before the image stops being
+	// tracked, so the other five faces kept stale bytes and the reflections glared.
+	// PPSA03351 is the US release, PPSA03352 the European one.
+	if ((title_id == "PPSA03351" || title_id == "PPSA03352") &&
+	    !Config::TrackArrayLayerWritesEnabled()) {
+		Config::ForceTrackArrayLayerWrites();
+		Log::WriteToConsoleAndLog("Title defaults: array layer write tracking on for " + title_id +
+		                          "\n");
+	}
+}
+
 static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& param_json,
                  Common::Subsystems& subsystems) {
 	EXIT_IF(!Common::Thread::IsMainThread());
@@ -99,6 +133,7 @@ static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& 
 	if (Common::File::IsFileExisting(param_json)) {
 		Loader::SystemContentLoadParamSfo(param_json);
 	}
+	ApplyTitleDefaults();
 	if (cfg.splash_enabled) {
 		Libs::Graphics::InitializeSplashScreen(param_json.parent_path());
 	}

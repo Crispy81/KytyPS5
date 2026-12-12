@@ -9,6 +9,8 @@ class QProcess;
 class MainDialogPrivate;
 class QSettings;
 class QResizeEvent;
+class QEvent;
+class QHideEvent;
 
 class Configuration;
 class MainDialog: public QDialog {
@@ -28,6 +30,8 @@ public:
 	static void ReadSettings(QSettings& s);
 
 	void resizeEvent(QResizeEvent* event) override;
+	void changeEvent(QEvent* event) override;
+	void hideEvent(QHideEvent* event) override;
 
 private:
 	MainDialogPrivate* m_p = nullptr;

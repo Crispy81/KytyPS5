@@ -18,11 +18,25 @@
 #include <bitset>
 #include <map>
 #include <mutex>
+#include <string>
 #include <type_traits>
 #include <unordered_set>
 #include <vector>
 
 namespace Libs::Graphics {
+
+// Logs every texture-cache lookup, guest upload and free, and every draw and dispatch, for whole
+// frames starting at the next frame boundary.
+void TextureCacheTraceFrames(uint32_t frames) noexcept;
+// True while the F9 trace is recording a frame.
+bool TextureCacheTraceActive() noexcept;
+// Marks the end of a traced draw or dispatch; the images it wrote are snapshotted next.
+// Returns the work's sequence number in the trace (0 when no trace runs).
+uint32_t TextureCacheTraceWork(const char* kind, uint64_t shader, uint64_t secondary);
+// Adds an image the current draw writes to its snapshot even when the texture cache was not
+// asked for it again (a depth target kept bound across draws).
+void TextureCacheTraceNoteWritten(Common::SlotId id);
+
 
 struct GraphicContext;
 class Buffer;
@@ -42,6 +56,8 @@ void Resolve(TextureCache& cache, ImageId cached, ImageId merged);
 
 class TextureCache {
 public:
+	// KYTY_PROBE_CUBE: the probed pixel's cube, every tick; files only when its blocks change.
+	void ProbeCubeSnapshot(ImageId id, uint64_t tick);
 	enum class BindingType : uint8_t { Texture, Storage, RenderTarget, DepthTarget, VideoOut };
 
 	struct ImageDesc {
@@ -87,9 +103,16 @@ public:
 	// Size of the HTile range registered at the address while its depth image still owns it;
 	// 0 when no live image does.
 	[[nodiscard]] uint64_t MetaRangeSize(uint64_t address);
+	// Whether a live depth image uses exactly this HTile range; that image becomes its owner.
+	[[nodiscard]] bool ClaimMetaRange(uint64_t address, uint64_t size);
+	// Marks cleared the array slices of a depth HTile range that a write of [address, address +
+	// size) covers exactly; false when the write is not whole slices of a known HTile range.
+	[[nodiscard]] bool ClearMetaSlices(uint64_t address, uint64_t size);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
 
-	void UnmapMemory(uint64_t address, uint64_t size);
+	// Returns true when GPU-written image data was queued for write-back: the caller must finish
+	// the GPU work and its priority operations before the range is unmapped.
+	[[nodiscard]] bool UnmapMemory(uint64_t address, uint64_t size);
 	void ProcessDownloadImages();
 	// With storage readback, a GL2 writeback makes GPU-written images visible to the CPU; returns
 	// whether a download was recorded.
@@ -104,7 +127,12 @@ private:
 		std::bitset<8192> clear_mask;
 		// The depth image that last acquired this HTile range.
 		ImageId owner;
+		// Every live depth image whose HTile is this range. Shots alias one HTile range with
+		// several depth images; freeing one must not drop the clear state of the others.
+		std::vector<ImageId> users;
 	};
+
+	void ReleaseMeta(ImageId id, uint64_t address);
 
 	struct OverlapResult {
 		ImageId image;
@@ -214,6 +242,8 @@ private:
 	}
 
 	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info);
+	// Diagnostics: the request behind the next image this thread creates.
+	static void NoteImageOrigin(const char* kind, const uint32_t* words, uint32_t count) noexcept;
 	void                      RegisterImage(ImageId id);
 	void                      UnregisterImage(ImageId id);
 	void                      DeleteImage(ImageId id);
@@ -240,6 +270,8 @@ private:
 	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	                                                uint32_t metadata_base_layer);
 	void                        InitializeImage(ImageId id);
+	// Uploads only the layers CPU writes reached, keeping GPU-written layers.
+	[[nodiscard]] bool          UploadCpuDirtyLayers(ImageId id);
 	[[nodiscard]] bool          CanDownload(const Image& image) const;
 	void UploadImage(Image& image, Buffer& source, uint64_t source_offset);
 	void DownloadImage(Image& image, Buffer& destination, uint64_t destination_offset,
@@ -265,6 +297,13 @@ private:
 	void ValidateImageDesc(const ImageDesc& desc) const;
 
 	[[nodiscard]] bool DownloadImageMemory(ImageId id);
+	// F9 trace: reads back the colour images written this frame and logs their statistics.
+	void TraceImageStatistics(uint64_t frame);
+	bool TraceSnapshotImage(ImageId id, uint64_t frame, const std::string& label, bool per_work);
+	// KYTY_CAPTURE_MIPS=1: every level of each colour cube, as its texels or blocks are held.
+	bool TraceSnapshotBlockMips(ImageId id, uint64_t frame, const std::string& label,
+	                            bool changed_only = false);
+	void TraceTakeSnapshots();
 	[[nodiscard]] bool DownloadQueuedImages();
 
 	GraphicContext&                                   m_graphics;
@@ -282,12 +321,22 @@ private:
 	std::mutex                                        m_write_back_mutex;
 	std::vector<WriteBack>                            m_write_backs;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
+	// Every HTile range a depth target has used, kept while no depth image holds it (a game
+	// can hold the surface as a storage image between its depth passes).
+	struct HtileLayout {
+		uint64_t size       = 0;
+		uint64_t slice_size = 0;
+		// Slices cleared while no depth image used the range; the next one to take it gets them.
+		std::bitset<8192> pending_clears;
+	};
+	std::map<uint64_t, HtileLayout>                   m_htile_layouts;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t                                          m_trigger_gc_memory  = 0;
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;
 	uint64_t m_critical_gc_memory      = 3ull * 1024 * 1024 * 1024;
 	uint64_t m_gc_tick                 = 0;
 	bool     m_readback_linear_images  = false;
+	bool     m_track_layer_writes      = false;
 	bool     m_readback_tiled_images   = false;
 	bool     m_readback_storage_images = false;
 

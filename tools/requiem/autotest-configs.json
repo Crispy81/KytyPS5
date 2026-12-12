@@ -1,0 +1,25 @@
+{
+	"timing": {
+		"menu_start_seconds": 20,
+		"menu_tap_interval_seconds": 3,
+		"menu_end_seconds": 75,
+		"settle_until_seconds": 120,
+		"measure_seconds": 60
+	},
+	"configs": [
+		{
+			"name": "walk-base",
+			"env": { "KYTY_OVERLAY_HIDDEN": "1" },
+			"backup_saves": true,
+			"walk": true,
+			"measure_seconds": 60
+		},
+		{
+			"name": "walk-fallback",
+			"env": { "KYTY_OVERLAY_HIDDEN": "1", "KYTY_BDA_FALLBACK": "1" },
+			"backup_saves": true,
+			"walk": true,
+			"measure_seconds": 60
+		}
+	]
+}

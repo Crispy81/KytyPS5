@@ -80,8 +80,12 @@ struct PageManager::Impl {
 	struct PageState {
 		uint8_t write_watchers  = 0;
 		uint8_t access_watchers = 0;
+		uint8_t open            = 0;
 
 		[[nodiscard]] Common::VirtualMemory::Mode Perms() const noexcept {
+			if (open != 0) {
+				return Common::VirtualMemory::Mode::ReadWrite;
+			}
 			if (access_watchers != 0) {
 				return Common::VirtualMemory::Mode::NoAccess;
 			}
@@ -125,7 +129,7 @@ struct PageManager::Impl {
 			}
 		}
 	};
-	static_assert(sizeof(PageState) == 2);
+	static_assert(sizeof(PageState) == 3);
 
 	struct Region {
 		std::atomic_flag                    lock = ATOMIC_FLAG_INIT;
@@ -301,6 +305,43 @@ void PageManager::UpdatePageWatchersForRegion(uint64_t base_addr, RegionBits& ma
 		Fatal("untracking unknown region 0x%016" PRIx64, base_addr);
 	}
 	m_impl->UpdateRegionWatchers<track, is_read, true>(*region, base_addr, first, last, &mask);
+}
+
+bool PageManager::OpenPage(uint64_t page_addr) {
+	ValidateRange(page_addr, PAGE_SIZE);
+	auto* region = m_impl->FindRegion(page_addr);
+	if (region == nullptr) {
+		return false;
+	}
+	const auto index = static_cast<size_t>((page_addr % REGION_SIZE) / PAGE_SIZE);
+	SpinGuard  lock(region->lock);
+	auto&      page = region->pages[index];
+	if (page.open == UINT8_MAX) {
+		return false;
+	}
+	const auto old_perms = page.Perms();
+	page.open++;
+	if (old_perms != Common::VirtualMemory::Mode::ReadWrite) {
+		m_impl->Protect(page_addr, PAGE_SIZE, Common::VirtualMemory::Mode::ReadWrite);
+	}
+	return true;
+}
+
+void PageManager::ClosePage(uint64_t page_addr) {
+	auto* region = m_impl->FindRegion(page_addr);
+	if (region == nullptr) {
+		Fatal("closing unknown page 0x%016" PRIx64, page_addr);
+	}
+	const auto index = static_cast<size_t>((page_addr % REGION_SIZE) / PAGE_SIZE);
+	SpinGuard  lock(region->lock);
+	auto&      page = region->pages[index];
+	if (page.open == 0) {
+		Fatal("closing a page that is not open 0x%016" PRIx64, page_addr);
+	}
+	page.open--;
+	if (const auto perms = page.Perms(); perms != Common::VirtualMemory::Mode::ReadWrite) {
+		m_impl->Protect(page_addr, PAGE_SIZE, perms);
+	}
 }
 
 template void PageManager::UpdatePageWatchersForRegion<true, true>(uint64_t, RegionBits&);

@@ -1,3 +1,9 @@
+#include <atomic>
+#include <bit>
+#include <string>
+#include <cstdlib>
+#include "graphics/host_gpu/renderer/guestSync.h"
+#include "common/hostProfile.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
@@ -17,6 +23,9 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/cache/specGuard.h"
+#include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/cache/traceCapture.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
@@ -37,6 +46,7 @@
 #include <span>
 #include <unordered_map>
 #include <vector>
+#include "graphics/host_gpu/renderer/debugBarrier.h"
 
 namespace Libs::Graphics {
 static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::DescriptorValue> sources,
@@ -80,11 +90,19 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 				// metadata clear; consuming any other drops the dispatch's real writes (a work
 				// queue that is then never reset hangs the GPU, a larger buffer is never filled).
 				const auto base      = descriptor.Base48();
-				const auto meta_size = cache.MetaRangeSize(base);
-				if (meta_size != 0 && descriptor.GetSize() == meta_size && cache.ClearMeta(base)) {
+				const auto meta_size = descriptor.GetSize();
+				if (cache.ClaimMetaRange(base, meta_size) && cache.ClearMeta(base)) {
 					m_context.GetCommandScheduler().TraceGpuWork("meta-clear", program.shader_hash, 0,
 					                                             base, meta_size, 0);
 					return true;
+				}
+				// Requiem clears single slices of its shadow atlas by writing their part of
+				// the HTile. The dispatch still runs; the next draw to a cleared slice loads the
+				// clear value instead of stale depth from earlier frames.
+				if (!resource.read && cache.ClearMetaSlices(base, meta_size)) {
+					m_context.GetCommandScheduler().TraceGpuWork("meta-clear-slices",
+					                                             program.shader_hash, 0, base,
+					                                             meta_size, 0);
 				}
 			}
 		}
@@ -242,6 +260,259 @@ static void CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stag
 	for (const auto [low, high]: info.user_address_bases) back(user[low], user[high]);
 }
 
+// KYTY_PROBE_CS=<hex hash>: before each dispatch of that shader, read the guest memory its
+// scalar loads fetch (paths specific to Resident Evil Requiem's ambient probe shader) and log
+// them when any holds a NaN, to see whether the NaN is already in memory at submission.
+// KYTY_PROBE_PATHS=<hex hash>|<A>+<B>:<N>[,...]: before each dispatch of that shader, read the
+// 64-bit pointer at (user SGPR pair s0:s1) + A, then N dwords at pointer + B, and log them with
+// their GPU-written state (first 16 dispatches, then those holding NaN or infinity).
+static void ProbePaths(RenderContext& context, const HW::UserSgprInfo& sgpr, uint64_t hash) {
+	struct Path {
+		uint64_t table_offset = 0;
+		uint64_t offset       = 0;
+		uint32_t count        = 0;
+	};
+	static uint64_t           target = 0;
+	static std::vector<Path>  paths;
+	static const bool parsed = [] {
+		const char* text = std::getenv("KYTY_PROBE_PATHS");
+		if (text == nullptr) return true;
+		std::string spec(text);
+		const auto bar = spec.find('|');
+		if (bar == std::string::npos) return true;
+		target = std::strtoull(spec.substr(0, bar).c_str(), nullptr, 16);
+		for (size_t start = bar + 1; start < spec.size();) {
+			auto end = spec.find(',', start);
+			if (end == std::string::npos) end = spec.size();
+			const auto entry = spec.substr(start, end - start);
+			start = end + 1;
+			Path path;
+			char* cursor = nullptr;
+			path.table_offset = std::strtoull(entry.c_str(), &cursor, 0);
+			if (*cursor == '+') path.offset = std::strtoull(cursor + 1, &cursor, 0);
+			if (*cursor == ':') path.count = static_cast<uint32_t>(std::strtoul(cursor + 1, &cursor, 0));
+			path.count = std::clamp(path.count, 1u, 16u);
+			paths.push_back(path);
+		}
+		return true;
+	}();
+	(void)parsed;
+	if (target == 0 || hash != target) return;
+	static uint32_t dispatches = 0;
+	static uint32_t logged     = 0;
+	dispatches++;
+	const uint64_t table = sgpr.value[0] | (uint64_t {sgpr.value[1]} << 32u);
+	std::string text = fmt::format(" s0:s1={:#x}", table);
+	bool special = false;
+	for (const auto& path: paths) {
+		uint64_t pointer = 0;
+		if (!LibKernel::Memory::TryReadBacking(table + path.table_offset, &pointer, 8)) {
+			text += fmt::format(" [{:#x}]=unreadable", path.table_offset);
+			continue;
+		}
+		pointer &= 0xffffffffffffull;
+		std::array<uint32_t, 16> words {};
+		const auto address = pointer + path.offset;
+		if (!LibKernel::Memory::TryReadBacking(address, words.data(), path.count * 4u)) {
+			text += fmt::format(" [{:#x}]+{:#x}=@{:#x}:unreadable", path.table_offset, path.offset, address);
+			continue;
+		}
+		const bool gpu = context.GetBufferCache().IsRegionGpuModified(address, path.count * 4u);
+		text += fmt::format(" [{:#x}]+{:#x}=@{:#x}{}:", path.table_offset, path.offset, address,
+		                    gpu ? "(gpu)" : "");
+		for (uint32_t i = 0; i < path.count; i++) {
+			const float value = std::bit_cast<float>(words[i]);
+			special = special || std::isnan(value) || std::isinf(value);
+			text += fmt::format(" {:08x}({:g})", words[i], value);
+		}
+	}
+	if (dispatches <= 16 || (special && logged++ < 400)) {
+		LOGF("ProbePaths: shader %016" PRIx64 " dispatch=%u frame=%u special=%d%s\n", hash, dispatches,
+		     static_cast<uint32_t>(context.GetGpu().GetFrameNum()), special ? 1 : 0, text.c_str());
+	}
+}
+
+// KYTY_COPY_TRACE=<hash> logs each job of a table-driven dword copy kernel (PPSA31246
+// 6b1cfd24c806893b: s[0:1] -> {job table, source}, s[2:3] -> destination V#; job y copies
+// limit dwords from source + src_off to destination + dst_off) with the source as the CPU sees
+// it. KYTY_COPY_RESYNC=1 uploads that source again before the dispatch.
+static void TraceCopyKernel(RenderContext& context, const HW::UserSgprInfo& sgpr) {
+	static const bool resync = [] {
+		const char* text = std::getenv("KYTY_COPY_RESYNC");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	static uint32_t logged = 0;
+	const uint64_t  s01    = sgpr.value[0] | (uint64_t {sgpr.value[1]} << 32u);
+	const uint64_t  s23    = sgpr.value[2] | (uint64_t {sgpr.value[3]} << 32u);
+	uint64_t        table  = 0;
+	uint64_t        source = 0;
+	uint32_t        vsharp[4] {};
+	if (!LibKernel::Memory::TryReadBacking(s01, &table, 8) ||
+	    !LibKernel::Memory::TryReadBacking(s01 + 8u, &source, 8) ||
+	    !LibKernel::Memory::TryReadBacking(s23, vsharp, 16)) {
+		return;
+	}
+	table &= 0xffffffffffffull;
+	source &= 0xffffffffffffull;
+	const uint64_t destination = vsharp[0] | (uint64_t {vsharp[1] & 0xffffu} << 32u);
+	auto&          buffers     = context.GetBufferCache();
+	for (uint32_t job = 0; job < 4u; job++) {
+		uint32_t entry[3] {};
+		if (!LibKernel::Memory::TryReadBacking(table + job * 16u, entry, 12)) break;
+		const auto count = std::min(entry[1], sgpr.value[4]);
+		if (count == 0u || count > 0x100000u) break;
+		const auto address = source + uint64_t {entry[0]} * 4u;
+		const bool gpu     = buffers.IsRegionGpuModified(address, uint64_t {count} * 4u);
+		if (resync) buffers.ForceCpuResync(address, uint64_t {count} * 4u);
+		if (logged >= 20000u) continue;
+		logged++;
+		std::array<uint32_t, 8> words {};
+		(void)LibKernel::Memory::TryReadBacking(address, words.data(), std::min(count, 8u) * 4u);
+		std::string text;
+		for (uint32_t i = 0; i < std::min(count, 8u); i++) text += fmt::format(" {:08x}", words[i]);
+		LOGF("CopyTrace: frame=%u job=%u n=%u src=0x%" PRIx64 "%s dst=0x%" PRIx64 "+%u:%s\n",
+		     static_cast<uint32_t>(context.GetGpu().GetFrameNum()), job, count, address,
+		     gpu ? "(gpu)" : "", destination, entry[2], text.c_str());
+	}
+}
+
+static void ProbeComputeData(RenderContext& context, const HW::CsStageRegisters& unused,
+                             const HW::UserSgprInfo& sgpr, uint64_t hash) {
+	(void)unused;
+	// KYTY_TRACE_ON_SHADER=<hex hash>[,<frames>]: arm one trace (default four frames) at that
+	// shader's first dispatch, for passes that run only for a moment at an unpredictable time.
+	static uint32_t       trace_frames = 4;
+	static const uint64_t trace_on     = [] {
+		const char* text = std::getenv("KYTY_TRACE_ON_SHADER");
+		if (text == nullptr) return 0ull;
+		char*      end   = nullptr;
+		const auto value = std::strtoull(text, &end, 16);
+		if (end != nullptr && *end == ',') {
+			trace_frames = std::clamp(static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 10)), 1u, 100000u);
+		}
+		return value;
+	}();
+	// KYTY_LOG_DISPATCH=<hex hash>[,<max>]: log every dispatch of that shader (first 3000 or max)
+	// with its user SGPRs, the 8 dwords at the pointer in s12:s13 and 12 dwords at s8:s9.
+	static uint32_t       log_dispatch_max = 3000;
+	static const uint64_t log_dispatch     = [] {
+		const char* text = std::getenv("KYTY_LOG_DISPATCH");
+		if (text == nullptr) return 0ull;
+		char*      end   = nullptr;
+		const auto value = std::strtoull(text, &end, 16);
+		if (end != nullptr && *end == ',') {
+			log_dispatch_max = static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 10));
+		}
+		return value;
+	}();
+	static std::atomic_uint32_t log_dispatch_count = 0;
+	if (log_dispatch != 0 && hash == log_dispatch &&
+	    log_dispatch_count.fetch_add(1) < log_dispatch_max) {
+		std::string text;
+		for (uint32_t i = 0; i < 16; i++) text += fmt::format(" {:08x}", sgpr.value[i]);
+		std::array<uint32_t, 8>  table {};
+		std::array<uint32_t, 12> cb {};
+		const uint64_t table_addr = sgpr.value[12] | (uint64_t {sgpr.value[13] & 0xffffu} << 32u);
+		const uint64_t cb_addr    = sgpr.value[8] | (uint64_t {sgpr.value[9] & 0xffffu} << 32u);
+		(void)LibKernel::Memory::TryReadBacking(table_addr, table.data(), sizeof(table));
+		(void)LibKernel::Memory::TryReadBacking(cb_addr, cb.data(), sizeof(cb));
+		text += " |";
+		for (const auto word: table) text += fmt::format(" {:08x}", word);
+		text += " |";
+		for (const auto word: cb) text += fmt::format(" {:08x}", word);
+		LOGF("DispatchLog: frame=%u shader=%016" PRIx64 "%s\n",
+		     static_cast<uint32_t>(context.GetGpu().GetFrameNum()), hash, text.c_str());
+	}
+	static std::atomic_bool trace_armed = false;
+	if (trace_on != 0 && hash == trace_on && !trace_armed.exchange(true)) {
+		LOGF("Trace: arming %u frames at the first dispatch of %016" PRIx64 "\n", trace_frames, hash);
+		TextureCacheTraceFrames(trace_frames);
+	}
+	static const uint64_t copy_target = [] {
+		const char* text = std::getenv("KYTY_COPY_TRACE");
+		return text != nullptr ? std::strtoull(text, nullptr, 16) : 0ull;
+	}();
+	if (copy_target != 0 && hash == copy_target) TraceCopyKernel(context, sgpr);
+	ProbePaths(context, sgpr, hash);
+	static const uint64_t target = [] {
+		const char* text = std::getenv("KYTY_PROBE_CS");
+		return text != nullptr ? std::strtoull(text, nullptr, 16) : 0ull;
+	}();
+	if (target == 0 || hash != target) {
+		return;
+	}
+	const auto read64 = [](uint64_t address, uint64_t& value) {
+		return address != 0 && LibKernel::Memory::TryReadBacking(address, &value, 8);
+	};
+	const auto read_floats = [](uint64_t address, uint32_t count, std::array<uint32_t, 8>& out) {
+		return address != 0 && LibKernel::Memory::TryReadBacking(address, out.data(), count * 4u);
+	};
+	const uint64_t s01 = sgpr.value[0] | (uint64_t {sgpr.value[1]} << 32u);
+	const uint64_t s23 = sgpr.value[2] | (uint64_t {sgpr.value[3]} << 32u);
+	struct Field {
+		const char* name;
+		uint64_t    address;
+		uint32_t    count;
+	};
+	uint64_t p20 = 0, p12 = 0, p32 = 0;
+	std::array<uint32_t, 4> vsharp {};
+	(void)read64(s01 + 0x10, p20);
+	(void)read64(s01 + 0x00, p12);
+	(void)read64(s01 + 0x18, p32);
+	(void)LibKernel::Memory::TryReadBacking(s23 + 0x70, vsharp.data(), 16);
+	const uint64_t cb = (vsharp[0] | (uint64_t {vsharp[1]} << 32u)) & 0xffffffffffffull;
+	std::array<uint32_t, 4> vsharp0 {};
+	(void)LibKernel::Memory::TryReadBacking(s23 + 0x00, vsharp0.data(), 16);
+	const uint64_t cb0 = (vsharp0[0] | (uint64_t {vsharp0[1]} << 32u)) & 0xffffffffffffull;
+	const Field fields[] = {{"s20+2d0", p20 + 0x2d0, 2}, {"s12+70", p12 + 0x70, 8},
+	                        {"s12+9c", p12 + 0x9c, 1},  {"s32+18", p32 + 0x18, 1},
+	                        {"cb+3c", cb + 0x3c, 2},    {"cb0+0", cb0, 8}};
+	WatchAddressLog("read", cb0, 32, hash);
+	static uint32_t dispatches = 0;
+	static uint32_t logged     = 0;
+	dispatches++;
+	std::string text;
+	bool        nan = false;
+	for (const auto& field: fields) {
+		std::array<uint32_t, 8> bits {};
+		if (!read_floats(field.address, field.count, bits)) {
+			text += fmt::format(" {}=@{:#x}:unreadable", field.name, field.address);
+			continue;
+		}
+		const bool gpu = context.GetBufferCache().IsRegionGpuModified(field.address, field.count * 4u);
+		const bool reg = context.GetBufferCache().IsRegionRegistered(field.address, field.count * 4u);
+		text += fmt::format(" {}=@{:#x}{}{}:", field.name, field.address, gpu ? "(gpu)" : "",
+		                    reg ? "" : "(unregistered)");
+		for (uint32_t i = 0; i < field.count; i++) {
+			float value = 0;
+			std::memcpy(&value, &bits[i], 4);
+			nan = nan || std::isnan(value) || bits[i] == 0xffffffffu;
+			text += fmt::format(" {:08x}", bits[i]);
+		}
+	}
+	// KYTY_PROBE_CS_SYNC=1 re-uploads the memory the shader reads before each dispatch: if that
+	// removes the NaN, the GPU copy of CPU-written memory goes stale.
+	static const bool resync = [] {
+		const char* text = std::getenv("KYTY_PROBE_CS_SYNC");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	if (resync) {
+		auto& buffers = context.GetBufferCache();
+		buffers.ForceCpuResync(s01, 0x40);
+		buffers.ForceCpuResync(s23, 0xa0);
+		for (const auto& field: fields) {
+			if (field.address != 0) {
+				buffers.ForceCpuResync(field.address, field.count * 4u);
+			}
+		}
+	}
+	if ((nan && logged < 400) || dispatches <= 8) {
+		logged += nan ? 1 : 0;
+		LOGF("ProbeCS: dispatch=%u frame=%u nan=%d%s\n", dispatches,
+		     static_cast<uint32_t>(context.GetGpu().GetFrameNum()), nan ? 1 : 0, text.c_str());
+	}
+}
+
 // Recognized traversals trace the mirror of the TLAS whose header address the shader loads from
 // scalar data.
 static void PrepareRayQuery(RenderContext& context, const ShaderStageRuntime& stage,
@@ -264,7 +535,7 @@ static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& inp
 	}
 	auto& cache = context.GetBufferCache();
 	if (indirect_args != 0) {
-		cache.ReadMemory(indirect_args, sizeof(vk::DispatchIndirectCommand));
+		cache.ReadMemory(indirect_args, sizeof(vk::DispatchIndirectCommand), false, "indirect-args");
 		std::memcpy(input.workgroup_counts, reinterpret_cast<const void*>(indirect_args),
 		            sizeof(input.workgroup_counts));
 	}
@@ -298,6 +569,10 @@ static bool HasStorageWrites(const ShaderComputeInputInfo& input_info,
 void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x,
                                     uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode,
                                     bool async_compute) {
+	if (auto* spec_guard = m_context.GetBufferCache().GetSpecGuard(); spec_guard != nullptr) {
+		spec_guard->BeginWork();
+	}
+	KYTY_HOST_SCOPE("dispatch");
 	m_context.GetCommandScheduler().PopPendingOperations();
 	auto& sh_ctx = buffer.GetShaders();
 
@@ -357,7 +632,17 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		}
 	}
 	m_context.GetImageHeap().BeginDraw();
-	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	bool program_found = false;
+	{
+		KYTY_HOST_SCOPE("dispatch.program");
+		program_found = m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info);
+	}
+	if (!program_found) return;
+	ProbeComputeData(m_context, cs_regs.cs_regs, cs_regs.cs_user_sgpr,
+	                 input_info.stage.module->info.shader_hash);
+	if (TextureCacheTraceActive()) {
+		TraceCapture::SetWorkShaders(input_info.stage.module->info.shader_hash, 0);
+	}
 	if (use_thread_dimensions) {
 		input_info.dispatch_threads_num[0]    = thread_group_x;
 		input_info.dispatch_threads_num[1]    = thread_group_y;
@@ -381,6 +666,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 
 	buffer.EndRendering();
+	KYTY_HOST_SCOPE("dispatch.bind");
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
@@ -402,10 +688,20 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	BindSharedMemory(m_context, input_info, bindings);
 	RebindBuffers(bindings);
 
+	auto* spec_guard = m_context.GetBufferCache().GetSpecGuard();
+	if (spec_guard != nullptr && spec_guard->HasGuard()) {
+		spec_guard->EmitGuard(buffer, m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream));
+	}
 	const auto vk_buffer = buffer.Handle();
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
-	if (HasStorageWrites(input_info, bindings)) {
+	const bool guest_sync = GuestBarriers() && !async_compute;
+	if (guest_sync) {
+		if (TakeGuestBarrier()) {
+			m_context.GetCommandScheduler().ProfileMark("guest-barrier");
+			DebugFullBarrier(vk_buffer);
+		}
+	} else if (HasStorageWrites(input_info, bindings)) {
 		// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
 		// while allowing the queue to execute asynchronously.
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
@@ -474,11 +770,17 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	m_context.GetCommandScheduler().TraceGpuWork("dispatch", program.shader_hash, mode,
 	                                             thread_group_x, thread_group_y, thread_group_z);
+	if (DebugFullBarriers()) {
+		DebugFullBarrier(vk_buffer);
+	}
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
 	const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
 	                                   std::max(input_info.threads_num[1], 1u) *
 	                                   std::max(input_info.threads_num[2], 1u);
+	if (spec_guard != nullptr) {
+		spec_guard->BeginCondition(vk_buffer);
+	}
 	if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
 	    group_threads <= input_info.wave_size && !input_info.lds_storage) {
 		// A single guest wave per group can run in launch order without a device-wide
@@ -496,21 +798,37 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	} else {
 		vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 	}
+	if (spec_guard != nullptr) {
+		spec_guard->EndCondition(vk_buffer);
+	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 
 	// The removed host fence also ordered read-only dispatches before later writers.
-	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	if (!guest_sync) {
+		ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	}
 	ResetBindings();
+	if (m_context.GetBufferCache().TakeEagerFlush()) {
+		m_context.GetCommandScheduler().Flush();
+	}
 }
 
 void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
                                       bool async_compute) {
+	if (auto* spec_guard = m_context.GetBufferCache().GetSpecGuard(); spec_guard != nullptr) {
+		spec_guard->BeginWork();
+	}
 	EXIT_IF(args_addr == 0 || (args_addr & 3u) != 0 ||
 	        (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0);
 	m_context.GetCommandScheduler().PopPendingOperations();
 	Common::LockGuard lock(m_context.GetMutex());
 	vk::DispatchIndirectCommand args {};
-	if (!m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
+	// KYTY_INDIRECT_SKIP=0: never skip an indirect dispatch from the CPU copy of its arguments.
+	static const bool indirect_skip = [] {
+		const char* text = std::getenv("KYTY_INDIRECT_SKIP");
+		return text == nullptr || *text != '0';
+	}();
+	if (indirect_skip && !m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
 	    LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args)) &&
 	    (args.x == 0 || args.y == 0 || args.z == 0)) {
 		return;
@@ -523,7 +841,17 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	input_info.async_compute = async_compute;
 	input_info.indirect_args_address = args_addr;
 	m_context.GetImageHeap().BeginDraw();
-	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	bool program_found = false;
+	{
+		KYTY_HOST_SCOPE("dispatch.program");
+		program_found = m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info);
+	}
+	if (!program_found) return;
+	ProbeComputeData(m_context, cs_regs.cs_regs, cs_regs.cs_user_sgpr,
+	                 input_info.stage.module->info.shader_hash);
+	if (TextureCacheTraceActive()) {
+		TraceCapture::SetWorkShaders(input_info.stage.module->info.shader_hash, 0);
+	}
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
@@ -546,19 +874,54 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	    args_addr, sizeof(vk::DispatchIndirectCommand), false);
 	EXIT_IF((args_offset & 3u) != 0);
 	RebindBuffers(bindings);
+	auto* spec_guard = m_context.GetBufferCache().GetSpecGuard();
+	if (spec_guard != nullptr && spec_guard->HasGuard()) {
+		spec_guard->EmitGuard(buffer, m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream));
+	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
-	const auto vk_buffer = buffer.Handle();
-	if (HasStorageWrites(input_info, bindings)) {
+	const auto vk_buffer  = buffer.Handle();
+	const bool guest_sync = GuestBarriers() && !async_compute;
+	if (guest_sync) {
+		if (TakeGuestBarrier()) {
+			m_context.GetCommandScheduler().ProfileMark("guest-barrier");
+			DebugFullBarrier(vk_buffer);
+		}
+	} else if (HasStorageWrites(input_info, bindings)) {
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	}
+	if (DebugFullBarriers()) {
+		DebugFullBarrier(vk_buffer);
+	}
+	{
+		// The arguments are read at the draw-indirect stage, which the shader-write hazard
+		// barrier above does not reach: earlier GPU writes of them (a compute pass counting the
+		// work) must be visible to the indirect read, or the dispatch uses a stale group count.
+		const vk::MemoryBarrier args_barrier {
+		    .srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+		    .dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead};
+		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+		                          vk::PipelineStageFlagBits::eDrawIndirect, vk::DependencyFlags {}, 1,
+		                          &args_barrier, 0, nullptr, 0, nullptr);
 	}
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	m_context.GetCommandScheduler().TraceGpuWork("dispatch-indirect", program.shader_hash, mode,
 	                                             args_addr, 0, 0);
+	if (spec_guard != nullptr) {
+		spec_guard->BeginCondition(vk_buffer);
+	}
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
+	if (spec_guard != nullptr) {
+		spec_guard->EndCondition(vk_buffer);
+	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
-	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	if (!guest_sync) {
+		ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	}
 	ResetBindings();
+	if (m_context.GetBufferCache().TakeEagerFlush()) {
+		m_context.GetCommandScheduler().Flush();
+	}
 }
 
 } // namespace Libs::Graphics

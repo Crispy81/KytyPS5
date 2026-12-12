@@ -7,6 +7,7 @@
 #include "graphics/shader/recompiler/ir/ResourceSnapshot.h"
 #include "graphics/shader/shaderBindings.h"
 
+#include <algorithm>
 #include <array>
 #include <span>
 #include <string>
@@ -207,6 +208,12 @@ struct ShaderPixelInputInfo {
 	uint8_t                                        target_sint_mask             = 0;
 	// CB round mode per converted export: zero adds half an LSB, one truncates.
 	uint8_t                                        target_round_mode            = 0;
+	// Exports to unsigned 10/11-bit float targets (B10G11R11), clamped to [0, max finite] as the
+	// CB clamps them on hardware (BLEND_CLAMP, or no blending): NaN and negatives become zero.
+	uint8_t                                        target_ufloat_clamp_mask     = 0;
+	// Unblended exports to UNorm targets whose CB ROUND_MODE truncates: the guest buffer format
+	// of each such export (kInvalid for none). Vulkan rounds UNorm conversions to nearest.
+	std::array<Prospero::BufferFormat, 8>          target_truncate_format       = {};
 	uint32_t                                       scratch_size_dwords          = 0;
 	// EXTRA_LDS_SIZE: LDS reserved beyond the interpolants (VGPR spills to LDS).
 	uint32_t                                       lds_size_dwords              = 0;
@@ -222,6 +229,9 @@ struct ShaderPixelInputInfo {
 	bool                                           ps_pixel_kill_enable         = false;
 	bool                                           ps_depth_export_enable       = false;
 	bool                                           ps_sample_mask_export_enable = false;
+	bool                                           ps_stencil_export_enable     = false;
+	// MRTZ.y holds the test value in bits 7:0 and the operation value in bits 15:8.
+	bool                                           ps_stencil_export_op         = false;
 	bool                                           ps_sample_shading            = false;
 	bool                                           dual_source_blending         = false;
 	bool                                           object_primitive_id          = false;
@@ -246,6 +256,11 @@ inline const ShaderWorkgroupInputInfo* ShaderWorkgroupInput(ShaderType          
 		case ShaderType::Mesh: return &input.vertex->mesh;
 		default: return nullptr;
 	}
+}
+
+inline uint32_t ShaderWorkgroupThreads(const ShaderWorkgroupInputInfo& workgroup) {
+	return std::max(workgroup.threads_num[0], 1u) * std::max(workgroup.threads_num[1], 1u) *
+	       std::max(workgroup.threads_num[2], 1u);
 }
 
 uint32_t ShaderPixelParameterMappedLocation(const ShaderPixelInputInfo& info, uint32_t input);
@@ -349,6 +364,9 @@ struct ShaderMappedData {
 };
 
 void ShaderInit();
+// The host GPU takes the stencil reference from the pixel shader (VK_EXT_shader_stencil_export).
+void ShaderSetStencilExportSupported(bool supported);
+bool ShaderStencilExportSupported();
 void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data);
 uint32_t ShaderPixelExportTarget(uint32_t shader_mask, uint32_t export_index);
 
