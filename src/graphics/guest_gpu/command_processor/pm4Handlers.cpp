@@ -9,6 +9,8 @@
 #include "graphics/shader/shader.h"
 #include "libs/agc.h"
 
+#include <cstdlib>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1914,7 +1916,17 @@ static constexpr auto MakeContextIndirectTable() {
 		cp.GetCtx().SetDepthShaderControl(db_shader_control);
 	};
 
-	table[Pm4::CB_SHADER_MASK] = [](KYTY_HW_REG_ARGS) { cp.GetCtx().SetShaderMask(value); };
+	table[Pm4::CB_SHADER_MASK] = [](KYTY_HW_REG_ARGS) {
+		// KYTY_MRT_FILL_HOLES=1 (diagnostic): a target without shader outputs below one with
+		// them takes the next export, as if exports were not compacted past it.
+		static const bool fill_holes = std::getenv("KYTY_MRT_FILL_HOLES") != nullptr;
+		if (fill_holes) {
+			for (uint32_t slot = 0; slot < 8u && (value >> (slot * 4u)) != 0u; slot++) {
+				if (((value >> (slot * 4u)) & 0xfu) == 0u) value |= 0xfu << (slot * 4u);
+			}
+		}
+		cp.GetCtx().SetShaderMask(value);
+	};
 	table[Pm4::CB_TARGET_MASK] = [](KYTY_HW_REG_ARGS) { cp.GetCtx().SetRenderTargetMask(value); };
 
 	table[Pm4::PA_SC_SCREEN_SCISSOR_TL] = [](KYTY_HW_REG_ARGS) {

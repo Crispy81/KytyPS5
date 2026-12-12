@@ -1129,6 +1129,30 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		}
 		pixel_params      = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info);
 		pixel_info.object_primitive_id = object_primitive_id;
+		// Exports skip targets that CB_SHADER_MASK leaves out; log each shader where a hole
+		// below an output target moves its exports.
+		{
+			const auto mask  = pixel_info.target_shader_mask;
+			uint32_t   slots = 0;
+			for (uint32_t s = 0; s < 8u; s++) {
+				if (((mask >> (s * 4u)) & 0xfu) != 0u) slots |= 1u << s;
+			}
+			if (slots != 0u && (slots & (slots + 1u)) != 0u) {
+				static std::mutex         hole_mutex;
+				static std::set<uint64_t> hole_logged;
+				std::scoped_lock          lock {hole_mutex};
+				if (hole_logged.emplace(pixel_params.hash ^ (uint64_t {mask} << 32u)).second) {
+					std::string routes;
+					for (uint32_t e = 0; e < 8u; e++) {
+						routes += fmt::format(" {}:{}->{}", e, sh.target_output_mode[e],
+						                      static_cast<int32_t>(ShaderPixelExportTarget(mask, e)));
+					}
+					LOGF("MrtHole: ps %016" PRIx64 " cb_shader_mask=0x%08x target_mask=0x%08x "
+					     "export:mode->slot%s\n",
+					     pixel_params.hash, mask, context.GetRenderTargetMask(), routes.c_str());
+				}
+			}
+		}
 		for (uint32_t export_index = 0; export_index < 8u; export_index++) {
 			const auto slot = ShaderPixelExportTarget(pixel_info.target_shader_mask, export_index);
 			if (slot >= 8u || pixel_info.target_output_mode[export_index] == 0u) continue;
