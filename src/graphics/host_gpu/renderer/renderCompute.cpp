@@ -392,14 +392,22 @@ static void ProbeComputeData(RenderContext& context, const HW::CsStageRegisters&
 		}
 		return value;
 	}();
-	// KYTY_LOG_DISPATCH=<hex hash>: log every dispatch of that shader (first 3000) with its user
-	// SGPRs, the 8 dwords at the pointer in s12:s13 and the 12 dwords at the buffer in s8:s9.
-	static const uint64_t log_dispatch = [] {
+	// KYTY_LOG_DISPATCH=<hex hash>[,<max>]: log every dispatch of that shader (first 3000 or max)
+	// with its user SGPRs, the 8 dwords at the pointer in s12:s13 and 12 dwords at s8:s9.
+	static uint32_t       log_dispatch_max = 3000;
+	static const uint64_t log_dispatch     = [] {
 		const char* text = std::getenv("KYTY_LOG_DISPATCH");
-		return text != nullptr ? std::strtoull(text, nullptr, 16) : 0ull;
+		if (text == nullptr) return 0ull;
+		char*      end   = nullptr;
+		const auto value = std::strtoull(text, &end, 16);
+		if (end != nullptr && *end == ',') {
+			log_dispatch_max = static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 10));
+		}
+		return value;
 	}();
 	static std::atomic_uint32_t log_dispatch_count = 0;
-	if (log_dispatch != 0 && hash == log_dispatch && log_dispatch_count.fetch_add(1) < 3000u) {
+	if (log_dispatch != 0 && hash == log_dispatch &&
+	    log_dispatch_count.fetch_add(1) < log_dispatch_max) {
 		std::string text;
 		for (uint32_t i = 0; i < 16; i++) text += fmt::format(" {:08x}", sgpr.value[i]);
 		std::array<uint32_t, 8>  table {};
