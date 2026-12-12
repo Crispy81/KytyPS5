@@ -768,7 +768,83 @@ void LogWatchRead(uint64_t vaddr, uint64_t size, const char* reason, uint64_t ti
 }
 } // namespace
 
+// KYTY_LATE_WRITE=1: guest CPU reads of GPU-tracked memory are stamped with the number of
+// submissions handed to the GPU so far. A later write binding over the bytes read, made by a
+// submission handed over before that read, means the CPU read the bytes before the commands that
+// write them ran: the guest saw stale data that real hardware may already have replaced. Logs
+// `LateWrite:` (first 400), then `AddrWatch: by work` names the writer.
+namespace {
+bool LateWriteEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_LATE_WRITE");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+struct LateRead {
+	uint64_t addr = 0, size = 0, seq = 0, ms = 0;
+};
+std::mutex                                             g_late_mutex;
+std::unordered_map<uint64_t, std::array<LateRead, 4>> g_late_reads;
+std::atomic<uint64_t>                                  g_late_count {0};
+uint64_t LateNowMs() {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+	                                 std::chrono::steady_clock::now().time_since_epoch())
+	                                 .count());
+}
+void NoteLateRead(uint64_t vaddr, uint64_t size) {
+	if (!LateWriteEnabled() || size == 0) return;
+	const LateRead read {vaddr, size, Libs::Graphics::GuestGpu::EnqueuedSequence(), LateNowMs()};
+	std::scoped_lock lock {g_late_mutex};
+	if (g_late_reads.size() > 200000) g_late_reads.clear();
+	for (uint64_t page = vaddr >> 12u; page <= (vaddr + size - 1u) >> 12u; page++) {
+		auto& slots = g_late_reads[page];
+		std::rotate(slots.rbegin(), slots.rbegin() + 1, slots.rend());
+		slots[0] = read;
+	}
+}
+void CheckLateWrite(uint64_t vaddr, uint64_t size, uint64_t tick) {
+	if (!LateWriteEnabled() || size == 0) return;
+	const auto processing = Libs::Graphics::GuestGpu::ProcessingSequence();
+	const auto end        = vaddr + size;
+	std::scoped_lock lock {g_late_mutex};
+	const auto check = [&](const LateRead& read) {
+		if (read.size == 0 || read.seq < processing || read.addr >= end ||
+		    read.addr + read.size <= vaddr) {
+			return;
+		}
+		const auto n = g_late_count.fetch_add(1);
+		if (n < 400u) {
+			LOGF("LateWrite: #%" PRIu64 " tick=%" PRIu64 " write 0x%" PRIx64 "+0x%" PRIx64
+			     " cpu read 0x%" PRIx64 "+0x%" PRIx64 " %" PRIu64 " ms ago, %" PRIu64
+			     " submissions after this one was handed over\n",
+			     n, tick, vaddr, size, read.addr, read.size, LateNowMs() - read.ms,
+			     read.seq - processing + 1u);
+			g_address_watch_pending = true;
+		}
+	};
+	const auto first = vaddr >> 12u;
+	const auto last  = (end - 1u) >> 12u;
+	if (last - first < 256u) {
+		for (auto page = first; page <= last; page++) {
+			if (const auto it = g_late_reads.find(page); it != g_late_reads.end()) {
+				for (const auto& read: it->second) check(read);
+			}
+		}
+	} else if (g_late_reads.size() < 4096u) {
+		for (const auto& [page, slots]: g_late_reads) {
+			if (page >= first && page <= last) {
+				for (const auto& read: slots) check(read);
+			}
+		}
+	}
+}
+} // namespace
+
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, const char* reason) {
+	if (!GuestGpu::IsGpuThread() && !is_write) {
+		NoteLateRead(vaddr, size);
+	}
 	struct WatchScope {
 		BufferCache* self;
 		uint64_t     vaddr, size;
@@ -1758,6 +1834,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			WatchAddressLogSource();
 		}
 		WatchAddressLog("bind-write", vaddr, size, 0);
+		CheckLateWrite(vaddr, size, m_scheduler.CurrentTick());
 		if (DirtyOriginEnabled()) {
 			if (m_bind_writes.size() > 200000) {
 				m_bind_writes.clear();

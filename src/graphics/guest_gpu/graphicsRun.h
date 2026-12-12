@@ -43,6 +43,11 @@ public:
 	[[nodiscard]] int GetFrameNum() const;
 
 	[[nodiscard]] static bool IsGpuThread() noexcept;
+	// Submissions handed to the GPU so far, and the number of the one being processed: a CPU
+	// access stamped with EnqueuedSequence() >= ProcessingSequence() came after this submission
+	// was handed over but before its commands ran (KYTY_LATE_WRITE).
+	[[nodiscard]] static uint64_t EnqueuedSequence() noexcept;
+	[[nodiscard]] static uint64_t ProcessingSequence() noexcept;
 
 private:
 	static constexpr uint32_t ComputePipeCount     = 7;
@@ -60,6 +65,8 @@ private:
 		Pm4Execution              execution;
 		bool                      blocked         = false;
 		uint64_t                  flip_request_id = 0;
+		uint64_t                  enqueue_seq     = 0;
+		uint64_t                  enqueue_flip    = 0;
 	};
 
 	void              Enqueue(Submission submission);

@@ -454,9 +454,37 @@ void NoteQueueFlip() {
 }
 } // namespace
 
+namespace {
+std::atomic<uint64_t> g_enqueue_seq {0};
+std::atomic<uint64_t> g_processing_seq {0};
+std::atomic<uint64_t> g_enqueued_flips {0};
+// KYTY_LATE_WRITE=1 also logs `QueueLag:` when a flip is processed while a compute queue still
+// holds a submission handed over two or more flips earlier (first 500).
+bool QueueLagEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_LATE_WRITE");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+} // namespace
+
+uint64_t GuestGpu::EnqueuedSequence() noexcept {
+	return g_enqueue_seq.load(std::memory_order_acquire);
+}
+
+uint64_t GuestGpu::ProcessingSequence() noexcept {
+	return g_processing_seq.load(std::memory_order_acquire);
+}
+
 void GuestGpu::Enqueue(Submission submission) {
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
+	submission.enqueue_seq = g_enqueue_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+	if (submission.type == SubmissionType::FlipPreparation) {
+		g_enqueued_flips.fetch_add(1, std::memory_order_acq_rel);
+	}
+	submission.enqueue_flip = g_enqueued_flips.load(std::memory_order_acquire);
 	m_queues[submission.queue_id].push_back(std::move(submission));
 	m_submission_count++;
 	m_work_available.Signal();
@@ -554,6 +582,20 @@ void GuestGpu::ThreadRun(void* data) {
 				auto& queue = gpu->m_queues[static_cast<uint32_t>(selected_queue)];
 				submission  = std::move(queue.front());
 				queue.pop_front();
+				if (QueueLagEnabled() && submission.type == SubmissionType::FlipPreparation) {
+					static uint32_t logged = 0;
+					for (uint32_t id = 1; id < QueueCount && logged < 500u; id++) {
+						const auto& pending = gpu->m_queues[id];
+						if (!pending.empty() && pending.front().enqueue_flip + 2u <= submission.enqueue_flip) {
+							logged++;
+							LOGF("QueueLag: flip=%" PRIu64 " compute queue %u front from flip %" PRIu64
+							     " (%" PRIu64 " flips behind) depth=%zu blocked=%d\n",
+							     submission.enqueue_flip, id - 1u, pending.front().enqueue_flip,
+							     submission.enqueue_flip - pending.front().enqueue_flip,
+							     pending.size(), pending.front().blocked ? 1 : 0);
+						}
+					}
+				}
 				gpu->m_submission_count--;
 				gpu->m_next_queue = (static_cast<uint32_t>(selected_queue) + 1) % QueueCount;
 				gpu->m_processing = true;
@@ -580,6 +622,7 @@ void GuestGpu::ThreadRun(void* data) {
 			continue;
 		}
 
+		g_processing_seq.store(submission.enqueue_seq, std::memory_order_release);
 		const bool complete = [&] {
 			KYTY_HOST_SCOPE("gpu.process");
 			Common::DebugCounters::ScopedTimer busy(
