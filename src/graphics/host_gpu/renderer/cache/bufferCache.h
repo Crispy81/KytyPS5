@@ -35,6 +35,7 @@ class SpecGuard;
 // touch the range, with the guest frame, to see who writes it and in what order.
 [[nodiscard]] bool WatchAddressHit(uint64_t vaddr, uint64_t size);
 void               WatchAddressLog(const char* what, uint64_t vaddr, uint64_t size, uint64_t extra);
+void               WatchAddressSet(uint64_t vaddr, uint64_t size);
 [[nodiscard]] bool WatchAddressTakePending();
 
 struct GraphicContext;

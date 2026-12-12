@@ -1,4 +1,5 @@
 #include <cstdlib>
+#include <cstdio>
 #include <unordered_map>
 #include <unordered_set>
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
@@ -614,6 +615,21 @@ ImageId TextureCache::InsertImage(const ImageInfo& info) {
 	KYTY_HOST_SCOPE("tex.create-image");
 	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info);
 	RegisterImage(id);
+	// KYTY_WATCH_IMAGE=<w>x<h>x<layers>: point the address watch (KYTY_WATCH_ADDR) at each new
+	// image of that size, for images whose address changes from run to run.
+	static const std::array<uint32_t, 3> watch_image = [] {
+		std::array<uint32_t, 3> result {};
+		if (const char* text = std::getenv("KYTY_WATCH_IMAGE"); text != nullptr) {
+			(void)std::sscanf(text, "%ux%ux%u", &result[0], &result[1], &result[2]);
+		}
+		return result;
+	}();
+	if (watch_image[0] != 0 && info.extent.width == watch_image[0] &&
+	    info.extent.height == watch_image[1] && info.resources.layers == watch_image[2]) {
+		WatchAddressSet(info.data.address, info.data.size);
+		LOGF("AddrWatch: now watching image id=%u addr=0x%016" PRIx64 " size=0x%" PRIx64 "\n",
+		     id.index, info.data.address, info.data.size);
+	}
 	// An image larger than the guest mapping it starts in covers unrelated allocations: CPU
 	// writes there re-upload it over GPU-written contents.
 	if (const auto extent = Libs::LibKernel::Memory::MappingExtent(info.data.address);

@@ -602,8 +602,8 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 
 namespace {
 struct AddressWatch {
-	uint64_t begin = 0;
-	uint64_t end   = 0;
+	std::atomic<uint64_t> begin {0};
+	std::atomic<uint64_t> end {0};
 	AddressWatch() {
 		if (const char* text = std::getenv("KYTY_WATCH_ADDR"); text != nullptr) {
 			char*      next = nullptr;
@@ -617,7 +617,7 @@ struct AddressWatch {
 		}
 	}
 };
-const AddressWatch      g_address_watch;
+AddressWatch            g_address_watch;
 std::atomic<uint32_t>   g_address_watch_logged {0};
 thread_local bool       g_address_watch_pending = false;
 } // namespace
@@ -657,12 +657,24 @@ bool WatchAddressTakePending() {
 }
 
 bool WatchAddressHit(uint64_t vaddr, uint64_t size) {
-	return g_address_watch.end != 0 && vaddr < g_address_watch.end &&
-	       vaddr + size > g_address_watch.begin;
+	const auto end = g_address_watch.end.load(std::memory_order_relaxed);
+	return end != 0 && vaddr < end &&
+	       vaddr + size > g_address_watch.begin.load(std::memory_order_relaxed);
+}
+
+void WatchAddressSet(uint64_t vaddr, uint64_t size) {
+	g_address_watch.end.store(0, std::memory_order_relaxed);
+	g_address_watch.begin.store(vaddr, std::memory_order_relaxed);
+	g_address_watch.end.store(vaddr + size, std::memory_order_relaxed);
 }
 
 void WatchAddressLog(const char* what, uint64_t vaddr, uint64_t size, uint64_t extra) {
-	if (!WatchAddressHit(vaddr, size) || g_address_watch_logged.fetch_add(1) >= 4000) {
+	// KYTY_WATCH_MAX=<n>: log lines kept (default 4000).
+	static const uint32_t max_lines = [] {
+		const char* text = std::getenv("KYTY_WATCH_MAX");
+		return text != nullptr ? static_cast<uint32_t>(std::strtoul(text, nullptr, 10)) : 4000u;
+	}();
+	if (!WatchAddressHit(vaddr, size) || g_address_watch_logged.fetch_add(1) >= max_lines) {
 		return;
 	}
 	LOGF("AddrWatch: %s addr=0x%016" PRIx64 " size=0x%" PRIx64 " extra=0x%" PRIx64 "\n", what, vaddr,
