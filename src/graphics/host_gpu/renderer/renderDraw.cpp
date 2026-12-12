@@ -1169,6 +1169,12 @@ static void LogDrawStateIfNeeded(const CommandBuffer& buffer, const DrawCallInfo
 		     mc.poly_offset_front_enable ? 1u : 0u, mc.poly_offset_back_enable ? 1u : 0u,
 		     static_cast<int>(po.neg_num_db_bits), po.db_is_float_fmt ? 1u : 0u, po.clamp,
 		     po.front_scale, po.front_offset, po.back_scale, po.back_offset, v0.zscale, v0.zoffset);
+		const auto& b0 = regs.GetBlendControl(0);
+		const auto& bc = regs.GetBlendColor();
+		LOGF("TraceBlend: en=%u color=%u,%u,%u alpha=%u,%u,%u sep=%u mask=0x%08x const=%g,%g,%g,%g\n",
+		     b0.enable ? 1u : 0u, b0.color_srcblend, b0.color_comb_fcn, b0.color_destblend,
+		     b0.alpha_srcblend, b0.alpha_comb_fcn, b0.alpha_destblend, b0.separate_alpha_blend ? 1u : 0u,
+		     regs.GetRenderTargetMask(), bc.red, bc.green, bc.blue, bc.alpha);
 	}
 
 	static const RenderColorInfo none {};
