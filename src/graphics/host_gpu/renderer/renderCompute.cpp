@@ -379,16 +379,46 @@ static void TraceCopyKernel(RenderContext& context, const HW::UserSgprInfo& sgpr
 static void ProbeComputeData(RenderContext& context, const HW::CsStageRegisters& unused,
                              const HW::UserSgprInfo& sgpr, uint64_t hash) {
 	(void)unused;
-	// KYTY_TRACE_ON_SHADER=<hex hash>: arm one four-frame trace at that shader's first dispatch,
-	// for passes that run only for a moment at an unpredictable time.
-	static const uint64_t trace_on = [] {
+	// KYTY_TRACE_ON_SHADER=<hex hash>[,<frames>]: arm one trace (default four frames) at that
+	// shader's first dispatch, for passes that run only for a moment at an unpredictable time.
+	static uint32_t       trace_frames = 4;
+	static const uint64_t trace_on     = [] {
 		const char* text = std::getenv("KYTY_TRACE_ON_SHADER");
+		if (text == nullptr) return 0ull;
+		char*      end   = nullptr;
+		const auto value = std::strtoull(text, &end, 16);
+		if (end != nullptr && *end == ',') {
+			trace_frames = std::clamp(static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 10)), 1u, 100000u);
+		}
+		return value;
+	}();
+	// KYTY_LOG_DISPATCH=<hex hash>: log every dispatch of that shader (first 3000) with its user
+	// SGPRs, the 8 dwords at the pointer in s12:s13 and the 12 dwords at the buffer in s8:s9.
+	static const uint64_t log_dispatch = [] {
+		const char* text = std::getenv("KYTY_LOG_DISPATCH");
 		return text != nullptr ? std::strtoull(text, nullptr, 16) : 0ull;
 	}();
+	static std::atomic_uint32_t log_dispatch_count = 0;
+	if (log_dispatch != 0 && hash == log_dispatch && log_dispatch_count.fetch_add(1) < 3000u) {
+		std::string text;
+		for (uint32_t i = 0; i < 16; i++) text += fmt::format(" {:08x}", sgpr.value[i]);
+		std::array<uint32_t, 8>  table {};
+		std::array<uint32_t, 12> cb {};
+		const uint64_t table_addr = sgpr.value[12] | (uint64_t {sgpr.value[13] & 0xffffu} << 32u);
+		const uint64_t cb_addr    = sgpr.value[8] | (uint64_t {sgpr.value[9] & 0xffffu} << 32u);
+		(void)LibKernel::Memory::TryReadBacking(table_addr, table.data(), sizeof(table));
+		(void)LibKernel::Memory::TryReadBacking(cb_addr, cb.data(), sizeof(cb));
+		text += " |";
+		for (const auto word: table) text += fmt::format(" {:08x}", word);
+		text += " |";
+		for (const auto word: cb) text += fmt::format(" {:08x}", word);
+		LOGF("DispatchLog: frame=%u shader=%016" PRIx64 "%s\n",
+		     static_cast<uint32_t>(context.GetGpu().GetFrameNum()), hash, text.c_str());
+	}
 	static std::atomic_bool trace_armed = false;
 	if (trace_on != 0 && hash == trace_on && !trace_armed.exchange(true)) {
-		LOGF("Trace: arming four frames at the first dispatch of %016" PRIx64 "\n", hash);
-		TextureCacheTraceFrames(4);
+		LOGF("Trace: arming %u frames at the first dispatch of %016" PRIx64 "\n", trace_frames, hash);
+		TextureCacheTraceFrames(trace_frames);
 	}
 	static const uint64_t copy_target = [] {
 		const char* text = std::getenv("KYTY_COPY_TRACE");
