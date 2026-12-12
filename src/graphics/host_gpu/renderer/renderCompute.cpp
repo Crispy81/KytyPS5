@@ -1,3 +1,4 @@
+#include <atomic>
 #include <bit>
 #include <string>
 #include <cstdlib>
@@ -378,6 +379,17 @@ static void TraceCopyKernel(RenderContext& context, const HW::UserSgprInfo& sgpr
 static void ProbeComputeData(RenderContext& context, const HW::CsStageRegisters& unused,
                              const HW::UserSgprInfo& sgpr, uint64_t hash) {
 	(void)unused;
+	// KYTY_TRACE_ON_SHADER=<hex hash>: arm one four-frame trace at that shader's first dispatch,
+	// for passes that run only for a moment at an unpredictable time.
+	static const uint64_t trace_on = [] {
+		const char* text = std::getenv("KYTY_TRACE_ON_SHADER");
+		return text != nullptr ? std::strtoull(text, nullptr, 16) : 0ull;
+	}();
+	static std::atomic_bool trace_armed = false;
+	if (trace_on != 0 && hash == trace_on && !trace_armed.exchange(true)) {
+		LOGF("Trace: arming four frames at the first dispatch of %016" PRIx64 "\n", hash);
+		TextureCacheTraceFrames(4);
+	}
 	static const uint64_t copy_target = [] {
 		const char* text = std::getenv("KYTY_COPY_TRACE");
 		return text != nullptr ? std::strtoull(text, nullptr, 16) : 0ull;
