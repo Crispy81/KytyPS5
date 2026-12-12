@@ -1648,12 +1648,32 @@ bool TextureCache::UploadCpuDirtyLayers(ImageId id) {
 		image.Upload(copies, texels.buffer, texels.offset, texels.size);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, texels.size);
 	}
-	static std::unordered_map<uint64_t, uint32_t> logged;
-	if (++logged[info.data.address] <= 3u && logged.size() <= 1024u) {
+	static std::atomic<uint32_t> logged {0};
+	if (logged.fetch_add(1, std::memory_order_relaxed) < 1500u) {
+		// Each uploaded layer as layer:nonfinite/max |value| of its 16-bit float guest words.
+		std::string detail;
+		const bool  half = info.pixel_format == vk::Format::eR16G16B16A16Sfloat;
+		std::vector<uint16_t> words(half ? static_cast<size_t>(stride / 2u) : 0u);
+		for (const auto layer: upload_layers) {
+			uint32_t bad = 0;
+			uint32_t max = 0;
+			if (half && Libs::LibKernel::Memory::CopySparseMemory(info.data.address + layer * stride,
+			                                                      words.data(), stride)) {
+				for (const auto word: words) {
+					const uint32_t magnitude = word & 0x7fffu;
+					if (magnitude >= 0x7c00u) {
+						bad++;
+					} else {
+						max = std::max(max, magnitude);
+					}
+				}
+			}
+			detail += fmt::format(" {}:{}/{:04x}", layer, bad, max);
+		}
 		LOGF("LayerUpload: frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " %s %ux%u layers=%u-%u of %u"
-		     " +%u changed, kept GPU layers\n",
+		     " +%u changed, kept GPU layers;%s\n",
 		     m_gc_tick, id.index, info.data.address, vk::to_string(info.pixel_format).c_str(),
-		     info.extent.width, info.extent.height, first, last, layers, changed);
+		     info.extent.width, info.extent.height, first, last, layers, changed, detail.c_str());
 	}
 	return true;
 }
