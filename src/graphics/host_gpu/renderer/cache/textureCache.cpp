@@ -977,6 +977,10 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 	if (source.backing.samples != destination.backing.samples) {
 		EXIT("TextureCache: cannot issue an unequal-sample image copy\n");
 	}
+	// The address watch names the image a new or resized image takes its contents from.
+	WatchAddressLog(source.IsGpuModified() ? "image-copy-gpu" : "image-copy-cpu",
+	                destination.info.data.address, destination.info.data.size,
+	                source.info.data.address);
 	destination.RefreshComplete();
 	if (source.IsBufferModified()) {
 		if (source.info.data == destination.info.data) {
@@ -1022,6 +1026,9 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 	if (source.IsBufferModified() || source.backing.samples != destination.backing.samples) {
 		EXIT("TextureCache: invalid mip-copy ownership or sample count\n");
 	}
+	WatchAddressLog(source.IsGpuModified() ? "image-copymip-gpu" : "image-copymip-cpu",
+	                destination.info.data.address, destination.info.data.size,
+	                source.info.data.address);
 	destination.CopyMip(source, mip, layer);
 	if (source.IsGpuModified()) {
 		destination.MarkGpuModified();
@@ -2216,6 +2223,8 @@ void TextureCache::CommitGpuWrite(Image& image) {
 	if (!image.depth_id && image.backing.image == nullptr) {
 		EXIT("TextureCache: GPU writes require a native image or stencil association\n");
 	}
+	WatchAddressLog("image-commit-gpu-write", image.info.data.address, image.info.data.size,
+	                image.gpu_write_serial);
 	image.ClearBufferModified();
 	image.RefreshComplete();
 	image.MarkGpuModified();
