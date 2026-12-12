@@ -174,8 +174,69 @@ struct ReadbackChange {
 };
 ReadbackChange g_readback_change;
 
+// KYTY_READBACK_LOG=N: log up to N readbacks done for guest CPU access (not the GPU thread) that
+// change guest memory: reason, range, how many bytes change, and the first changed 16 bytes before
+// and after as floats and hex. At most 16 lines per 4 KiB page per second, so one hot page cannot
+// use the whole budget. Shows which GPU results the game's CPU code consumes, and their values.
+uint32_t ReadbackLogBudget() {
+	static const uint32_t budget = [] {
+		const char* text = std::getenv("KYTY_READBACK_LOG");
+		return text == nullptr ? 0u : static_cast<uint32_t>(std::strtoul(text, nullptr, 10));
+	}();
+	return budget;
+}
+
+void LogReadback(const char* reason, uint64_t vaddr, const uint8_t* old_bytes,
+                 const uint8_t* new_bytes, uint64_t size) {
+	uint64_t changed = 0, first = size;
+	for (uint64_t i = 0; i < size; i++) {
+		if (old_bytes[i] != new_bytes[i]) {
+			changed++;
+			first = std::min(first, i);
+		}
+	}
+	if (changed == 0) return;
+	static std::atomic<uint32_t>                                   logged {0};
+	static std::mutex                                              mutex;
+	static std::unordered_map<uint64_t, std::pair<int64_t, uint32_t>> per_page;
+	const auto at  = Common::AlignDown(vaddr + first, uint64_t {16});
+	const auto sec = std::chrono::duration_cast<std::chrono::seconds>(
+	                     std::chrono::steady_clock::now().time_since_epoch())
+	                     .count();
+	{
+		std::scoped_lock lock {mutex};
+		auto& [page_sec, count] = per_page[at >> 12u];
+		if (page_sec != sec) {
+			page_sec = sec;
+			count    = 0;
+		}
+		if (++count > 16u) return;
+	}
+	if (logged.fetch_add(1) >= ReadbackLogBudget()) return;
+	float    before[4] {}, after[4] {};
+	uint32_t before_u[4] {}, after_u[4] {};
+	const auto offset = at - vaddr;
+	const auto n      = std::min<uint64_t>(16, size - std::min<uint64_t>(offset, size));
+	std::memcpy(before, old_bytes + offset, n);
+	std::memcpy(after, new_bytes + offset, n);
+	std::memcpy(before_u, old_bytes + offset, n);
+	std::memcpy(after_u, new_bytes + offset, n);
+	LOGF("ReadbackLog: %s range=0x%" PRIx64 "+0x%" PRIx64 " changed=%" PRIu64 " at=0x%" PRIx64
+	     " old=[%g %g %g %g] new=[%g %g %g %g] oldx=%08x.%08x.%08x.%08x newx=%08x.%08x.%08x.%08x\n",
+	     reason, vaddr, size, changed, at, before[0], before[1], before[2], before[3], after[0],
+	     after[1], after[2], after[3], before_u[0], before_u[1], before_u[2], before_u[3], after_u[0],
+	     after_u[1], after_u[2], after_u[3]);
+}
+
 // Writes bytes into guest memory where a precise access may have a page open.
 void PublishBacking(uint64_t vaddr, const void* data, uint64_t size) {
+	if (ReadbackLogBudget() != 0 && !Libs::Graphics::GuestGpu::IsGpuThread()) {
+		std::vector<uint8_t> old_bytes(size);
+		if (Libs::LibKernel::Memory::TryReadBacking(vaddr, old_bytes.data(), size)) {
+			LogReadback(t_readback_reason, vaddr, old_bytes.data(),
+			            static_cast<const uint8_t*>(data), size);
+		}
+	}
 	if (ReadbackChangeEnabled()) {
 		std::vector<uint8_t> old_bytes(size);
 		if (Libs::LibKernel::Memory::TryReadBacking(vaddr, old_bytes.data(), size)) {
