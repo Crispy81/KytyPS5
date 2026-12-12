@@ -10,6 +10,8 @@
 #include "updateChecker.h"
 
 #include <QApplication>
+#include <QEvent>
+#include <QHideEvent>
 #include <QByteArray>
 #include <QCheckBox>
 #include <QComboBox>
@@ -491,6 +493,23 @@ void MainDialog::ReadSettings(QSettings& s) {
 void MainDialog::resizeEvent(QResizeEvent* event) {
 	emit Resize();
 	QDialog::resizeEvent(event);
+}
+
+// The window state can change after the resize that goes with it, and moving the window resizes
+// nothing: save again when the state settles and when the window closes, so it reopens as it was
+// left rather than as of its last resize.
+void MainDialog::changeEvent(QEvent* event) {
+	QDialog::changeEvent(event);
+	if (event->type() == QEvent::WindowStateChange && !isMinimized()) {
+		emit Resize();
+	}
+}
+
+void MainDialog::hideEvent(QHideEvent* event) {
+	if (!isMinimized()) {
+		emit Resize();
+	}
+	QDialog::hideEvent(event);
 }
 
 void MainDialogPrivate::WriteSettings(QSettings& s) {
