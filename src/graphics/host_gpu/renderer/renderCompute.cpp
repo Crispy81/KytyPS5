@@ -843,6 +843,17 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	if (DebugFullBarriers()) {
 		DebugFullBarrier(vk_buffer);
 	}
+	{
+		// The arguments are read at the draw-indirect stage, which the shader-write hazard
+		// barrier above does not reach: earlier GPU writes of them (a compute pass counting the
+		// work) must be visible to the indirect read, or the dispatch uses a stale group count.
+		const vk::MemoryBarrier args_barrier {
+		    .srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+		    .dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead};
+		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+		                          vk::PipelineStageFlagBits::eDrawIndirect, vk::DependencyFlags {}, 1,
+		                          &args_barrier, 0, nullptr, 0, nullptr);
+	}
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	m_context.GetCommandScheduler().TraceGpuWork("dispatch-indirect", program.shader_hash, mode,
 	                                             args_addr, 0, 0);
