@@ -192,6 +192,8 @@ public:
 	uint64_t         tick_accessed_last = 0;
 	// KYTY_REUPLOAD_TEXTURES test: the GC tick of the last forced upload.
 	uint64_t         forced_upload_tick = ~uint64_t {0};
+	// Guest bytes of each layer when the first CPU write faulted (track_array_layer_writes).
+	std::vector<uint64_t> layer_hashes;
 	size_t           lru_id             = 0;
 	// Counts GPU write bindings; a raw buffer read already given the image's data at this count
 	// skips the download.

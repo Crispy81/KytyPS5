@@ -110,6 +110,13 @@ static void ApplyTitleDefaults() {
 		Config::ForceReadbackLinearImages();
 		Log::WriteToConsoleAndLog("Title defaults: linear image readback on for PPSA03845\n");
 	}
+	// The Callisto Protocol (PPSA03352) writes each reflection capture into its cube array on the
+	// CPU, one face after another. Only the first face's page faults before the image stops being
+	// tracked, so the other five faces kept stale bytes and the reflections glared.
+	if (title_id == "PPSA03352" && !Config::TrackArrayLayerWritesEnabled()) {
+		Config::ForceTrackArrayLayerWrites();
+		Log::WriteToConsoleAndLog("Title defaults: array layer write tracking on for PPSA03352\n");
+	}
 }
 
 static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& param_json,

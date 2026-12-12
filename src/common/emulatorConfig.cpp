@@ -230,6 +230,14 @@ void ForceReadbackLinearImages() {
 	g_config->readback_linear_images = true;
 }
 
+bool TrackArrayLayerWritesEnabled() {
+	return g_config->track_array_layer_writes;
+}
+
+void ForceTrackArrayLayerWrites() {
+	g_config->track_array_layer_writes = true;
+}
+
 bool ReadbackTiledImagesEnabled() {
 	return g_config->readback_tiled_images;
 }

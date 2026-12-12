@@ -518,6 +518,7 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
       m_tiler(graphics, scheduler, buffer_cache.GetUtilityBuffer(MemoryUsage::Stream)),
       m_buffer_cache(buffer_cache), m_resolve_cache(resolve_cache),
       m_readback_linear_images(Config::ReadbackLinearImagesEnabled()),
+      m_track_layer_writes(Config::TrackArrayLayerWritesEnabled()),
       m_readback_tiled_images(Config::ReadbackTiledImagesEnabled()),
       m_readback_storage_images(Config::ReadbackStorageImagesEnabled()) {
 	if (m_graphics.CanReportMemoryUsage()) {
@@ -1560,9 +1561,33 @@ void TextureCache::InitializeImage(ImageId id) {
 	image.RefreshComplete();
 }
 
+// One hash per layer of the guest bytes; zero for a layer past the image's own mapping, whose bytes
+// belong to unrelated allocations.
+static std::vector<uint64_t> HashImageLayers(const ImageInfo& info) {
+	const auto layers = info.resources.layers;
+	if (layers < 2 || info.data.size % layers != 0) {
+		return {};
+	}
+	const auto stride = info.data.size / layers;
+	const auto extent = Libs::LibKernel::Memory::MappingExtent(info.data.address);
+	std::vector<uint64_t> hashes(layers, 0);
+	std::vector<uint8_t>  bytes(static_cast<size_t>(stride));
+	for (uint32_t layer = 0; layer < layers; layer++) {
+		if (extent != 0 && (layer + 1) * stride > extent) {
+			break;
+		}
+		if (Libs::LibKernel::Memory::CopySparseMemory(info.data.address + layer * stride, bytes.data(),
+		                                              stride)) {
+			hashes[layer] = XXH3_64bits(bytes.data(), bytes.size()) | 1u;
+		}
+	}
+	return hashes;
+}
+
 bool TextureCache::UploadCpuDirtyLayers(ImageId id) {
 	auto&       image = m_slot_images[id];
 	const auto& info  = image.info;
+	const auto  before_write = std::exchange(image.layer_hashes, {});
 	// A texture array can describe more layers than its allocation holds, so its range covers
 	// unrelated memory. A CPU write there must not replace the layers the GPU rendered.
 	const auto layers = info.resources.layers;
@@ -1590,7 +1615,24 @@ bool TextureCache::UploadCpuDirtyLayers(ImageId id) {
 			return false;
 		}
 	}
+	// The first fault untracked the whole image, so later CPU writes to other layers went unseen:
+	// also upload every layer whose guest bytes changed since that fault.
+	std::vector<uint32_t> upload_layers;
 	for (uint32_t layer = first; layer <= last; layer++) {
+		upload_layers.push_back(layer);
+	}
+	uint32_t changed = 0;
+	if (before_write.size() == layers) {
+		const auto now = HashImageLayers(info);
+		for (uint32_t layer = 0; layer < layers && now.size() == layers; layer++) {
+			if ((layer < first || layer > last) && before_write[layer] != 0 && now[layer] != 0 &&
+			    before_write[layer] != now[layer]) {
+				upload_layers.push_back(layer);
+				changed++;
+			}
+		}
+	}
+	for (const auto layer: upload_layers) {
 		ImageInfo part     = info;
 		part.data          = {info.data.address + layer * stride, stride};
 		part.resources     = {info.resources.levels, 1};
@@ -1609,9 +1651,9 @@ bool TextureCache::UploadCpuDirtyLayers(ImageId id) {
 	static std::unordered_map<uint64_t, uint32_t> logged;
 	if (++logged[info.data.address] <= 3u && logged.size() <= 1024u) {
 		LOGF("LayerUpload: frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " %s %ux%u layers=%u-%u of %u"
-		     " kept GPU layers\n",
+		     " +%u changed, kept GPU layers\n",
 		     m_gc_tick, id.index, info.data.address, vk::to_string(info.pixel_format).c_str(),
-		     info.extent.width, info.extent.height, first, last, layers);
+		     info.extent.width, info.extent.height, first, last, layers, changed);
 	}
 	return true;
 }
@@ -2739,6 +2781,12 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 	for (const auto id: image_ids) {
 		auto& owner = m_slot_images[id];
 		if (owner.Overlaps(address, size)) {
+			// The bytes still hold what the faulting write replaces: hash them to find the layers
+			// written while the image is untracked.
+			if (m_track_layer_writes && !owner.IsCpuDirty() && owner.IsGpuModified() &&
+			    !owner.info.IsBlock()) {
+				owner.layer_hashes = HashImageLayers(owner.info);
+			}
 			owner.MarkCpuDirtyRange(address, size);
 			UntrackImage(id);
 			continue;
