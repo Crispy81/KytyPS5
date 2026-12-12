@@ -740,6 +740,16 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	if (entry == m_program_cache.end()) {
 		DumpShader(params.code, fmt::format("original/{}_{:016x}.bin",
 		                                    ShaderRecompiler::StageName(options.stage), params.hash));
+		// The raw words too, to check an instruction's encoding against the decoded listing.
+		if (std::ranges::find(dump_hashes, params.hash) != dump_hashes.end()) {
+			std::string line;
+			for (size_t i = 0; i < params.code.size(); i++) {
+				if (i % 8 == 0) line += fmt::format("{}0x{:08x}:", i == 0 ? "" : "\n", i * 4);
+				line += fmt::format(" {:08x}", params.code[i]);
+			}
+			LOGF("ShaderRaw 0x%016" PRIx64 " (%zu words):\n%s\n", params.hash, params.code.size(),
+			     line.c_str());
+		}
 		source = ShaderRecompiler::PrepareShaderSource(params.code, options);
 		if (source.unsupported_call_pc != UINT32_MAX) {
 			PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
