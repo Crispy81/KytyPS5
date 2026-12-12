@@ -181,6 +181,8 @@ bool GpuAssistedValidationEnabled();
 
 bool RenderDocEnabled();
 bool ReadbackLinearImagesEnabled();
+// Per-title defaults: turns linear image readback on for this run (see emulator.cpp).
+void ForceReadbackLinearImages();
 bool ReadbackTiledImagesEnabled();
 bool ReadbackStorageImagesEnabled();
 bool SyncRawImageBuffersEnabled();

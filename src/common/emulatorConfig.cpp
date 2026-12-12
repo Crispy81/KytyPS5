@@ -226,6 +226,10 @@ bool ReadbackLinearImagesEnabled() {
 	return g_config->readback_linear_images;
 }
 
+void ForceReadbackLinearImages() {
+	g_config->readback_linear_images = true;
+}
+
 bool ReadbackTiledImagesEnabled() {
 	return g_config->readback_tiled_images;
 }
