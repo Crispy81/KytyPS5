@@ -113,7 +113,6 @@ public:
 	}
 
 	void RefreshComplete() {
-		layer_hashes.clear();
 		m_cpu_dirty       = false;
 		m_maybe_cpu_dirty = false;
 		m_cpu_dirty_begin = 0;

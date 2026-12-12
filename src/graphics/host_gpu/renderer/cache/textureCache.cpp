@@ -1561,16 +1561,21 @@ void TextureCache::InitializeImage(ImageId id) {
 	image.RefreshComplete();
 }
 
-// One hash per layer of the guest bytes; zero for a layer that is not mapped.
+// One hash per layer of the guest bytes; zero for a layer past the image's own mapping, whose bytes
+// belong to unrelated allocations.
 static std::vector<uint64_t> HashImageLayers(const ImageInfo& info) {
 	const auto layers = info.resources.layers;
 	if (layers < 2 || info.data.size % layers != 0) {
 		return {};
 	}
 	const auto stride = info.data.size / layers;
+	const auto extent = Libs::LibKernel::Memory::MappingExtent(info.data.address);
 	std::vector<uint64_t> hashes(layers, 0);
 	std::vector<uint8_t>  bytes(static_cast<size_t>(stride));
 	for (uint32_t layer = 0; layer < layers; layer++) {
+		if (extent != 0 && (layer + 1) * stride > extent) {
+			break;
+		}
 		if (Libs::LibKernel::Memory::CopySparseMemory(info.data.address + layer * stride, bytes.data(),
 		                                              stride)) {
 			hashes[layer] = XXH3_64bits(bytes.data(), bytes.size()) | 1u;
@@ -1586,28 +1591,22 @@ bool TextureCache::UploadCpuDirtyLayers(ImageId id) {
 	// A texture array can describe more layers than its allocation holds, so its range covers
 	// unrelated memory. A CPU write there must not replace the layers the GPU rendered.
 	const auto layers = info.resources.layers;
-	if (!image.IsGpuModified() || image.IsBufferModified() || image.depth_id || layers < 2 ||
-	    info.data.size % layers != 0 || !info.IsTiled() || info.IsVolume() || info.IsDepth() ||
-	    info.IsBlock() || info.HasMetadata() || info.samples != 1) {
+	if (!image.IsGpuModified() || image.IsBufferModified() || image.IsMaybeCpuDirty() ||
+	    image.depth_id || layers < 2 || info.data.size % layers != 0 || !info.IsTiled() ||
+	    info.IsVolume() || info.IsDepth() || info.IsBlock() || info.HasMetadata() ||
+	    info.samples != 1 || image.CpuDirtyEnd() == UINT64_MAX ||
+	    image.CpuDirtyBegin() >= image.CpuDirtyEnd()) {
 		return false;
 	}
-	// With layer hashes (track_array_layer_writes) the changed layers are known even when the
-	// write range is not.
-	const bool diff         = before_write.size() == layers;
-	const bool range_known  = !image.IsMaybeCpuDirty() && image.CpuDirtyEnd() != UINT64_MAX &&
-	                         image.CpuDirtyBegin() < image.CpuDirtyEnd();
-	const auto stride       = info.data.size / layers;
-	uint32_t   first        = 1;
-	uint32_t   last         = 0;
-	if (range_known) {
-		const auto begin = std::max(image.CpuDirtyBegin(), info.data.address) - info.data.address;
-		const auto end   = std::min(image.CpuDirtyEnd(), info.data.End()) - info.data.address;
-		if (begin < end) {
-			first = static_cast<uint32_t>(begin / stride);
-			last  = static_cast<uint32_t>((end - 1) / stride);
-		}
+	const auto stride = info.data.size / layers;
+	const auto begin  = std::max(image.CpuDirtyBegin(), info.data.address) - info.data.address;
+	const auto end    = std::min(image.CpuDirtyEnd(), info.data.End()) - info.data.address;
+	if (begin >= end) {
+		return false;
 	}
-	if (!diff && (first > last || (first == 0 && last + 1 >= layers))) {
+	const auto first = static_cast<uint32_t>(begin / stride);
+	const auto last  = static_cast<uint32_t>((end - 1) / stride);
+	if (first == 0 && last + 1 >= layers) {
 		return false;
 	}
 	for (uint32_t level = 0; level < info.resources.levels; level++) {
@@ -1626,8 +1625,7 @@ bool TextureCache::UploadCpuDirtyLayers(ImageId id) {
 	if (before_write.size() == layers) {
 		const auto now = HashImageLayers(info);
 		for (uint32_t layer = 0; layer < layers && now.size() == layers; layer++) {
-			if ((first > last || layer < first || layer > last) && before_write[layer] != 0 &&
-			    now[layer] != 0 &&
+			if ((layer < first || layer > last) && before_write[layer] != 0 && now[layer] != 0 &&
 			    before_write[layer] != now[layer]) {
 				upload_layers.push_back(layer);
 				changed++;
@@ -1650,9 +1648,8 @@ bool TextureCache::UploadCpuDirtyLayers(ImageId id) {
 		image.Upload(copies, texels.buffer, texels.offset, texels.size);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, texels.size);
 	}
-	static std::unordered_map<uint64_t, uint32_t> logged;
-	if (++logged[info.data.address ^ (uint64_t {first} << 48u) ^ (uint64_t {changed} << 40u)] <= 2u &&
-	    logged.size() <= 4096u) {
+	static std::atomic<uint32_t> logged {0};
+	if (logged.fetch_add(1, std::memory_order_relaxed) < 1500u) {
 		// Each uploaded layer as layer:nonfinite/max |value| of its 16-bit float guest words.
 		std::string detail;
 		const bool  half = info.pixel_format == vk::Format::eR16G16B16A16Sfloat;
@@ -2806,7 +2803,7 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 		if (owner.Overlaps(address, size)) {
 			// The bytes still hold what the faulting write replaces: hash them to find the layers
 			// written while the image is untracked.
-			if (m_track_layer_writes && owner.layer_hashes.empty() && owner.IsGpuModified() &&
+			if (m_track_layer_writes && !owner.IsCpuDirty() && owner.IsGpuModified() &&
 			    !owner.info.IsBlock()) {
 				owner.layer_hashes = HashImageLayers(owner.info);
 			}
@@ -2821,10 +2818,6 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 		} else if (image_begin < page_begin) {
 			UntrackImageTail(id);
 		} else {
-			if (m_track_layer_writes && owner.layer_hashes.empty() && owner.IsGpuModified() &&
-			    !owner.info.IsBlock()) {
-				owner.layer_hashes = HashImageLayers(owner.info);
-			}
 			MarkAsMaybeDirty(id, owner);
 		}
 	}
