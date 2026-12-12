@@ -174,7 +174,7 @@ struct ReadbackChange {
 };
 ReadbackChange g_readback_change;
 
-// KYTY_READBACK_LOG=N: log up to N readbacks done for guest CPU access (not the GPU thread) that
+// KYTY_READBACK_LOG=N: log up to N readbacks done for guest CPU access (by reason) that
 // change guest memory: reason, range, how many bytes change, and the first changed 16 bytes before
 // and after as floats and hex. At most 16 lines per 4 KiB page per second, so one hot page cannot
 // use the whole budget. Shows which GPU results the game's CPU code consumes, and their values.
@@ -230,7 +230,10 @@ void LogReadback(const char* reason, uint64_t vaddr, const uint8_t* old_bytes,
 
 // Writes bytes into guest memory where a precise access may have a page open.
 void PublishBacking(uint64_t vaddr, const void* data, uint64_t size) {
-	if (ReadbackLogBudget() != 0 && !Libs::Graphics::GuestGpu::IsGpuThread()) {
+	// Readbacks for a guest CPU access run on the GPU thread too (SendCommandSync); their reason
+	// says who asked. GPU-thread reasons are the GPU's own reads.
+	if (ReadbackLogBudget() != 0 &&
+	    std::string_view {t_readback_reason}.substr(0, 10) != "gpu-thread") {
 		std::vector<uint8_t> old_bytes(size);
 		if (Libs::LibKernel::Memory::TryReadBacking(vaddr, old_bytes.data(), size)) {
 			LogReadback(t_readback_reason, vaddr, old_bytes.data(),
