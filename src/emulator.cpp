@@ -113,9 +113,15 @@ static void ApplyTitleDefaults() {
 	// The Callisto Protocol (PPSA03352) writes each reflection capture into its cube array on the
 	// CPU, one face after another. Only the first face's page faults before the image stops being
 	// tracked, so the other five faces kept stale bytes and the reflections glared.
-	if (title_id == "PPSA03352" && !Config::TrackArrayLayerWritesEnabled()) {
+	// PPSA03351 is the US release, PPSA03352 the European one; the title name catches the rest.
+	std::string title_name;
+	const bool  callisto = title_id == "PPSA03351" || title_id == "PPSA03352" ||
+	                      (Loader::SystemContentParamSfoGetString("TITLE", &title_name) &&
+	                       title_name.find("Callisto Protocol") != std::string::npos);
+	if (callisto && !Config::TrackArrayLayerWritesEnabled()) {
 		Config::ForceTrackArrayLayerWrites();
-		Log::WriteToConsoleAndLog("Title defaults: array layer write tracking on for PPSA03352\n");
+		Log::WriteToConsoleAndLog("Title defaults: array layer write tracking on for " + title_id +
+		                          "\n");
 	}
 }
 
