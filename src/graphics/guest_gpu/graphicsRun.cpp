@@ -460,8 +460,10 @@ std::atomic<uint64_t> g_enqueue_seq {0};
 std::atomic<uint64_t> g_processing_seq {0};
 std::atomic<uint64_t> g_enqueued_flips {0};
 std::atomic<uint64_t> g_completed_seq {0};
+// Bumped whenever the command processor finds no submission it can run (all wait on something).
+std::atomic<uint64_t> g_stall_epoch {0};
 // KYTY_SYNC_SUBMIT=1: a guest thread that hands commands to the GPU waits until the command
-// processor has taken them (or 100 ms pass, for work that waits on the CPU), so CPU reads made
+// processor has taken them (or it stalls, or 100 ms pass, for work that waits on the CPU), so CPU reads made
 // after a submission see its GPU writes. A/B test for CPU-ahead-of-GPU timing; slow.
 bool SyncSubmit() {
 	static const bool enabled = [] {
@@ -470,10 +472,11 @@ bool SyncSubmit() {
 	}();
 	return enabled;
 }
-void WaitSubmissionTaken(uint64_t seq) {
+void WaitSubmissionTaken(uint64_t seq, uint64_t epoch) {
 	if (!SyncSubmit() || GuestGpu::IsGpuThread() || CommandScheduler::InDeferredOperation()) return;
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
 	while (g_completed_seq.load(std::memory_order_acquire) < seq) {
+		if (g_stall_epoch.load(std::memory_order_acquire) != epoch) return;
 		if (std::chrono::steady_clock::now() > deadline) {
 			static std::atomic<uint32_t> logged {0};
 			if (logged.fetch_add(1) < 50u) {
@@ -505,7 +508,8 @@ uint64_t GuestGpu::ProcessingSequence() noexcept {
 }
 
 void GuestGpu::Enqueue(Submission submission) {
-	uint64_t seq = 0;
+	uint64_t seq   = 0;
+	uint64_t epoch = 0;
 	{
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
@@ -514,12 +518,13 @@ void GuestGpu::Enqueue(Submission submission) {
 		g_enqueued_flips.fetch_add(1, std::memory_order_acq_rel);
 	}
 	submission.enqueue_flip = g_enqueued_flips.load(std::memory_order_acquire);
-	seq = submission.enqueue_seq;
+	seq   = submission.enqueue_seq;
+	epoch = g_stall_epoch.load(std::memory_order_acquire);
 	m_queues[submission.queue_id].push_back(std::move(submission));
 	m_submission_count++;
 	m_work_available.Signal();
 	}
-	WaitSubmissionTaken(seq);
+	WaitSubmissionTaken(seq, epoch);
 }
 
 void GuestGpu::WaitForIdle() {
@@ -602,6 +607,7 @@ void GuestGpu::ThreadRun(void* data) {
 					g_queue_frame.queues |= 1u << ((selected_queue - 1) % 32);
 				}
 				if (selected_queue < 0) {
+					g_stall_epoch.fetch_add(1, std::memory_order_acq_rel);
 					gpu->m_processing = false;
 					gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
 					for (auto& queue: gpu->m_queues) {
