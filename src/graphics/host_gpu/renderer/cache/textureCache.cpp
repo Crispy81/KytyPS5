@@ -26,6 +26,8 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
+#include <map>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -3000,13 +3002,77 @@ bool TextureCache::WriteBackImages() {
 	return m_readback_storage_images && DownloadQueuedImages();
 }
 
+// KYTY_IMAGE_READBACK_LOG=1: log each image written back to guest memory the first time (address,
+// format, extent, tiling, size), then every 10 s the images written back most, in bytes per
+// second. KYTY_LINEAR_READBACK_MAX=<bytes>: write back only linear images up to that size.
+static bool ImageReadbackLogEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_IMAGE_READBACK_LOG");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+static uint64_t LinearReadbackMax() {
+	static const uint64_t max = [] {
+		const char* text = std::getenv("KYTY_LINEAR_READBACK_MAX");
+		return text == nullptr ? uint64_t {0} : static_cast<uint64_t>(std::strtoull(text, nullptr, 10));
+	}();
+	return max;
+}
+static void LogImageReadback(const Image& image) {
+	struct Entry {
+		std::string text;
+		uint64_t    count = 0, bytes = 0;
+	};
+	static std::map<std::tuple<uint64_t, int, uint32_t, uint32_t>, Entry> seen;
+	static auto start = std::chrono::steady_clock::now();
+	const auto& info  = image.info;
+	auto [it, inserted] = seen.try_emplace(
+	    std::make_tuple(info.data.address, static_cast<int>(info.pixel_format), info.extent.width,
+	                    info.extent.height));
+	if (inserted) {
+		it->second.text = fmt::format("addr=0x{:x} size=0x{:x} {} {}x{}x{} layers={} mips={} {} rt={}",
+		                              info.data.address, info.data.size,
+		                              vk::to_string(info.pixel_format), info.extent.width,
+		                              info.extent.height, info.extent.depth, info.resources.layers,
+		                              info.resources.levels, info.IsTiled() ? "tiled" : "linear",
+		                              image.usage.render_target ? 1 : 0);
+		if (seen.size() <= 500) LOGF("ImageReadback: new %s\n", it->second.text.c_str());
+	}
+	it->second.count++;
+	it->second.bytes += info.data.size;
+	const auto now = std::chrono::steady_clock::now();
+	if (now - start < std::chrono::seconds(10)) return;
+	const double secs = std::chrono::duration<double>(now - start).count();
+	std::vector<const Entry*> top;
+	for (const auto& [key, entry]: seen) {
+		if (entry.count != 0) top.push_back(&entry);
+	}
+	std::ranges::sort(top, [](const Entry* a, const Entry* b) { return a->bytes > b->bytes; });
+	for (size_t i = 0; i < top.size() && i < 15; i++) {
+		LOGF("ImageReadback: top %.1f/s %.0f KB/s %s\n", static_cast<double>(top[i]->count) / secs,
+		     static_cast<double>(top[i]->bytes) / secs / 1024.0, top[i]->text.c_str());
+	}
+	for (auto& [key, entry]: seen) {
+		entry.count = 0;
+		entry.bytes = 0;
+	}
+	start = now;
+}
+
 bool TextureCache::DownloadQueuedImages() {
 	std::scoped_lock lock {m_lock};
 	bool             downloaded = false;
 	for (const auto id: m_download_images) {
-		if (m_slot_images[id].IsGpuModified()) {
-			downloaded |= DownloadImageMemory(id);
+		auto& image = m_slot_images[id];
+		if (!image.IsGpuModified()) continue;
+		if (LinearReadbackMax() != 0 && !image.info.IsTiled() &&
+		    image.info.data.size > LinearReadbackMax()) {
+			continue;
 		}
+		const bool done = DownloadImageMemory(id);
+		if (done && ImageReadbackLogEnabled()) LogImageReadback(image);
+		downloaded |= done;
 	}
 	m_download_images.clear();
 	return downloaded;
