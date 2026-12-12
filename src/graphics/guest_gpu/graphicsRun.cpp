@@ -35,6 +35,7 @@
 #include <mutex>
 #include <semaphore>
 #include <thread>
+#include <chrono>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -458,6 +459,32 @@ namespace {
 std::atomic<uint64_t> g_enqueue_seq {0};
 std::atomic<uint64_t> g_processing_seq {0};
 std::atomic<uint64_t> g_enqueued_flips {0};
+std::atomic<uint64_t> g_completed_seq {0};
+// KYTY_SYNC_SUBMIT=1: a guest thread that hands commands to the GPU waits until the command
+// processor has taken them (or 100 ms pass, for work that waits on the CPU), so CPU reads made
+// after a submission see its GPU writes. A/B test for CPU-ahead-of-GPU timing; slow.
+bool SyncSubmit() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_SYNC_SUBMIT");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+void WaitSubmissionTaken(uint64_t seq) {
+	if (!SyncSubmit() || GuestGpu::IsGpuThread() || CommandScheduler::InDeferredOperation()) return;
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+	while (g_completed_seq.load(std::memory_order_acquire) < seq) {
+		if (std::chrono::steady_clock::now() > deadline) {
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1) < 50u) {
+				LOGF("SyncSubmit: submission %" PRIu64 " not taken after 100 ms (taken %" PRIu64 ")\n",
+				     seq, g_completed_seq.load());
+			}
+			return;
+		}
+		std::this_thread::yield();
+	}
+}
 // KYTY_LATE_WRITE=1 also logs `QueueLag:` when a flip is processed while a compute queue still
 // holds a submission handed over two or more flips earlier (first 500).
 bool QueueLagEnabled() {
@@ -478,6 +505,8 @@ uint64_t GuestGpu::ProcessingSequence() noexcept {
 }
 
 void GuestGpu::Enqueue(Submission submission) {
+	uint64_t seq = 0;
+	{
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
 	submission.enqueue_seq = g_enqueue_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -485,9 +514,12 @@ void GuestGpu::Enqueue(Submission submission) {
 		g_enqueued_flips.fetch_add(1, std::memory_order_acq_rel);
 	}
 	submission.enqueue_flip = g_enqueued_flips.load(std::memory_order_acquire);
+	seq = submission.enqueue_seq;
 	m_queues[submission.queue_id].push_back(std::move(submission));
 	m_submission_count++;
 	m_work_available.Signal();
+	}
+	WaitSubmissionTaken(seq);
 }
 
 void GuestGpu::WaitForIdle() {
@@ -630,6 +662,12 @@ void GuestGpu::ThreadRun(void* data) {
 			return gpu->Process(submission);
 		}();
 
+		if (complete) {
+			auto done = g_completed_seq.load(std::memory_order_relaxed);
+			while (done < submission.enqueue_seq &&
+			       !g_completed_seq.compare_exchange_weak(done, submission.enqueue_seq)) {
+			}
+		}
 		Common::LockGuard lock(gpu->m_queue_mutex);
 		if (!complete) {
 			if (submission.queue_id != 0) {
