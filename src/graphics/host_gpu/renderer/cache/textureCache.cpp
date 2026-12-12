@@ -649,6 +649,15 @@ ImageId TextureCache::InsertImage(const ImageInfo& info) {
 			     static_cast<uint32_t>(info.type), t_image_origin.kind, words.c_str());
 		}
 	}
+	// The Callisto Protocol grows its reflection-probe cube array by creating a bigger one, which
+	// a compute copy fills with the old slices; the new slots hold stale bytes of whatever used
+	// the memory before (movie data) until a capture is written there, and the glare/speckles
+	// sample them. Such arrays, first seen as a storage target, start from zeros.
+	if (m_track_layer_writes && std::strcmp(t_image_origin.kind, "storage") == 0 &&
+	    info.resources.layers >= 6 && info.IsTiled() && !info.IsBlock() && !info.IsDepth() &&
+	    !info.IsVolume() && !info.HasMetadata() && info.samples == 1) {
+		m_slot_images[id].zero_init = true;
+	}
 	t_image_origin = {};
 	return id;
 }
@@ -1510,6 +1519,24 @@ void TextureCache::InitializeImage(ImageId id) {
 		return;
 	}
 	if (image.info.samples > 1) {
+		return;
+	}
+	if (std::exchange(image.zero_init, false)) {
+		vk::ClearValue clear {};
+		clear.color = vk::ClearColorValue {std::array<float, 4> {0.0f, 0.0f, 0.0f, 0.0f}};
+		ClearImage(m_scheduler.Current(), id, image.backing.format,
+		           {vk::ImageAspectFlagBits::eColor, 0, image.info.resources.levels, 0,
+		            image.info.resources.layers},
+		           clear);
+		image.ClearBufferModified();
+		image.RefreshComplete();
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 64u) {
+			LOGF("ZeroInit: frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " %s %ux%u layers=%u\n",
+			     m_gc_tick, id.index, image.info.data.address,
+			     vk::to_string(image.info.pixel_format).c_str(), image.info.extent.width,
+			     image.info.extent.height, image.info.resources.layers);
+		}
 		return;
 	}
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
