@@ -194,6 +194,8 @@ bool SyncRawImageBuffersEnabled();
 uint32_t GetFlushDraws();
 bool TessellationEnabled();
 bool OcclusionQueriesEnabled();
+// Per-title default: occlusion queries off (see emulator.cpp).
+void ForceOcclusionQueriesOff();
 bool RelaxedShaderFloatEnabled();
 bool NativeRtEnabled();
 bool LodStatsEnabled();

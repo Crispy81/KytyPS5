@@ -120,6 +120,12 @@ static void ApplyTitleDefaults() {
 		Log::WriteToConsoleAndLog("Title defaults: array layer write tracking on for " + title_id +
 		                          "\n");
 	}
+	// With occlusion queries on, its lights flicker on and off; with them off (the launcher
+	// checkbox, tested 2026-12-13) the lights stay solid.
+	if ((title_id == "PPSA03351" || title_id == "PPSA03352") && Config::OcclusionQueriesEnabled()) {
+		Config::ForceOcclusionQueriesOff();
+		Log::WriteToConsoleAndLog("Title defaults: occlusion queries off for " + title_id + "\n");
+	}
 }
 
 static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& param_json,

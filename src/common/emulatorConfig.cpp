@@ -262,6 +262,10 @@ bool OcclusionQueriesEnabled() {
 	return g_config->occlusion_queries_enabled;
 }
 
+void ForceOcclusionQueriesOff() {
+	g_config->occlusion_queries_enabled = false;
+}
+
 bool RelaxedShaderFloatEnabled() {
 	return g_config->relaxed_shader_float;
 }
