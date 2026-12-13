@@ -148,6 +148,10 @@ static void ApplyTitleDefaults() {
 	if (title_id == "PPSA03396") {
 		Config::ForceRewatchAfterMprotect();
 		Log::WriteToConsoleAndLog("Title defaults: page watches restored after mprotect for " + title_id + "\n");
+		// Its decal pixel shaders pick a texture from a table at a raw address by an index read
+		// from vertex data; nothing in the shader bounds it, so resource tracking stopped.
+		Config::ForceUnboundedImageTableRows(4096);
+		Log::WriteToConsoleAndLog("Title defaults: unbounded image tables get 4096 heap rows for " + title_id + "\n");
 	}
 }
 

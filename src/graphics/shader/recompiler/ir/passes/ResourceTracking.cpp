@@ -1,11 +1,13 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
 
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cinttypes>
 #include <cmath>
@@ -3469,8 +3471,29 @@ private:
 				} else if (maximum < MaxIndirectDescriptorProbes)
 					indirect.key_count = Value(maximum + 1u);
 				else if (!ProgramLoopCount(key, indirect) && (sampler ||
-				         !MatchUniformizedMaterialKey(key, handle, indirect, material_source, MaterialKey::Guarded)))
-					return false;
+				         !MatchUniformizedMaterialKey(key, handle, indirect, material_source, MaterialKey::Guarded))) {
+					// No bound on the key at all: with a per-title row count, the table becomes an
+					// image heap of that many slots, like a bounded one (invalid T#s read as null).
+					const auto rows = UnboundedImageTableRows();
+					if (rows == 0u || rows > MaxIndirectDescriptorProbes || sampler ||
+					    !std::ranges::all_of(handle.Uses(), [](const Use& use) {
+						    return use.user->GetOpcode() == ValueOpcode::ImageSampleRaw;
+					    })) return false;
+					indirect.selector.reset();
+					indirect.key_count      = {};
+					indirect.selector_first = {};
+					indirect.selector_mask  = {};
+					indirect.table_maximum  = rows - 1u;
+					indirect.table_scalar   = true;
+					plan.table_read         = plan.reads[0];
+					plan.retain_reads       = true;
+					static std::atomic<uint32_t> logged {0};
+					if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+						LOGF("ResourceTracking: shader 0x%016" PRIx64 " image table with an unbounded "
+						     "key gets %u heap rows\n",
+						     m_program.shader_hash, rows);
+					}
+				}
 			}
 			if ((table_offset & 3u) != 0u) return false;
 		} else if (sampler && table_stride == 4u * sizeof(uint32_t) &&
@@ -4679,6 +4702,18 @@ UniformFillPlan RecognizePatternFill(Program& program, const Decoder::Program& d
 }
 
 } // namespace
+
+namespace {
+std::atomic<uint32_t> g_unbounded_image_table_rows {0};
+} // namespace
+
+void SetUnboundedImageTableRows(uint32_t rows) {
+	g_unbounded_image_table_rows.store(rows, std::memory_order_relaxed);
+}
+
+uint32_t UnboundedImageTableRows() {
+	return g_unbounded_image_table_rows.load(std::memory_order_relaxed);
+}
 
 void TrackResources(Program& program, const Decoder::Program& decoded, const CFG::Graph& native_cfg,
                     ShaderStageInputInfo input) {

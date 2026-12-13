@@ -29,6 +29,12 @@ namespace Libs::Graphics::ShaderRecompiler::IR {
 // Finite descriptor domains also bound the arithmetic used to prove their indices.
 constexpr uint32_t MaxIndirectDescriptorProbes = 65536u;
 
+// Rows an image table at a raw address gets when nothing in the shader bounds its key (a texture
+// index read from vertex data); its slots become an image heap. 0 (the default) keeps such a
+// shader failing resource tracking. Set per title by the pipeline cache.
+void     SetUnboundedImageTableRows(uint32_t rows);
+uint32_t UnboundedImageTableRows();
+
 enum class ResourceKind {
 	None,
 	ScalarBuffer,

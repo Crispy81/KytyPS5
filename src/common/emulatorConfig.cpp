@@ -275,6 +275,18 @@ void ForceRewatchAfterMprotect() {
 	g_config->rewatch_after_mprotect = true;
 }
 
+uint32_t UnboundedImageTableRows() {
+	// KYTY_IMAGE_TABLE_ROWS=N sets it for any title (0 = off).
+	if (const char* text = std::getenv("KYTY_IMAGE_TABLE_ROWS"); text != nullptr && *text != '\0') {
+		return static_cast<uint32_t>(std::strtoul(text, nullptr, 10));
+	}
+	return g_config->unbounded_image_table_rows;
+}
+
+void ForceUnboundedImageTableRows(uint32_t rows) {
+	g_config->unbounded_image_table_rows = rows;
+}
+
 bool SyncRawImageBuffersEnabled() {
 	return g_config->sync_raw_image_buffers;
 }
