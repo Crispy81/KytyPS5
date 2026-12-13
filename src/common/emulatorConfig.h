@@ -104,6 +104,7 @@ struct ConfigOptions {
 	bool                   stencil_from_r8_writes      = false;
 	bool                   rewatch_after_mprotect      = false;
 	uint32_t               unbounded_image_table_rows  = 0;
+	bool                   branch_phi_descriptors      = false;
 	bool                   sync_raw_image_buffers      = false;
 	uint32_t               flush_draws                 = 0; // 0 is off
 	bool                   tessellation_enabled        = false;
@@ -206,6 +207,9 @@ void ForceRewatchAfterMprotect();
 // Per-title defaults: rows given to a shader's image table whose key nothing bounds (0 = off).
 uint32_t UnboundedImageTableRows();
 void     ForceUnboundedImageTableRows(uint32_t rows);
+// Per-title defaults: descriptor words chosen by a uniform if/else are evaluated as a select.
+bool BranchPhiDescriptorsEnabled();
+void ForceBranchPhiDescriptors();
 bool SyncRawImageBuffersEnabled();
 uint32_t GetFlushDraws();
 bool TessellationEnabled();

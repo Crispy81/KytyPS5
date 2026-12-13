@@ -287,6 +287,18 @@ void ForceUnboundedImageTableRows(uint32_t rows) {
 	g_config->unbounded_image_table_rows = rows;
 }
 
+bool BranchPhiDescriptorsEnabled() {
+	// KYTY_BRANCH_PHI=1/0 overrides the title default.
+	if (const char* text = std::getenv("KYTY_BRANCH_PHI"); text != nullptr && *text != '\0') {
+		return *text != '0';
+	}
+	return g_config->branch_phi_descriptors;
+}
+
+void ForceBranchPhiDescriptors() {
+	g_config->branch_phi_descriptors = true;
+}
+
 bool SyncRawImageBuffersEnabled() {
 	return g_config->sync_raw_image_buffers;
 }

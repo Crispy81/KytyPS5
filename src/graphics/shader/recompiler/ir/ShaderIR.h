@@ -786,6 +786,11 @@ bool  EquivalentSelectorDomain(const ResourcePlan& program,
                                const DescriptorSource::IndirectDescriptor& left,
                                const DescriptorSource::IndirectDescriptor& right);
 Value ResolveInvariantPhi(const ResourcePlan& program, Value value);
+// A two-way Phi that merges an if-then or if-else on one block's condition reads as
+// Select(condition, on_true, on_false). Off unless SetBranchPhiDescriptors(true).
+bool ResolveBranchPhi(Value value, Value& condition, Value& on_true, Value& on_false);
+void SetBranchPhiDescriptors(bool enabled);
+bool BranchPhiDescriptors();
 Value ResolveActiveU32(Value value, Value active);
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

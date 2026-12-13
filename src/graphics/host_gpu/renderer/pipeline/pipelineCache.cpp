@@ -466,11 +466,12 @@ std::filesystem::path ShaderStorePath() {
 	}
 	// Shaders compiled with a forced image-table row count are stored apart, so changing it
 	// recompiles them.
+	std::string name = title_id;
 	if (const auto rows = Config::UnboundedImageTableRows(); rows != 0u) {
-		return std::filesystem::path("_PipelineCache") /
-		       (title_id + ".rows" + std::to_string(rows) + ".shaders");
+		name += ".rows" + std::to_string(rows);
 	}
-	return std::filesystem::path("_PipelineCache") / (title_id + ".shaders");
+	if (Config::BranchPhiDescriptorsEnabled()) name += ".phi";
+	return std::filesystem::path("_PipelineCache") / (name + ".shaders");
 }
 
 bool GraphicsPipelineKey::operator==(const GraphicsPipelineKey& other) const {
@@ -838,6 +839,7 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
       m_next_driver_cache_save(std::chrono::steady_clock::now() + DriverCacheSaveInterval) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	ShaderRecompiler::IR::SetUnboundedImageTableRows(Config::UnboundedImageTableRows());
+	ShaderRecompiler::IR::SetBranchPhiDescriptors(Config::BranchPhiDescriptorsEnabled());
 	InitializeDriverCache();
 	ShaderRecompiler::IR::SetSpecializationFailureSink(LogSpecializationFailure);
 	WarmUp(shader_store);

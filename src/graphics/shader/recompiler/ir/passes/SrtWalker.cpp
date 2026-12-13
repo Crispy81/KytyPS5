@@ -289,7 +289,14 @@ private:
 			}
 			const auto invariant = ResolveInvariantPhi(m_program, value);
 			if (invariant.IsEmpty()) {
-				return finish(false);
+				// A merge of a uniform branch reads as a select on its condition.
+				Value condition, on_true, on_false;
+				if (!ResolveBranchPhi(value, condition, on_true, on_false)) return finish(false);
+				const auto active_mask = m_active_mask;
+				m_active_mask          = {};
+				const bool uniform     = Validate(condition);
+				m_active_mask          = active_mask;
+				return finish(uniform && Validate(on_true) && Validate(on_false));
 			}
 			return finish(Validate(invariant));
 		}

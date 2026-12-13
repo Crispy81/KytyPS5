@@ -1493,6 +1493,20 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 		if (const auto found = cloned.find(source); found != cloned.end()) {
 			return Value(found->second);
 		}
+		if (Value condition, on_true, on_false;
+		    source->GetOpcode() == ValueOpcode::Phi &&
+		    ResolveBranchPhi(value, condition, on_true, on_false)) {
+			// The walker evaluates a uniform branch merge as a select on the branch condition.
+			const auto select = value.GetType() == Type::U1    ? ValueOpcode::SelectU1
+			                    : value.GetType() == Type::F32 ? ValueOpcode::SelectF32
+			                                                   : ValueOpcode::SelectU32;
+			auto& target = plan.value_storage.emplace_back(select);
+			cloned.emplace(source, &target);
+			target.SetArg(0, Clone(condition));
+			target.SetArg(1, Clone(on_true));
+			target.SetArg(2, Clone(on_false));
+			return Value(&target);
+		}
 		if (source->GetOpcode() == ValueOpcode::LoadBufferU32) plan.capture_specialization_reads = true;
 		auto& target =
 		    plan.value_storage.emplace_back(source->GetOpcode(), source->Flags<uint64_t>());

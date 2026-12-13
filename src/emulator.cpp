@@ -151,6 +151,9 @@ static void ApplyTitleDefaults() {
 		// Its decal pixel shaders pick a texture from a table at a raw address by an index read
 		// from vertex data; nothing in the shader bounds it, so resource tracking stopped.
 		Config::ForceUnboundedImageTableRows(4096);
+		// Others build a sampler word from a value loaded only when a uniform branch is taken.
+		Config::ForceBranchPhiDescriptors();
+		Log::WriteToConsoleAndLog("Title defaults: branch-selected descriptor words for " + title_id + "\n");
 		Log::WriteToConsoleAndLog("Title defaults: unbounded image tables get 4096 heap rows for " + title_id + "\n");
 	}
 }
