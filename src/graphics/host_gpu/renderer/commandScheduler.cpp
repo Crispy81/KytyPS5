@@ -741,6 +741,48 @@ void CommandScheduler::TraceGpuWork(const char* kind, uint64_t shader, uint64_t 
 	++m_gpu_trace_count;
 }
 
+// Asks the driver why the device was lost (VK_EXT_device_fault), when it offers that.
+static void LogDeviceFault(const GraphicContext& graphics) {
+	if (!graphics.device_fault_enabled) {
+		Log::WriteToConsoleAndLog("DEVICE FAULT: VK_EXT_device_fault not available\n");
+		return;
+	}
+	const auto get = reinterpret_cast<PFN_vkGetDeviceFaultInfoEXT>(
+	    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(static_cast<VkDevice>(graphics.device), "vkGetDeviceFaultInfoEXT"));
+	if (get == nullptr) return;
+	VkDeviceFaultCountsEXT counts {.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
+	const auto device = static_cast<VkDevice>(graphics.device);
+	if (get(device, &counts, nullptr) != VK_SUCCESS && counts.addressInfoCount == 0) {
+		Log::WriteToConsoleAndLog("DEVICE FAULT: vkGetDeviceFaultInfoEXT failed\n");
+		return;
+	}
+	std::vector<VkDeviceFaultAddressInfoEXT> addresses(counts.addressInfoCount);
+	std::vector<VkDeviceFaultVendorInfoEXT>  vendor(counts.vendorInfoCount);
+	VkDeviceFaultInfoEXT info {.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT};
+	info.pAddressInfos = addresses.data();
+	info.pVendorInfos  = vendor.data();
+	counts.vendorBinarySize = 0;
+	get(device, &counts, &info);
+	Log::WriteToConsoleAndLog(fmt::sprintf("DEVICE FAULT: %s (addresses=%u vendor=%u)\n",
+	                                       info.description, counts.addressInfoCount,
+	                                       counts.vendorInfoCount));
+	static const char* kinds[] = {"none", "read-invalid", "write-invalid", "execute-invalid",
+	                              "ip-unknown", "ip-invalid", "ip-valid"};
+	for (const auto& a: addresses) {
+		const auto mask = a.addressPrecision > 1 ? ~(a.addressPrecision - 1) : ~VkDeviceSize {0};
+		Log::WriteToConsoleAndLog(fmt::sprintf(
+		    "DEVICE FAULT: %s address=0x%016" PRIx64 " precision=0x%" PRIx64 "\n",
+		    a.addressType < 7 ? kinds[a.addressType] : "?", a.reportedAddress & mask,
+		    a.addressPrecision));
+	}
+	for (const auto& v: vendor) {
+		Log::WriteToConsoleAndLog(fmt::sprintf("DEVICE FAULT: vendor %s code=0x%" PRIx64
+		                                       " data=0x%" PRIx64 "\n",
+		                                       v.description, v.vendorFaultCode,
+		                                       v.vendorFaultData));
+	}
+}
+
 void CommandScheduler::DumpGpuWork(uint64_t failed_tick, uint64_t completed_tick) const {
 	const uint64_t count = std::min<uint64_t>(m_gpu_trace_count, GpuTraceCapacity);
 	const uint64_t begin = m_gpu_trace_count - count;
@@ -832,6 +874,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	if (result != vk::Result::eSuccess) {
 		if (result == vk::Result::eErrorDeviceLost) {
 			DumpGpuWork(tick, m_master.KnownGpuTick());
+			LogDeviceFault(m_graphics);
 		}
 		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
 	}

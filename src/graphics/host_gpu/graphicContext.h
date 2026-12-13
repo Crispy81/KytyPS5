@@ -32,6 +32,8 @@ struct GraphicContext {
 	// KYTY_IMAGE_POOL: the creation key of each live image that may be pooled when deleted.
 	std::unordered_map<VmaAllocation, std::string> m_pool_keys;
 	bool                               memory_budget_ext_enabled             = false;
+	// VK_EXT_device_fault: on device loss, the driver reports why (fault addresses, vendor info).
+	bool                               device_fault_enabled                  = false;
 	bool                               external_memory_host_enabled          = false;
 	bool                               compute_subgroup_size_control_enabled = false;
 	bool                               shader_image_int64_atomics_enabled    = false;
