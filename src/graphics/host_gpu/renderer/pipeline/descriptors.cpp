@@ -183,15 +183,15 @@ bool IsSupportedDepthTextureEncoding(const ShaderTextureResource& descriptor, bo
 	if (r128) {
 		return true;
 	}
-	if (descriptor.MsaaDepth() && !IsMultisampledTexture(descriptor.Type())) {
-		return false;
-	}
 	// Bits 0-7 name the mip-stats counter. A clear COMPRESSION_EN disables the metadata and its
-	// settings.
+	// settings, MSAA_DEPTH included (The Last of Us Part I sets it on a 2D-array depth T#).
 	const auto         metadata_control = descriptor.fields[6] & 0x00ffff00u;
 	constexpr uint32_t pipe_aligned     = 1u << 19u;
 	if (!descriptor.MetaCompress()) {
 		return true;
+	}
+	if (descriptor.MsaaDepth() && !IsMultisampledTexture(descriptor.Type())) {
+		return false;
 	}
 	constexpr uint32_t htile_control = pipe_aligned | 1u << 21u;
 	const uint32_t expected_control  = htile_control | (descriptor.MsaaDepth() ? (1u << 10u) : 0u);
