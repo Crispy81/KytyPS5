@@ -743,13 +743,17 @@ void CommandScheduler::TraceGpuWork(const char* kind, uint64_t shader, uint64_t 
 	++m_gpu_trace_count;
 }
 
-void CommandScheduler::TraceIndirectArgs(vk::CommandBuffer command, vk::Buffer source,
-                                         uint64_t offset) {
+bool CommandScheduler::IndirectArgsTraceEnabled() {
 	static const bool enabled = [] {
 		const char* text = std::getenv("KYTY_INDIRECT_ARGS_TRACE");
 		return text != nullptr && *text == '1';
 	}();
-	if (!enabled || m_gpu_trace_count == 0) return;
+	return enabled;
+}
+
+void CommandScheduler::TraceIndirectArgs(vk::CommandBuffer command, vk::Buffer source,
+                                         uint64_t offset) {
+	if (!IndirectArgsTraceEnabled() || m_gpu_trace_count == 0) return;
 	if (m_indirect_args_ring == nullptr) {
 		m_indirect_args_ring = std::make_unique<Buffer>(
 		    m_graphics, *this, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst,
@@ -837,6 +841,14 @@ void CommandScheduler::DumpGpuWork(uint64_t failed_tick, uint64_t completed_tick
 			std::memcpy(v, m_indirect_args_ring->Mapped().data() + offset, sizeof(v));
 			groups = v[3] == 0x4b595459u ? fmt::sprintf(" groups=%ux%ux%u", v[0], v[1], v[2])
 			                             : std::string(" groups=(not copied)");
+			if ((e.b & 2u) != 0) {
+				groups += fmt::sprintf(" guest=%ux%ux%u%s", static_cast<uint32_t>(e.c),
+				                       static_cast<uint32_t>(e.c >> 32u),
+				                       static_cast<uint32_t>(e.b >> 32u),
+				                       (e.b & 1u) != 0 ? " gpu-dirty" : "");
+			} else {
+				groups += (e.b & 1u) != 0 ? " guest=? gpu-dirty" : " guest=?";
+			}
 		}
 		Log::WriteToConsoleAndLog(fmt::sprintf(
 		    "GPU TRACE: tick=%" PRIu64 " %s shader=0x%016" PRIx64

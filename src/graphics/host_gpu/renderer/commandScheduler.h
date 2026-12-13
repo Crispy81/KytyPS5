@@ -50,6 +50,7 @@ public:
 	// KYTY_INDIRECT_ARGS_TRACE=1: copies the group counts of the last traced indirect dispatch
 	// into host memory on the GPU, so a device-loss dump can print what the GPU launched.
 	void TraceIndirectArgs(vk::CommandBuffer command, vk::Buffer source, uint64_t offset);
+	[[nodiscard]] static bool IndirectArgsTraceEnabled();
 	// Deferred callbacks can observe an externally owned drain, but cannot initiate shutdown:
 	// the priority runner cannot join itself.
 	void                      Shutdown();

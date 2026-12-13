@@ -905,8 +905,20 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		                          &args_barrier, 0, nullptr, 0, nullptr);
 	}
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	// With KYTY_INDIRECT_ARGS_TRACE: b = 1 when the arguments hold GPU writes not yet in guest
+	// memory, | 2 when the guest copy was read, z << 32; c = the guest copy's x | y << 32.
+	uint64_t trace_b = 0;
+	uint64_t trace_c = 0;
+	if (CommandScheduler::IndirectArgsTraceEnabled()) {
+		vk::DispatchIndirectCommand guest {};
+		trace_b = m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(guest)) ? 1u : 0u;
+		if (LibKernel::Memory::TryReadBacking(args_addr, &guest, sizeof(guest))) {
+			trace_b |= 2u | (uint64_t {guest.z} << 32u);
+			trace_c = guest.x | (uint64_t {guest.y} << 32u);
+		}
+	}
 	m_context.GetCommandScheduler().TraceGpuWork("dispatch-indirect", program.shader_hash, mode,
-	                                             args_addr, 0, 0);
+	                                             args_addr, trace_b, trace_c);
 	m_context.GetCommandScheduler().TraceIndirectArgs(vk_buffer, args_buffer->Handle(), args_offset);
 	if (spec_guard != nullptr) {
 		spec_guard->BeginCondition(vk_buffer);
