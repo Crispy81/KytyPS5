@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
 
+#include <memory>
 #include <string_view>
 #include <tuple>
 #include <map>
@@ -18,6 +19,8 @@
 #include <vector>
 
 namespace Libs::Graphics {
+
+class Buffer;
 
 // KYTY_FRAME_DIFF: called at every frame boundary on the GPU thread.
 void FrameDiffBoundary();
@@ -44,6 +47,9 @@ public:
 	void ProfileMark(const char* kind, uint64_t shader = 0, uint64_t secondary = 0);
 	void TraceGpuWork(const char* kind, uint64_t shader, uint64_t secondary,
 	                  uint64_t a, uint64_t b, uint64_t c);
+	// KYTY_INDIRECT_ARGS_TRACE=1: copies the group counts of the last traced indirect dispatch
+	// into host memory on the GPU, so a device-loss dump can print what the GPU launched.
+	void TraceIndirectArgs(vk::CommandBuffer command, vk::Buffer source, uint64_t offset);
 	// Deferred callbacks can observe an externally owned drain, but cannot initiate shutdown:
 	// the priority runner cannot join itself.
 	void                      Shutdown();
@@ -120,6 +126,7 @@ private:
 	std::condition_variable      m_operation_available;
 	std::vector<GpuTraceEntry>    m_gpu_trace = std::vector<GpuTraceEntry>(GpuTraceCapacity);
 	uint64_t                     m_gpu_trace_count = 0;
+	std::unique_ptr<Buffer>      m_indirect_args_ring;
 	// GPU busy time from per-command-buffer timestamps, logged every five seconds.
 	static constexpr uint32_t    GpuTimeSlots = 1024;
 	void                         GpuTimeBegin();

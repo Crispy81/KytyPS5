@@ -907,6 +907,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	m_context.GetCommandScheduler().TraceGpuWork("dispatch-indirect", program.shader_hash, mode,
 	                                             args_addr, 0, 0);
+	m_context.GetCommandScheduler().TraceIndirectArgs(vk_buffer, args_buffer->Handle(), args_offset);
 	if (spec_guard != nullptr) {
 		spec_guard->BeginCondition(vk_buffer);
 	}

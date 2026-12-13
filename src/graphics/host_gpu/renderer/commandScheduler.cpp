@@ -13,6 +13,8 @@
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <array>
+#include <cstring>
+#include <memory>
 #include <string>
 #include <mutex>
 #include <cinttypes>
@@ -741,6 +743,36 @@ void CommandScheduler::TraceGpuWork(const char* kind, uint64_t shader, uint64_t 
 	++m_gpu_trace_count;
 }
 
+void CommandScheduler::TraceIndirectArgs(vk::CommandBuffer command, vk::Buffer source,
+                                         uint64_t offset) {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_INDIRECT_ARGS_TRACE");
+		return text != nullptr && *text == '1';
+	}();
+	if (!enabled || m_gpu_trace_count == 0) return;
+	if (m_indirect_args_ring == nullptr) {
+		m_indirect_args_ring = std::make_unique<Buffer>(
+		    m_graphics, *this, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst,
+		    uint64_t {GpuTraceCapacity} * 16u);
+	}
+	const uint64_t slot = ((m_gpu_trace_count - 1) % GpuTraceCapacity) * 16u;
+	// Earlier GPU writes of the arguments must be visible to the copy.
+	const vk::MemoryBarrier barrier {.srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+	                                 .dstAccessMask = vk::AccessFlagBits::eTransferRead |
+	                                                  vk::AccessFlagBits::eTransferWrite};
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                        vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlags {}, 1, &barrier,
+	                        0, nullptr, 0, nullptr);
+	const vk::BufferCopy copy {.srcOffset = offset, .dstOffset = slot, .size = 12u};
+	command.copyBuffer(source, m_indirect_args_ring->Handle(), 1, &copy);
+	command.fillBuffer(m_indirect_args_ring->Handle(), slot + 12u, 4u, 0x4b595459u);
+	const vk::MemoryBarrier done {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+	                              .dstAccessMask = vk::AccessFlagBits::eMemoryRead};
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                        vk::PipelineStageFlagBits::eAllCommands, vk::DependencyFlags {}, 1, &done,
+	                        0, nullptr, 0, nullptr);
+}
+
 // Asks the driver why the device was lost (VK_EXT_device_fault), when it offers that.
 static void LogDeviceFault(const GraphicContext& graphics) {
 	if (!graphics.device_fault_enabled) {
@@ -797,11 +829,20 @@ void CommandScheduler::DumpGpuWork(uint64_t failed_tick, uint64_t completed_tick
 	    failed_tick, completed_tick, count, m_gpu_trace_count - pending));
 	const auto emit = [this](uint64_t i) {
 		const auto& e = m_gpu_trace[i % GpuTraceCapacity];
+		std::string groups;
+		if (m_indirect_args_ring != nullptr && std::strcmp(e.kind, "dispatch-indirect") == 0) {
+			const uint64_t offset = (i % GpuTraceCapacity) * 16u;
+			m_indirect_args_ring->Invalidate(offset, 16u);
+			uint32_t v[4] {};
+			std::memcpy(v, m_indirect_args_ring->Mapped().data() + offset, sizeof(v));
+			groups = v[3] == 0x4b595459u ? fmt::sprintf(" groups=%ux%ux%u", v[0], v[1], v[2])
+			                             : std::string(" groups=(not copied)");
+		}
 		Log::WriteToConsoleAndLog(fmt::sprintf(
 		    "GPU TRACE: tick=%" PRIu64 " %s shader=0x%016" PRIx64
 		    " secondary=0x%016" PRIx64 " a=0x%" PRIx64 " b=0x%" PRIx64
-		    " c=0x%" PRIx64 "\n",
-		    e.tick, e.kind, e.shader, e.secondary, e.a, e.b, e.c));
+		    " c=0x%" PRIx64 "%s\n",
+		    e.tick, e.kind, e.shader, e.secondary, e.a, e.b, e.c, groups));
 	};
 	// Include context immediately before the last observed completion, then the first
 	// outstanding commands and the newest commands. Never flood the crash log.
