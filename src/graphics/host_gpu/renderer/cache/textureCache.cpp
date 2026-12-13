@@ -1705,24 +1705,32 @@ bool TextureCache::UploadCpuDirtyLayers(ImageId id) {
 	return true;
 }
 
-// KYTY_COLOR_CLEAR_LOG=<hex image address> (or 1 for every image): log how a render target's
-// color metadata clear is handled, to find fast clears that never reach the host image.
-static bool ColorClearLog(uint64_t address) {
-	static const uint64_t wanted = [] {
+// KYTY_COLOR_CLEAR_LOG=1: log how render targets' color metadata clears are handled, each distinct
+// case once, to find fast clears that never reach the host image.
+static bool ColorClearLog(uint64_t address, uint64_t kind, uint64_t detail) {
+	static const bool enabled = [] {
 		const char* text = std::getenv("KYTY_COLOR_CLEAR_LOG");
-		return text != nullptr ? std::strtoull(text, nullptr, 16) : uint64_t {0};
+		return text != nullptr && *text != '\0' && *text != '0';
 	}();
-	static std::atomic<uint32_t> logged {0};
-	return wanted != 0 && (wanted == 1 || wanted == address) &&
-	       logged.fetch_add(1, std::memory_order_relaxed) < 600u;
+	if (!enabled) {
+		return false;
+	}
+	static std::mutex                   mutex;
+	static std::unordered_set<uint64_t> seen;
+	const uint64_t key = address ^ (kind << 60u) ^ (detail * 0x9e3779b97f4a7c15ull);
+	std::scoped_lock lock {mutex};
+	return seen.size() < 4000u && seen.insert(key).second;
 }
 
 void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
                                        uint32_t metadata_base_layer) {
-	if (ColorClearLog(desc.info.data.address)) {
-		LOGF("ColorClear: frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " kind=%d meta=0x%016" PRIx64
+	if (ColorClearLog(desc.info.data.address, 0,
+	                  desc.info.metadata.range.address ^ desc.info.metadata.clear_word)) {
+		LOGF("ColorClear: frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " %s %ux%u kind=%d meta=0x%016" PRIx64
 		     " size=0x%" PRIx64 " clear_word=0x%016" PRIx64 " levels=%u view_levels=%u\n",
-		     m_gc_tick, id.index, desc.info.data.address, static_cast<int>(desc.info.metadata.kind),
+		     m_gc_tick, id.index, desc.info.data.address,
+		     vk::to_string(desc.info.pixel_format).c_str(), desc.info.extent.width,
+		     desc.info.extent.height, static_cast<int>(desc.info.metadata.kind),
 		     desc.info.metadata.range.address, desc.info.metadata.range.size,
 		     desc.info.metadata.clear_word, desc.info.resources.levels, desc.view_info.level_count);
 	}
@@ -1791,8 +1799,9 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			checked = m_buffer_cache.IsColorMetadataChecked(run(slice), mip.size, keys);
 		}
 		if (checked) {
-			if (ColorClearLog(desc.info.data.address)) {
-				LOGF("ColorClear:   metadata already checked (keys=0x%x)\n", keys);
+			if (ColorClearLog(desc.info.data.address, 1, keys)) {
+				LOGF("ColorClear:   addr=0x%016" PRIx64 " metadata already checked (keys=0x%x)\n",
+				     desc.info.data.address, keys);
 			}
 			return;
 		}
@@ -1811,8 +1820,9 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			    (desc.info.metadata.compression == VideoOutCompression::Uncompressed ||
 			     native_current)) {
 				// The GPU selects each slice's clear, so the CPU never waits for the metadata.
-				if (ColorClearLog(desc.info.data.address)) {
-					LOGF("ColorClear:   GPU conditional clear (keys=0x%x count=%u)\n", keys, count);
+				if (ColorClearLog(desc.info.data.address, 2, keys)) {
+					LOGF("ColorClear:   addr=0x%016" PRIx64 " GPU conditional clear (keys=0x%x count=%u)\n",
+					     desc.info.data.address, keys, count);
 				}
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::ColorMetadataChecks);
 				InitializeImage(id);
@@ -1875,9 +1885,9 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			}
 			uniform = std::memcmp(block.data(), codes.data(), size) == 0;
 		}
-		if (ColorClearLog(desc.info.data.address)) {
-			LOGF("ColorClear:   CPU path slice=%u code=0x%02x uniform=%d gpu_modified=%d\n", slice,
-			     code, uniform ? 1 : 0,
+		if (ColorClearLog(desc.info.data.address, 3, code | (uniform ? 0x100u : 0u))) {
+			LOGF("ColorClear:   addr=0x%016" PRIx64 " CPU path slice=%u code=0x%02x uniform=%d gpu_modified=%d\n",
+			     desc.info.data.address, slice, code, uniform ? 1 : 0,
 			     m_buffer_cache.IsRegionGpuModified(viewed.address, viewed.size) ? 1 : 0);
 		}
 		if (!uniform) {
