@@ -1,7 +1,6 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
 
 #include "common/assert.h"
-#include "common/logging/log.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
@@ -3489,7 +3488,7 @@ private:
 					plan.retain_reads       = true;
 					static std::atomic<uint32_t> logged {0};
 					if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-						LOGF("ResourceTracking: shader 0x%016" PRIx64 " image table with an unbounded "
+						std::fprintf(stderr, "ResourceTracking: shader 0x%016" PRIx64 " image table with an unbounded "
 						     "key gets %u heap rows\n",
 						     m_program.shader_hash, rows);
 					}
