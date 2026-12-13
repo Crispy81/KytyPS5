@@ -1,4 +1,6 @@
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+#include <cinttypes>
+#include <cstdlib>
 
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -221,6 +223,24 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 	const bool has_cmask      = !rt.info.dcc_compression_enable && rt.info.cmask_fast_clear_enable &&
 	                            rt.cmask.addr != 0 &&
 	                            !rt.attrib3.write_vrs_rate_hint_to_cmask;
+	// KYTY_COLOR_CLEAR_LOG (see TextureCache::MaterializeColorClear): the target's metadata registers.
+	static const uint64_t clear_log = [] {
+		const char* text = std::getenv("KYTY_COLOR_CLEAR_LOG");
+		return text != nullptr ? std::strtoull(text, nullptr, 16) : uint64_t {0};
+	}();
+	if (clear_log != 0 && (clear_log == 1 || clear_log == desc.info.data.address)) {
+		static uint32_t logged = 0;
+		if (logged++ < 200u) {
+			LOGF("ColorClearRt: addr=0x%016" PRIx64 " dcc_enable=%u dcc=0x%016" PRIx64
+			     " cmask_fast_clear=%u cmask=0x%016" PRIx64 " vrs_cmask=%u words=0x%08x,0x%08x\n",
+			     desc.info.data.address, static_cast<uint32_t>(rt.info.dcc_compression_enable),
+			     static_cast<uint64_t>(rt.dcc_addr.addr),
+			     static_cast<uint32_t>(rt.info.cmask_fast_clear_enable),
+			     static_cast<uint64_t>(rt.cmask.addr),
+			     static_cast<uint32_t>(rt.attrib3.write_vrs_rate_hint_to_cmask),
+			     static_cast<uint32_t>(rt.clear_word0.word0), static_cast<uint32_t>(rt.clear_word1.word1));
+		}
+	}
 	if (has_dcc || has_cmask) {
 		TileSizeAlign metadata_size {};
 		const auto layers = volume ? depth : view.image_layers;

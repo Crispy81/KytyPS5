@@ -1705,8 +1705,27 @@ bool TextureCache::UploadCpuDirtyLayers(ImageId id) {
 	return true;
 }
 
+// KYTY_COLOR_CLEAR_LOG=<hex image address> (or 1 for every image): log how a render target's
+// color metadata clear is handled, to find fast clears that never reach the host image.
+static bool ColorClearLog(uint64_t address) {
+	static const uint64_t wanted = [] {
+		const char* text = std::getenv("KYTY_COLOR_CLEAR_LOG");
+		return text != nullptr ? std::strtoull(text, nullptr, 16) : uint64_t {0};
+	}();
+	static std::atomic<uint32_t> logged {0};
+	return wanted != 0 && (wanted == 1 || wanted == address) &&
+	       logged.fetch_add(1, std::memory_order_relaxed) < 600u;
+}
+
 void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
                                        uint32_t metadata_base_layer) {
+	if (ColorClearLog(desc.info.data.address)) {
+		LOGF("ColorClear: frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " kind=%d meta=0x%016" PRIx64
+		     " size=0x%" PRIx64 " clear_word=0x%016" PRIx64 " levels=%u view_levels=%u\n",
+		     m_gc_tick, id.index, desc.info.data.address, static_cast<int>(desc.info.metadata.kind),
+		     desc.info.metadata.range.address, desc.info.metadata.range.size,
+		     desc.info.metadata.clear_word, desc.info.resources.levels, desc.view_info.level_count);
+	}
 	if (desc.info.metadata.kind != ImageMetadataKind::Dcc &&
 	    desc.info.metadata.kind != ImageMetadataKind::Cmask) {
 		return;
@@ -1772,6 +1791,9 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			checked = m_buffer_cache.IsColorMetadataChecked(run(slice), mip.size, keys);
 		}
 		if (checked) {
+			if (ColorClearLog(desc.info.data.address)) {
+				LOGF("ColorClear:   metadata already checked (keys=0x%x)\n", keys);
+			}
 			return;
 		}
 		{
@@ -1789,6 +1811,9 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			    (desc.info.metadata.compression == VideoOutCompression::Uncompressed ||
 			     native_current)) {
 				// The GPU selects each slice's clear, so the CPU never waits for the metadata.
+				if (ColorClearLog(desc.info.data.address)) {
+					LOGF("ColorClear:   GPU conditional clear (keys=0x%x count=%u)\n", keys, count);
+				}
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::ColorMetadataChecks);
 				InitializeImage(id);
 				const bool expand = desc.type != BindingType::VideoOut;
@@ -1849,6 +1874,11 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 				EXIT("TextureCache: failed to read color metadata slice\n");
 			}
 			uniform = std::memcmp(block.data(), codes.data(), size) == 0;
+		}
+		if (ColorClearLog(desc.info.data.address)) {
+			LOGF("ColorClear:   CPU path slice=%u code=0x%02x uniform=%d gpu_modified=%d\n", slice,
+			     code, uniform ? 1 : 0,
+			     m_buffer_cache.IsRegionGpuModified(viewed.address, viewed.size) ? 1 : 0);
 		}
 		if (!uniform) {
 			continue;
