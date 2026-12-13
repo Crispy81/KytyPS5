@@ -126,14 +126,15 @@ static void ApplyTitleDefaults() {
 		Config::ForceOcclusionQueriesOff();
 		Log::WriteToConsoleAndLog("Title defaults: occlusion queries off for " + title_id + "\n");
 	}
-	// Its CPU reads back small GPU-written tiled images (1x1 RGBA32F) to compute the sky light's
-	// average brightness. Without readback that reads 0, the reflection pass divides by its 1e-4
-	// floor and the walls turn white. Tested 2026-12-13: tiled + storage readback is the needed
-	// pair; linear readback is not.
+	// Its CPU reads back small GPU-written images (1x1 RGBA32F, linear and tiled) to compute the
+	// sky light's average brightness. Without readback that reads 0, the reflection pass divides
+	// by its 1e-4 floor and the walls turn white (tiled + storage fixes that). The opening
+	// cutscene also flickers badly unless linear readback is on, so all three (tested 2026-12-13).
 	if (title_id == "PPSA03351" || title_id == "PPSA03352") {
+		Config::ForceReadbackLinearImages();
 		Config::ForceReadbackTiledImages();
 		Config::ForceReadbackStorageImages();
-		Log::WriteToConsoleAndLog("Title defaults: tiled + storage image readback on for " + title_id + "\n");
+		Log::WriteToConsoleAndLog("Title defaults: linear + tiled + storage image readback on for " + title_id + "\n");
 	}
 }
 
