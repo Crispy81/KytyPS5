@@ -3,6 +3,7 @@
 #include "common/hostProfile.h"
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "common/profiler.h"
@@ -18,6 +19,7 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstdlib>
 #include <cinttypes>
@@ -226,6 +228,23 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 		created->slots.resize(bytes / 4u + 1u);
 		created->buffer = SlotBuffer(m_context, bytes);
 		UpdateProbes(*created, 0u, bytes);
+		// Unbounded tables (KYTY_IMAGE_TABLE_ROWS) take a fixed row count: log how many rows hold
+		// a texture and the last one, which is where the guest's table really ends.
+		static std::atomic<uint32_t> view_lines {0};
+		if (Config::UnboundedImageTableRows() != 0u &&
+		    view_lines.fetch_add(1u, std::memory_order_relaxed) < 64u) {
+			uint64_t valid = 0, last = 0;
+			for (uint64_t probe = 0; probe < created->count; ++probe) {
+				const auto slot = (first + probe * request.step) / 4u;
+				if (slot < created->slots.size() && created->slots[slot] != 0u) {
+					++valid;
+					last = probe;
+				}
+			}
+			LOGF("ImageHeap: view base=0x%" PRIx64 " bytes=0x%" PRIx64 " step=%" PRIu64
+			     " rows=%" PRIu64 " textures=%" PRIu64 " last=%" PRIu64 " tables=%zu\n",
+			     request.base, bytes, request.step, created->count, valid, last, m_memories.size());
+		}
 		// The first upload also clears the slots no probe selects.
 		created->dirty_begin = 0;
 		created->dirty_end   = created->slots.size();

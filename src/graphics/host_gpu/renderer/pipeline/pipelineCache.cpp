@@ -464,6 +464,12 @@ std::filesystem::path ShaderStorePath() {
 	if (title_id.empty()) {
 		return {};
 	}
+	// Shaders compiled with a forced image-table row count are stored apart, so changing it
+	// recompiles them.
+	if (const auto rows = Config::UnboundedImageTableRows(); rows != 0u) {
+		return std::filesystem::path("_PipelineCache") /
+		       (title_id + ".rows" + std::to_string(rows) + ".shaders");
+	}
 	return std::filesystem::path("_PipelineCache") / (title_id + ".shaders");
 }
 
