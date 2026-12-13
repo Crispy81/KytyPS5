@@ -126,6 +126,15 @@ static void ApplyTitleDefaults() {
 		Config::ForceOcclusionQueriesOff();
 		Log::WriteToConsoleAndLog("Title defaults: occlusion queries off for " + title_id + "\n");
 	}
+	// Its CPU reads back small GPU-written images (1x1 RGBA32F, linear and tiled) to compute the
+	// sky light's average brightness. Without readback that reads 0, the reflection pass divides
+	// by its 1e-4 floor and the walls turn white (tested 2026-12-13 with all three readbacks on).
+	if (title_id == "PPSA03351" || title_id == "PPSA03352") {
+		Config::ForceReadbackLinearImages();
+		Config::ForceReadbackTiledImages();
+		Config::ForceReadbackStorageImages();
+		Log::WriteToConsoleAndLog("Title defaults: image readback on for " + title_id + "\n");
+	}
 }
 
 static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& param_json,

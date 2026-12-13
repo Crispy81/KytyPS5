@@ -246,6 +246,14 @@ bool ReadbackStorageImagesEnabled() {
 	return g_config->readback_storage_images;
 }
 
+void ForceReadbackTiledImages() {
+	g_config->readback_tiled_images = true;
+}
+
+void ForceReadbackStorageImages() {
+	g_config->readback_storage_images = true;
+}
+
 bool SyncRawImageBuffersEnabled() {
 	return g_config->sync_raw_image_buffers;
 }

@@ -190,6 +190,8 @@ bool TrackArrayLayerWritesEnabled();
 void ForceTrackArrayLayerWrites();
 bool ReadbackTiledImagesEnabled();
 bool ReadbackStorageImagesEnabled();
+void ForceReadbackTiledImages();
+void ForceReadbackStorageImages();
 bool SyncRawImageBuffersEnabled();
 uint32_t GetFlushDraws();
 bool TessellationEnabled();
