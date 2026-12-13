@@ -2,6 +2,7 @@
 #include "graphics/host_gpu/renderer/cache/specGuard.h"
 
 #include "common/assert.h"
+#include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -107,6 +108,14 @@ static void UnmapGpuRange(uint64_t vaddr, uint64_t size) {
 		return;
 	}
 	GetGpuResources().UnmapMemory(vaddr, size);
+}
+
+static void RewatchGpuRange(uint64_t vaddr, uint64_t size) {
+	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size) ||
+	    !Config::RewatchAfterMprotectEnabled()) {
+		return;
+	}
+	GetGpuResources().RewatchMemory(vaddr, size);
 }
 
 static bool DecodeMemoryProtection(int prot, VirtualMemory::Mode* mode) {
@@ -3222,15 +3231,27 @@ static int ProtectMemory(const void* addr, size_t len, int prot) {
 	// Reserved ranges and holes have nothing to protect.
 	std::vector<VirtualRanges::Range> ranges;
 	g_virtual_ranges->QueryFragments(aligned_addr, aligned_len, &ranges);
-	std::lock_guard state(g_memory_state_mutex);
-	for (const auto& range: ranges) {
-		if (!IsCommittedRangeType(range.type)) continue;
-		if (!g_guest_address_space->Protect(range.start, range.size, mode)) {
-			EXIT("host memory-protection update failed: addr=0x%016" PRIx64 " size=0x%016" PRIx64
-			     " prot=0x%08x\n",
-			     range.start, range.size, prot);
+	{
+		std::lock_guard state(g_memory_state_mutex);
+		for (const auto& range: ranges) {
+			if (!IsCommittedRangeType(range.type)) continue;
+			if (!g_guest_address_space->Protect(range.start, range.size, mode)) {
+				EXIT("host memory-protection update failed: addr=0x%016" PRIx64 " size=0x%016" PRIx64
+				     " prot=0x%08x\n",
+				     range.start, range.size, prot);
+			}
+			g_virtual_ranges->Protect(range.start, range.size, prot);
 		}
-		g_virtual_ranges->Protect(range.start, range.size, prot);
+	}
+	// The host protection just set replaced the GPU caches' page watches. A writable range takes
+	// them back, so CPU writes over GPU-cached memory still fault (outside the state lock: a
+	// watch takes it shared).
+	if ((static_cast<uint32_t>(mode) & static_cast<uint32_t>(VirtualMemory::Mode::Write)) != 0) {
+		for (const auto& range: ranges) {
+			if (IsCommittedRangeType(range.type)) {
+				RewatchGpuRange(range.start, range.size);
+			}
+		}
 	}
 	return OK;
 }

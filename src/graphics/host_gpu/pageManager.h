@@ -27,6 +27,9 @@ public:
 	// Watcher changes in between take effect at ClosePage. Returns false for an untracked page.
 	bool OpenPage(uint64_t page_addr);
 	void ClosePage(uint64_t page_addr);
+	// Puts the watchers' protection back over tracked pages in the range after something else
+	// (a guest mprotect) set the host protection there. Returns the bytes protected again.
+	uint64_t Rewatch(uint64_t vaddr, uint64_t size);
 
 private:
 	struct Impl;

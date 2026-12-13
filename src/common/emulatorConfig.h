@@ -102,6 +102,7 @@ struct ConfigOptions {
 	bool                   readback_tiled_images       = false;
 	bool                   readback_storage_images     = false;
 	bool                   stencil_from_r8_writes      = false;
+	bool                   rewatch_after_mprotect      = false;
 	bool                   sync_raw_image_buffers      = false;
 	uint32_t               flush_draws                 = 0; // 0 is off
 	bool                   tessellation_enabled        = false;
@@ -197,6 +198,10 @@ void ForceReadbackStorageImages();
 // stencil contents when the two are joined (see TextureCache::AssociateStencil).
 bool StencilFromR8WritesEnabled();
 void ForceStencilFromR8Writes();
+// Per-title defaults: a guest protection change puts the GPU caches' page watches back over the
+// pages it touched, so later CPU writes there still fault (see PageManager::Rewatch).
+bool RewatchAfterMprotectEnabled();
+void ForceRewatchAfterMprotect();
 bool SyncRawImageBuffersEnabled();
 uint32_t GetFlushDraws();
 bool TessellationEnabled();

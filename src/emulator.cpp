@@ -141,6 +141,14 @@ static void ApplyTitleDefaults() {
 		Config::ForceStencilFromR8Writes();
 		Log::WriteToConsoleAndLog("Title defaults: stencil plane from R8 compute writes on for " + title_id + "\n");
 	}
+	// The Last of Us Part I (PPSA03396) changes the protection of memory holding indirect
+	// dispatch arguments (sceKernelMtypeprotect) after the GPU caches started watching it. The
+	// host protection change dropped their write watches, so the CPU's later writes of the group
+	// counts never reached the GPU copy: stale counts, a runaway dispatch, device lost.
+	if (title_id == "PPSA03396") {
+		Config::ForceRewatchAfterMprotect();
+		Log::WriteToConsoleAndLog("Title defaults: page watches restored after mprotect for " + title_id + "\n");
+	}
 }
 
 static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& param_json,

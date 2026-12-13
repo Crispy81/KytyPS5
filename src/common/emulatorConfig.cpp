@@ -262,6 +262,19 @@ void ForceStencilFromR8Writes() {
 	g_config->stencil_from_r8_writes = true;
 }
 
+bool RewatchAfterMprotectEnabled() {
+	// KYTY_REWATCH_MPROTECT=1 turns it on for any title, =0 off.
+	static const int env = [] {
+		const char* text = std::getenv("KYTY_REWATCH_MPROTECT");
+		return text == nullptr || *text == '\0' ? -1 : (*text != '0' ? 1 : 0);
+	}();
+	return env >= 0 ? env == 1 : g_config->rewatch_after_mprotect;
+}
+
+void ForceRewatchAfterMprotect() {
+	g_config->rewatch_after_mprotect = true;
+}
+
 bool SyncRawImageBuffersEnabled() {
 	return g_config->sync_raw_image_buffers;
 }

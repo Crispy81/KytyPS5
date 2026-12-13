@@ -12,6 +12,7 @@
 #include "libs/errno.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cinttypes>
 #include <chrono>
@@ -531,6 +532,16 @@ void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
 	m_texture_cache.InvalidateMemory(vaddr, size);
 	m_image_heap.InvalidateMemory(vaddr, size);
 	m_image_heap.MapMemory(vaddr, size);
+}
+
+void RenderContext::RewatchMemory(uint64_t vaddr, uint64_t size) {
+	const auto bytes = m_page_manager.Rewatch(vaddr, size);
+	static std::atomic<uint32_t> logged {0};
+	if (bytes != 0 && logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+		LOGF("Rewatch: guest protection change at 0x%016" PRIx64 "+0x%" PRIx64
+		     " restored watches over 0x%" PRIx64 " bytes\n",
+		     vaddr, size, bytes);
+	}
 }
 
 void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
