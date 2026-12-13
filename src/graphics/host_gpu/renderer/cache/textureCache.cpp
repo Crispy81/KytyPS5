@@ -3113,11 +3113,20 @@ void TextureCache::RunGarbageCollector() {
 	}();
 	if (mem_log && tick % 120u == 0u) {
 		uint64_t images = 0, image_bytes = 0, pinned = 0, pinned_bytes = 0;
+		// Groups by format and size: count, guest bytes, and how many went unused 160 ticks.
+		struct Group {
+			uint64_t count = 0, bytes = 0, idle = 0;
+		};
+		std::map<std::tuple<int, uint32_t, uint32_t, uint32_t>, Group> groups;
 		m_lru_cache.ForEachItemBelow(UINT64_MAX, [&](ImageId id) {
 			const auto* image = m_slot_images.try_get(id);
 			if (image == nullptr) return;
 			++images;
 			image_bytes += image->info.data.size;
+			auto& group = groups[{static_cast<int>(image->info.pixel_format), image->info.extent.width,
+			                      image->info.extent.height, image->info.resources.levels}];
+			++group.count;
+			group.bytes += image->info.data.size;
 			if (image->heap_refs.load(std::memory_order_relaxed) != 0u) {
 				++pinned;
 				pinned_bytes += image->info.data.size;
@@ -3129,6 +3138,25 @@ void TextureCache::RunGarbageCollector() {
 		     tick, m_total_used_memory >> 20u, m_trigger_gc_memory >> 20u,
 		     m_pressure_gc_memory >> 20u, m_critical_gc_memory >> 20u, images, image_bytes >> 20u,
 		     pinned, pinned_bytes >> 20u);
+		if (tick > 160u) {
+			m_lru_cache.ForEachItemBelow(tick - 160u, [&](ImageId id) {
+				const auto* image = m_slot_images.try_get(id);
+				if (image == nullptr) return;
+				++groups[{static_cast<int>(image->info.pixel_format), image->info.extent.width,
+				          image->info.extent.height, image->info.resources.levels}].idle;
+			});
+		}
+		std::vector<std::pair<std::tuple<int, uint32_t, uint32_t, uint32_t>, Group>> top(groups.begin(),
+		                                                                                groups.end());
+		std::ranges::sort(top, [](const auto& a, const auto& b) { return a.second.bytes > b.second.bytes; });
+		for (size_t i = 0; i < std::min<size_t>(top.size(), 6u); ++i) {
+			const auto& [shape, group] = top[i];
+			LOGF("MemLog:   images format=%d %ux%u mips=%u: %" PRIu64 " (%" PRIu64
+			     " MiB), %" PRIu64 " idle 160+ ticks\n",
+			     std::get<0>(shape), std::get<1>(shape), std::get<2>(shape), std::get<3>(shape),
+			     group.count, group.bytes >> 20u, group.idle);
+		}
+		m_graphics.LogMemoryBudget();
 	}
 	if (m_total_used_memory < m_trigger_gc_memory) {
 		return;

@@ -18,6 +18,7 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <functional>
 #include <utility>
 #include <vector>
 #include <xxhash.h>
@@ -2217,6 +2218,35 @@ void BufferCache::RunGarbageCollector() {
 	const auto tick = m_gc_tick++;
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
+	}
+	// KYTY_MEM_LOG=1: every 120 collections, the cached buffers' device memory and the largest ones.
+	static const bool mem_log = [] {
+		const char* text = std::getenv("KYTY_MEM_LOG");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	if (mem_log && tick % 120u == 0u) {
+		uint64_t count = 0, bytes = 0, imported = 0, imported_bytes = 0, pinned_bytes = 0;
+		std::vector<std::pair<uint64_t, uint64_t>> largest;
+		m_slot_buffers.ForEach([&](Common::SlotId, const Buffer& buffer) {
+			if (buffer.is_deleted) return;
+			if (buffer.IsZeroCopy()) {
+				++imported;
+				imported_bytes += buffer.Size();
+				return;
+			}
+			++count;
+			bytes += buffer.Size();
+			if (buffer.bda_pinned) pinned_bytes += buffer.Size();
+			largest.emplace_back(buffer.Size(), buffer.CpuAddress());
+		});
+		std::ranges::sort(largest, std::greater {});
+		LOGF("MemLog: buffers %" PRIu64 " (%" PRIu64 " MiB device, %" PRIu64 " MiB BDA-pinned), "
+		     "imported %" PRIu64 " (%" PRIu64 " MiB)\n",
+		     count, bytes >> 20u, pinned_bytes >> 20u, imported, imported_bytes >> 20u);
+		for (size_t i = 0; i < std::min<size_t>(largest.size(), 4u); ++i) {
+			LOGF("MemLog:   buffer 0x%010" PRIx64 " %" PRIu64 " MiB\n", largest[i].second,
+			     largest[i].first >> 20u);
+		}
 	}
 	if (m_total_used_memory < m_trigger_gc_memory) {
 		return;
