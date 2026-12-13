@@ -299,6 +299,20 @@ void ForceBranchPhiDescriptors() {
 	g_config->branch_phi_descriptors = true;
 }
 
+uint32_t ImageGcIdleTicks() {
+	// KYTY_IMAGE_GC_IDLE=N sets it for any title (0 = default ages).
+	static const uint32_t value = [] {
+		const char* text = std::getenv("KYTY_IMAGE_GC_IDLE");
+		return text != nullptr && *text != '\0' ? static_cast<uint32_t>(std::strtoul(text, nullptr, 10))
+		                                         : UINT32_MAX;
+	}();
+	return value != UINT32_MAX ? value : g_config->image_gc_idle_ticks;
+}
+
+void ForceImageGcIdleTicks(uint32_t ticks) {
+	g_config->image_gc_idle_ticks = ticks;
+}
+
 bool SyncRawImageBuffersEnabled() {
 	return g_config->sync_raw_image_buffers;
 }

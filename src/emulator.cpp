@@ -153,6 +153,10 @@ static void ApplyTitleDefaults() {
 		Config::ForceUnboundedImageTableRows(4096);
 		// Others build a sampler word from a value loaded only when a uniform branch is taken.
 		Config::ForceBranchPhiDescriptors();
+		// Its cutscenes put full-screen render targets at new addresses every frame; the old
+		// copies filled video memory (thousands of 2560x1440 images) until image creation failed.
+		Config::ForceImageGcIdleTicks(8);
+		Log::WriteToConsoleAndLog("Title defaults: image GC frees images idle 8 ticks under pressure for " + title_id + "\n");
 		Log::WriteToConsoleAndLog("Title defaults: branch-selected descriptor words for " + title_id + "\n");
 		Log::WriteToConsoleAndLog("Title defaults: unbounded image tables get 4096 heap rows for " + title_id + "\n");
 	}

@@ -105,6 +105,7 @@ struct ConfigOptions {
 	bool                   rewatch_after_mprotect      = false;
 	uint32_t               unbounded_image_table_rows  = 0;
 	bool                   branch_phi_descriptors      = false;
+	uint32_t               image_gc_idle_ticks         = 0;
 	bool                   sync_raw_image_buffers      = false;
 	uint32_t               flush_draws                 = 0; // 0 is off
 	bool                   tessellation_enabled        = false;
@@ -210,6 +211,9 @@ void     ForceUnboundedImageTableRows(uint32_t rows);
 // Per-title defaults: descriptor words chosen by a uniform if/else are evaluated as a select.
 bool BranchPhiDescriptorsEnabled();
 void ForceBranchPhiDescriptors();
+// Per-title defaults: under memory pressure, free images idle this many GC ticks (0 = default).
+uint32_t ImageGcIdleTicks();
+void     ForceImageGcIdleTicks(uint32_t ticks);
 bool SyncRawImageBuffersEnabled();
 uint32_t GetFlushDraws();
 bool TessellationEnabled();

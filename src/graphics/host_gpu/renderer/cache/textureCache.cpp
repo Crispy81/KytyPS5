@@ -3173,6 +3173,12 @@ void TextureCache::RunGarbageCollector() {
 			age       = 80;
 			deletions = 20;
 		}
+		// Titles that move render targets through new memory every frame leave each old copy
+		// idle for good; under pressure a per-title idle limit frees them sooner.
+		if (const auto idle = Config::ImageGcIdleTicks(); idle != 0u && (pressured || aggressive)) {
+			age       = std::min<uint64_t>(age, idle);
+			deletions = std::max<size_t>(deletions, 128);
+		}
 		age = std::min(age, tick);
 		std::vector<ImageId> candidates;
 		// Deleting depth recursively deletes its stencil association, so finish LRU traversal
