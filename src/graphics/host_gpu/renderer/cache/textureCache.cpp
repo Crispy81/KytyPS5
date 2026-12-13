@@ -3105,6 +3105,31 @@ void TextureCache::RunGarbageCollector() {
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
 	}
+	// KYTY_MEM_LOG=1: every 120 collections, device memory use, the GC thresholds, and the cached
+	// images (all, and those pinned by resident image heaps, which the collector never frees).
+	static const bool mem_log = [] {
+		const char* text = std::getenv("KYTY_MEM_LOG");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	if (mem_log && tick % 120u == 0u) {
+		uint64_t images = 0, image_bytes = 0, pinned = 0, pinned_bytes = 0;
+		m_lru_cache.ForEachItemBelow(UINT64_MAX, [&](ImageId id) {
+			const auto* image = m_slot_images.try_get(id);
+			if (image == nullptr) return;
+			++images;
+			image_bytes += image->info.data.size;
+			if (image->heap_refs.load(std::memory_order_relaxed) != 0u) {
+				++pinned;
+				pinned_bytes += image->info.data.size;
+			}
+		});
+		LOGF("MemLog: tick %" PRIu64 " used %" PRIu64 " MiB (gc %" PRIu64 "/%" PRIu64 "/%" PRIu64
+		     " MiB), images %" PRIu64 " (%" PRIu64 " MiB guest), heap-pinned %" PRIu64 " (%" PRIu64
+		     " MiB)\n",
+		     tick, m_total_used_memory >> 20u, m_trigger_gc_memory >> 20u,
+		     m_pressure_gc_memory >> 20u, m_critical_gc_memory >> 20u, images, image_bytes >> 20u,
+		     pinned, pinned_bytes >> 20u);
+	}
 	if (m_total_used_memory < m_trigger_gc_memory) {
 		return;
 	}

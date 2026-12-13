@@ -232,6 +232,7 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 		// a texture and the last one, which is where the guest's table really ends.
 		static std::atomic<uint32_t> view_lines {0};
 		if (Config::UnboundedImageTableRows() != 0u &&
+		    created->count == Config::UnboundedImageTableRows() &&
 		    view_lines.fetch_add(1u, std::memory_order_relaxed) < 64u) {
 			uint64_t valid = 0, last = 0;
 			for (uint64_t probe = 0; probe < created->count; ++probe) {
