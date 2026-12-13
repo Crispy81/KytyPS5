@@ -248,6 +248,10 @@ bool DecodeTexel(vk::Format format, const uint8_t* texel, std::array<double, 4>&
 			for (int i = 0; i < 4; i++) out[i] = HalfToFloat(u16(i));
 			return true;
 		case vk::Format::eR16Unorm: channels = 1; out[0] = u16(0) / 65535.0; return true;
+		case vk::Format::eR16G16Unorm:
+			channels = 2;
+			out      = {u16(0) / 65535.0, u16(1) / 65535.0};
+			return true;
 		case vk::Format::eR16Snorm:
 			channels = 1;
 			out[0]   = static_cast<int16_t>(u16(0)) / 32767.0;
