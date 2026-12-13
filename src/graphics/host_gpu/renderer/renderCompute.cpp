@@ -916,6 +916,18 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			trace_b |= 2u | (uint64_t {guest.z} << 32u);
 			trace_c = guest.x | (uint64_t {guest.y} << 32u);
 		}
+		// With KYTY_WATCH_ADDR over the arguments: the tracker state of their page (bit 0 CPU-dirty,
+		// bit 1 GPU-dirty), bits 2-4 = x, y, z recorded as GPU-written, and the buffer holding them.
+		if (WatchAddressHit(args_addr, sizeof(guest))) {
+			auto&      cache = m_context.GetBufferCache();
+			uint64_t   state = (cache.IsRegionCpuModified(args_addr, sizeof(guest)) ? 1u : 0u) |
+			                 (cache.IsRegionGpuModified(args_addr, sizeof(guest)) ? 2u : 0u);
+			for (uint32_t i = 0; i < 3; i++) {
+				state |= cache.HasGpuDirtyBytes(args_addr + i * 4u, 4u) ? (4u << i) : 0u;
+			}
+			WatchAddressLog("args-state", args_addr, sizeof(guest), state);
+			WatchAddressLog("args-buffer", args_buffer->CpuAddress(), args_buffer->Size(), args_offset);
+		}
 	}
 	m_context.GetCommandScheduler().TraceGpuWork("dispatch-indirect", program.shader_hash, mode,
 	                                             args_addr, trace_b, trace_c);

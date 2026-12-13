@@ -377,6 +377,7 @@ void BufferCache::TouchBuffer(const Buffer& buffer) {
 }
 
 void BufferCache::DeleteBuffer(BufferId id) {
+	WatchAddressLog("buf-delete", m_slot_buffers[id].CpuAddress(), m_slot_buffers[id].Size(), id.index);
 	if (m_zc_written.contains(id.index)) {
 		// Its pending pages open once its writes complete.
 		WaitZeroCopyBuffer(id);
@@ -1010,6 +1011,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, const
 			// The window's GPU bytes are in guest memory now. With none to copy (CPU patches
 			// replaced them), its pages still lose their GPU mark before a CPU mark.
 			(void)DownloadBufferMemory<false>(buffer, start, end - start);
+			WatchAddressLog("gpu-release-sync", start, end - start, is_write ? 1u : 0u);
 			m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
 		}
 		if (is_write) {
@@ -1333,6 +1335,7 @@ bool BufferCache::ReadMemoryOffThread(uint64_t vaddr, uint64_t size, bool is_wri
 			}
 			if (!IsRegionGpuModified(vaddr, size)) {
 				if (is_write) {
+					WatchAddressLog("cpu-mark", vaddr, size, 0);
 					m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
 					QueueBdaSync(vaddr, size);
 				}
@@ -1430,6 +1433,7 @@ bool BufferCache::ReadMemoryOffThread(uint64_t vaddr, uint64_t size, bool is_wri
 				if (written) {
 					continue;
 				}
+				WatchAddressLog("gpu-release", page, TRACKER_PAGE_SIZE, is_write ? 1u : 0u);
 				m_memory_tracker.UnmarkRegionAsGpuModified(page, TRACKER_PAGE_SIZE);
 				if (is_write && page < vaddr + size && vaddr < page + TRACKER_PAGE_SIZE) {
 					const auto first = std::max(page, vaddr);
@@ -1459,6 +1463,7 @@ void BufferCache::ReadMemoryAsync(uint64_t vaddr, uint64_t size) {
 		const auto end = std::min(std::max(start + DownloadWindowSize, vaddr + size),
 		                          buffer.CpuAddress() + buffer.Size());
 		if (DownloadBufferMemory<true>(buffer, start, end - start)) {
+			WatchAddressLog("gpu-release-async", start, end - start, 0);
 			m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
 			// Submit, so the copy completes and publishes without waiting for more work.
 			m_scheduler.Flush();
@@ -1607,6 +1612,41 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 		}
 	}
 	auto& buffer = m_slot_buffers[id];
+	if (WatchAddressHit(overlap.begin, overlap.end - overlap.begin)) {
+		WatchAddressLog("buf-create", overlap.begin, overlap.end - overlap.begin,
+		                static_cast<uint64_t>(std::distance(overlap.first, overlap.last)) |
+		                    (uint64_t {id.index} << 32u));
+		// Pages no joined buffer holds and the tracker calls clean (neither CPU- nor GPU-dirty):
+		// nothing uploads them, so the new buffer holds whatever its memory held.
+		uint64_t run_begin = 0;
+		uint64_t run_end   = 0;
+		const auto flush   = [&] {
+			if (run_end > run_begin) {
+				WatchAddressLog("buf-create-clean", run_begin, run_end - run_begin, id.index);
+			}
+			run_begin = run_end = 0;
+		};
+		for (auto page = overlap.begin; page < overlap.end; page += TRACKER_PAGE_SIZE) {
+			bool covered = false;
+			for (auto it = overlap.first; it != overlap.last && !covered; ++it) {
+				const auto& old = m_slot_buffers[it->second];
+				covered = page >= old.CpuAddress() && page < old.CpuAddress() + old.Size();
+			}
+			const bool clean = !covered && WatchAddressHit(page, TRACKER_PAGE_SIZE) &&
+			                   !m_memory_tracker.IsRegionCpuModified(page, TRACKER_PAGE_SIZE) &&
+			                   !m_memory_tracker.IsRegionGpuModified(page, TRACKER_PAGE_SIZE);
+			if (!clean) {
+				flush();
+			} else if (run_end == page) {
+				run_end += TRACKER_PAGE_SIZE;
+			} else {
+				flush();
+				run_begin = page;
+				run_end   = page + TRACKER_PAGE_SIZE;
+			}
+		}
+		flush();
+	}
 	// Joining copies the old buffers' GPU-written bytes in this tick.
 	buffer.gpu_write_tick = m_scheduler.CurrentTick();
 	SetVulkanObjectNameF(m_graphics.device, buffer.Handle(),
@@ -1631,6 +1671,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	m_memory_tracker.ForEachUploadRange(
 	    vaddr, size, is_written,
 	    [&](uint64_t address, uint64_t bytes) noexcept {
+		    WatchAddressLog(is_written ? "buf-upload-w" : "buf-upload", address, bytes, vaddr);
 		    copies.emplace_back(total_size, buffer.Offset(address), bytes);
 		    total_size += bytes;
 	    },
@@ -2112,6 +2153,7 @@ void BufferCache::SupersedeGpuWrites(uint64_t vaddr, uint64_t size) {
 	// texels (Requiem copies its depth pyramid into last frame's this way), and a raw read only
 	// takes them while no GPU buffer write is recorded over the range.
 	std::vector<uint64_t> emptied;
+	WatchAddressLog("gpu-supersede", vaddr, size, 0);
 	{
 		std::unique_lock lock(m_gpu_modified_mutex);
 		m_gpu_modified_ranges.Subtract(vaddr, size);
