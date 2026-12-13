@@ -101,6 +101,7 @@ struct ConfigOptions {
 	bool                   track_array_layer_writes    = false;
 	bool                   readback_tiled_images       = false;
 	bool                   readback_storage_images     = false;
+	bool                   stencil_from_r8_writes      = false;
 	bool                   sync_raw_image_buffers      = false;
 	uint32_t               flush_draws                 = 0; // 0 is off
 	bool                   tessellation_enabled        = false;
@@ -192,6 +193,10 @@ bool ReadbackTiledImagesEnabled();
 bool ReadbackStorageImagesEnabled();
 void ForceReadbackTiledImages();
 void ForceReadbackStorageImages();
+// Per-title defaults: a GPU-written R8 image at a depth target's stencil address becomes its
+// stencil contents when the two are joined (see TextureCache::AssociateStencil).
+bool StencilFromR8WritesEnabled();
+void ForceStencilFromR8Writes();
 bool SyncRawImageBuffersEnabled();
 uint32_t GetFlushDraws();
 bool TessellationEnabled();

@@ -1986,7 +1986,16 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 		m_resolve_cache.Invalidate();
 		// A standalone stencil target can become the stencil plane of this combined target.
 		// Preserve its last GPU writes before the record begins referring to its new owner.
-		if (!record.depth_id && record.backing.format == vk::Format::eS8Uint &&
+		// Per-title (Config::StencilFromR8WritesEnabled): a compute pass may write the stencil
+		// plane as an 8-bit color storage image (R8Uint), which holds the same bytes.
+		const bool r8_plane = Config::StencilFromR8WritesEnabled() &&
+		                      (record.backing.format == vk::Format::eR8Uint ||
+		                       record.backing.format == vk::Format::eR8Unorm) &&
+		                      record.info.extent == depth.info.extent &&
+		                      record.info.resources.levels == 1 &&
+		                      record.info.resources.layers == 1;
+		if (!record.depth_id &&
+		    (record.backing.format == vk::Format::eS8Uint || r8_plane) &&
 		    record.IsGpuModified()) {
 			RefreshImage(association);
 			EXIT_NOT_IMPLEMENTED(record.backing.samples != 1 || depth.backing.samples != 1);
@@ -1994,7 +2003,13 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 			auto       copies = record.info.BufferCopies(linear.offset);
 			record.Download(copies, linear.buffer, linear.offset, linear.size);
 			for (auto& copy: copies) {
+				copy.imageSubresource.aspectMask = vk::ImageAspectFlagBits::eStencil;
 				copy.imageSubresource.baseArrayLayer += depth.stencil_subresources.base_layer;
+			}
+			static std::atomic<uint32_t> r8_logged {0};
+			if (r8_plane && r8_logged.fetch_add(1, std::memory_order_relaxed) < 4u) {
+				LOGF("StencilFromR8: addr=0x%016" PRIx64 " joins depth id=%u\n",
+				     record.info.data.address, depth_id.index);
 			}
 			depth.Upload(copies, linear.buffer, linear.offset, linear.size);
 		}

@@ -135,6 +135,11 @@ static void ApplyTitleDefaults() {
 		Config::ForceReadbackTiledImages();
 		Config::ForceReadbackStorageImages();
 		Log::WriteToConsoleAndLog("Title defaults: linear + tiled + storage image readback on for " + title_id + "\n");
+		// Its distortion pass writes the particle depth buffer's stencil plane from a compute
+		// shader as an R8Uint image. Without carrying that into the depth target, stale stencil
+		// gates the stochastic refraction pass over big blocks: speckles (2026-12-13).
+		Config::ForceStencilFromR8Writes();
+		Log::WriteToConsoleAndLog("Title defaults: stencil plane from R8 compute writes on for " + title_id + "\n");
 	}
 }
 

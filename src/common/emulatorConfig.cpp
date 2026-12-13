@@ -254,6 +254,14 @@ void ForceReadbackStorageImages() {
 	g_config->readback_storage_images = true;
 }
 
+bool StencilFromR8WritesEnabled() {
+	return g_config->stencil_from_r8_writes;
+}
+
+void ForceStencilFromR8Writes() {
+	g_config->stencil_from_r8_writes = true;
+}
+
 bool SyncRawImageBuffersEnabled() {
 	return g_config->sync_raw_image_buffers;
 }
