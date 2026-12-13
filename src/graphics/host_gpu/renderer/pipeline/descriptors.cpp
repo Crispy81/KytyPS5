@@ -36,6 +36,7 @@
 #include <unordered_set>
 #include <algorithm>
 #include <xxhash.h>
+#include <array>
 #include <atomic>
 #include <cstdlib>
 #include <bit>
@@ -635,6 +636,31 @@ TextureBinding RenderExecutor::ResolveTextureUncached(
 	desc.info.tile_mode = tile;
 	if (!resource.r128 && descriptor.MetaCompress() && tile != Prospero::TileMode::kDepth) {
 		desc.info.metadata.kind = ImageMetadataKind::Dcc;
+	}
+	// An image-heap row holding a T# whose tiled layout is unsupported (stray words past the
+	// game's table in The Last of Us Part I) binds nothing instead of failing the frame.
+	if (resource.heap && samples == 1u && desc.info.IsTiled() && tile != Prospero::TileMode::kDepth) {
+		TileSurfaceLayout            surface {};
+		std::array<TileMipLayout, 16> mips {};
+		const TileSurfaceDescription check {format,
+		                                    tile,
+		                                    volume ? TileSurfaceDimension::Dim3D
+		                                           : TileSurfaceDimension::Dim2D,
+		                                    width,
+		                                    height,
+		                                    volume ? depth : 1u,
+		                                    levels,
+		                                    image_layers};
+		if (!TileGetTiledTextureLayout(check, surface, mips.data())) {
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1u, std::memory_order_relaxed) < 64u) {
+				LOGF("ImageHeap: unsupported tiled layout skipped: addr=0x%010" PRIx64
+				     " format=%u tile=%u %ux%ux%u levels=%u layers=%u\n",
+				     address, static_cast<uint32_t>(format), static_cast<uint32_t>(tile), width,
+				     height, depth, levels, image_layers);
+			}
+			return {.layout = vk::ImageLayout::eGeneral};
+		}
 	}
 	if (levels > physical_levels) {
 		if (!ResolveTextureMipView(desc.info, physical_levels,

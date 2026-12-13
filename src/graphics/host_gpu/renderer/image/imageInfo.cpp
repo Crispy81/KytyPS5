@@ -2,6 +2,8 @@
 
 #include "common/alignment.h"
 
+#include <cstdio>
+
 namespace Libs::Graphics {
 namespace {
 
@@ -161,7 +163,16 @@ void ImageInfo::UpdateSize() {
 		                                          IsVolume() ? extent.depth : 1u,
 		                                          resources.levels,
 		                                          resources.layers};
-		EXIT_NOT_IMPLEMENTED(!TileGetTiledTextureLayout(description, surface, mip_layout.data()));
+		if (!TileGetTiledTextureLayout(description, surface, mip_layout.data())) {
+			std::fprintf(stderr,
+			             "Error: no tiled layout: addr=0x%010llx format=%u tile=%u %ux%ux%u "
+			             "levels=%u layers=%u\n",
+			             static_cast<unsigned long long>(data.address),
+			             static_cast<uint32_t>(guest_format), static_cast<uint32_t>(tile_mode),
+			             extent.width, extent.height, extent.depth, resources.levels,
+			             resources.layers);
+			EXIT_NOT_IMPLEMENTED(true);
+		}
 		tiling             = surface.texture;
 		first_tail_level   = surface.first_tail_level;
 		tiled_slice_stride = surface.block_slice_size;
