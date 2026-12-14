@@ -168,10 +168,13 @@ static bool IsCanonicalTextureEncoding(const ShaderTextureResource& descriptor, 
 		return descriptor.fields[4] == 0 && descriptor.fields[5] == 0 && descriptor.fields[6] == 0 &&
 		       descriptor.fields[7] == 0;
 	}
-	// Bits 0-3 of word 5 (ARRAY_PITCH) only affect 3D textures; The Last of Us Part I sets bit 0
-	// on a 2D-array depth T#.
+	// Word 5 fields that do not change how texels are read: ARRAY_PITCH (bits 0-3) outside 3D
+	// textures, MIN_LOD_WARN (bits 8-19, a streaming-feedback threshold), LINKED_RESOURCE (bit
+	// 24) and PRT_DEFAULT (bit 26). The Last of Us Part I sets ARRAY_PITCH and MIN_LOD_WARN on
+	// 2D-array depth T#s.
 	const uint32_t field5_ignored =
-	    descriptor.Type() != Prospero::ImageType::kColor3D ? 0xfu : 0u;
+	    0x000fff00u | (1u << 24u) | (1u << 26u) |
+	    (descriptor.Type() != Prospero::ImageType::kColor3D ? 0xfu : 0u);
 	return descriptor.fields[4] == field4_expected &&
 	       (descriptor.fields[5] & ~field5_ignored) == field5_expected;
 }
