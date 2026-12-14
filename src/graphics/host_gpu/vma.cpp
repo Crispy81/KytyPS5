@@ -337,6 +337,21 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		result       = static_cast<vk::Result>(vmaCreateImage(
             allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
             &alloc_info, &native_image, &image.allocation, nullptr));
+		if (result != vk::Result::eSuccess) {
+			// Video memory is full: system memory, where the device allows images there.
+			static bool host_logged = false;
+			if (!host_logged) {
+				host_logged = true;
+				LOGF("Image allocation in system memory (%ux%u format=%d)\n",
+				     image_info.extent.width, image_info.extent.height,
+				     static_cast<int>(image_info.format));
+			}
+			alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+			native_image     = VK_NULL_HANDLE;
+			result           = static_cast<vk::Result>(vmaCreateImage(
+                allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
+                &alloc_info, &native_image, &image.allocation, nullptr));
+		}
 	}
 	image.image = native_image;
 	if (result != vk::Result::eSuccess) {

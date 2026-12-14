@@ -3118,11 +3118,13 @@ void TextureCache::RunGarbageCollector() {
 			uint64_t count = 0, bytes = 0, idle = 0;
 		};
 		std::map<std::tuple<int, uint32_t, uint32_t, uint32_t>, Group> groups;
+		std::vector<std::pair<uint64_t, uint64_t>>                     ranges;
 		m_lru_cache.ForEachItemBelow(UINT64_MAX, [&](ImageId id) {
 			const auto* image = m_slot_images.try_get(id);
 			if (image == nullptr) return;
 			++images;
 			image_bytes += image->info.data.size;
+			ranges.emplace_back(image->info.data.address, image->info.data.End());
 			auto& group = groups[{static_cast<int>(image->info.pixel_format), image->info.extent.width,
 			                      image->info.extent.height, image->info.resources.levels}];
 			++group.count;
@@ -3138,6 +3140,24 @@ void TextureCache::RunGarbageCollector() {
 		     tick, m_total_used_memory >> 20u, m_trigger_gc_memory >> 20u,
 		     m_pressure_gc_memory >> 20u, m_critical_gc_memory >> 20u, images, image_bytes >> 20u,
 		     pinned, pinned_bytes >> 20u);
+		{
+			// Guest memory the images cover once, and images that start where another does
+			// (several host images aliasing one guest allocation).
+			std::ranges::sort(ranges);
+			uint64_t unique = 0, end = 0, shared = 0, run = 0, max_run = 0;
+			for (size_t i = 0; i < ranges.size(); ++i) {
+				const auto [begin, stop] = ranges[i];
+				unique += stop > std::max(begin, end) ? stop - std::max(begin, end) : 0u;
+				end = std::max(end, stop);
+				const bool same = i != 0 && ranges[i - 1].first == begin;
+				run             = same ? run + 1 : 1;
+				shared += same ? (run == 2 ? 2 : 1) : 0;
+				max_run = std::max(max_run, run);
+			}
+			LOGF("MemLog:   guest coverage %" PRIu64 " MiB; %" PRIu64
+			     " images share a start address (up to %" PRIu64 " at one)\n",
+			     unique >> 20u, shared, max_run);
+		}
 		if (tick > 160u) {
 			m_lru_cache.ForEachItemBelow(tick - 160u, [&](ImageId id) {
 				const auto* image = m_slot_images.try_get(id);
