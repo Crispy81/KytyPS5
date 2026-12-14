@@ -759,6 +759,24 @@ TextureBinding RenderExecutor::ResolveTextureUncached(
 		                     std::countr_zero(samples));
 		desc.info.metadata.range         = {descriptor.MetaAddr() << 8u, metadata_size.size};
 		desc.info.metadata.dcc_alpha_msb = descriptor.DccAlphaPos();
+		// DCC whose metadata address is not guest memory: a stray heap row binds nothing; any
+		// other T# is read as uncompressed (The Last of Us Part I exited "invalid color
+		// metadata" in gameplay).
+		if (!GuestRange {desc.info.metadata.range.address,
+		                 std::max<uint64_t>(desc.info.metadata.range.size, 1)}.Valid()) {
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1u, std::memory_order_relaxed) < 32u) {
+				LOGF("Warning: texture DCC metadata address invalid (%s): addr=0x%010" PRIx64
+				     " meta=0x%010" PRIx64 " %ux%u format=%u tile=%u\n",
+				     resource.heap ? "heap row skipped" : "read uncompressed", address,
+				     desc.info.metadata.range.address, width, height,
+				     static_cast<uint32_t>(format), static_cast<uint32_t>(tile));
+			}
+			if (resource.heap) {
+				return {.layout = vk::ImageLayout::eGeneral};
+			}
+			desc.info.metadata = {};
+		}
 	}
 	desc.view_info = TextureViewInfo(resource, descriptor, view_format, surface_format, storage,
 	                                 view_levels, desc.info.resources.layers);
