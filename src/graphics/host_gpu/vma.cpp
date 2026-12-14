@@ -15,6 +15,7 @@
 #endif
 
 #include "common/assert.h"
+#include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -283,6 +284,26 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	VmaAllocationCreateInfo alloc_info {};
 	alloc_info.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
 	alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	// Per title: large images get their own device memory, so freeing one returns it at once.
+	// Sub-allocated, the freed render targets of The Last of Us Part I left 256 MiB blocks
+	// partly used (12.3 GiB of blocks for 5 GiB of allocations) until no new image fit. Stays
+	// within three quarters of the device's allocation-count limit.
+	if (const auto texels = Config::DedicatedImageTexels(); texels != 0u) {
+		const uint64_t size = uint64_t {image_info.extent.width} * image_info.extent.height *
+		                      image_info.extent.depth * image_info.arrayLayers;
+		if (size >= texels) {
+			VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
+			vmaGetHeapBudgets(allocator, budgets);
+			uint64_t count = 0;
+			for (uint32_t heap = 0; heap < physical_device_memory_properties.memoryHeapCount; heap++) {
+				count += budgets[heap].statistics.blockCount;
+			}
+			const uint64_t limit = physical_device_properties.limits.maxMemoryAllocationCount;
+			if (count < limit / 4u * 3u) {
+				alloc_info.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+			}
+		}
+	}
 
 	vk::Image::CType native_image = VK_NULL_HANDLE;
 	auto              result       = static_cast<vk::Result>(
@@ -299,6 +320,23 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
                 allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
                 &alloc_info, &native_image, &image.allocation, nullptr));
 		}
+	}
+	if (result != vk::Result::eSuccess && Config::ImageOverBudgetFallback()) {
+		// Per title: past the budget the OS may still place the image (WDDM pages video memory
+		// to system memory), which is slower than a full frame but does not end the game.
+		static bool logged = false;
+		if (!logged) {
+			logged = true;
+			LOGF("Image allocation past the memory budget (%ux%u format=%d)\n",
+			     image_info.extent.width, image_info.extent.height,
+			     static_cast<int>(image_info.format));
+			LogMemoryBudget();
+		}
+		alloc_info.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+		native_image = VK_NULL_HANDLE;
+		result       = static_cast<vk::Result>(vmaCreateImage(
+            allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
+            &alloc_info, &native_image, &image.allocation, nullptr));
 	}
 	image.image = native_image;
 	if (result != vk::Result::eSuccess) {

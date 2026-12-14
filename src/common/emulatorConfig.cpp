@@ -313,6 +313,31 @@ void ForceImageGcIdleTicks(uint32_t ticks) {
 	g_config->image_gc_idle_ticks = ticks;
 }
 
+uint32_t DedicatedImageTexels() {
+	static const uint32_t value = [] {
+		const char* text = std::getenv("KYTY_DEDICATED_IMAGE_TEXELS");
+		return text != nullptr && *text != '\0' ? static_cast<uint32_t>(std::strtoul(text, nullptr, 10))
+		                                         : UINT32_MAX;
+	}();
+	return value != UINT32_MAX ? value : g_config->dedicated_image_texels;
+}
+
+void ForceDedicatedImageTexels(uint32_t texels) {
+	g_config->dedicated_image_texels = texels;
+}
+
+bool ImageOverBudgetFallback() {
+	static const int value = [] {
+		const char* text = std::getenv("KYTY_IMAGE_OVER_BUDGET");
+		return text != nullptr && *text != '\0' ? (*text != '0' ? 1 : 0) : -1;
+	}();
+	return value >= 0 ? value == 1 : g_config->image_over_budget_fallback;
+}
+
+void ForceImageOverBudgetFallback() {
+	g_config->image_over_budget_fallback = true;
+}
+
 bool SyncRawImageBuffersEnabled() {
 	return g_config->sync_raw_image_buffers;
 }

@@ -106,6 +106,8 @@ struct ConfigOptions {
 	uint32_t               unbounded_image_table_rows  = 0;
 	bool                   branch_phi_descriptors      = false;
 	uint32_t               image_gc_idle_ticks         = 0;
+	uint32_t               dedicated_image_texels      = 0;
+	bool                   image_over_budget_fallback  = false;
 	bool                   sync_raw_image_buffers      = false;
 	uint32_t               flush_draws                 = 0; // 0 is off
 	bool                   tessellation_enabled        = false;
@@ -214,6 +216,14 @@ void ForceBranchPhiDescriptors();
 // Per-title defaults: under memory pressure, free images idle this many GC ticks (0 = default).
 uint32_t ImageGcIdleTicks();
 void     ForceImageGcIdleTicks(uint32_t ticks);
+// Per-title defaults: images of at least this many texels (width*height*depth*layers) get their
+// own device memory (0 = sub-allocated); KYTY_DEDICATED_IMAGE_TEXELS overrides.
+uint32_t DedicatedImageTexels();
+void     ForceDedicatedImageTexels(uint32_t texels);
+// Per-title defaults: an image that does not fit the memory budget is allocated past it instead of
+// failing; KYTY_IMAGE_OVER_BUDGET=1/0 overrides.
+bool ImageOverBudgetFallback();
+void ForceImageOverBudgetFallback();
 bool SyncRawImageBuffersEnabled();
 uint32_t GetFlushDraws();
 bool TessellationEnabled();

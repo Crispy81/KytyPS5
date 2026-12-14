@@ -156,6 +156,12 @@ static void ApplyTitleDefaults() {
 		// Its cutscenes put full-screen render targets at new addresses every frame; the old
 		// copies filled video memory (thousands of 2560x1440 images) until image creation failed.
 		Config::ForceImageGcIdleTicks(8);
+		// Freed full-screen targets left sub-allocated blocks sparse (12.3 GiB of blocks for
+		// 5 GiB in use); give images of 1920x1080 and up their own memory, and let an image
+		// that still does not fit go past the budget.
+		Config::ForceDedicatedImageTexels(1920u * 1080u);
+		Config::ForceImageOverBudgetFallback();
+		Log::WriteToConsoleAndLog("Title defaults: dedicated memory for large images, over-budget fallback for " + title_id + "\n");
 		Log::WriteToConsoleAndLog("Title defaults: image GC frees images idle 8 ticks under pressure for " + title_id + "\n");
 		Log::WriteToConsoleAndLog("Title defaults: branch-selected descriptor words for " + title_id + "\n");
 		Log::WriteToConsoleAndLog("Title defaults: unbounded image tables get 4096 heap rows for " + title_id + "\n");
