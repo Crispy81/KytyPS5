@@ -3140,6 +3140,21 @@ void TextureCache::RunGarbageCollector() {
 		     tick, m_total_used_memory >> 20u, m_trigger_gc_memory >> 20u,
 		     m_pressure_gc_memory >> 20u, m_critical_gc_memory >> 20u, images, image_bytes >> 20u,
 		     pinned, pinned_bytes >> 20u);
+		LOGF("MemLog:   superseded images freed: %" PRIu64 "\n", m_superseded_frees);
+		{
+			// How long ago images were last accessed, in ticks.
+			std::array<uint64_t, 6> idle_counts {};
+			m_lru_cache.ForEachItemBelow(UINT64_MAX, [&](ImageId id) {
+				const auto* image = m_slot_images.try_get(id);
+				if (image == nullptr) return;
+				const auto idle = tick - std::min(tick, image->tick_accessed_last);
+				idle_counts[idle < 2 ? 0 : idle < 4 ? 1 : idle < 8 ? 2 : idle < 16 ? 3 : idle < 160 ? 4 : 5]++;
+			});
+			LOGF("MemLog:   last access <2: %" PRIu64 ", 2-3: %" PRIu64 ", 4-7: %" PRIu64
+			     ", 8-15: %" PRIu64 ", 16-159: %" PRIu64 ", 160+: %" PRIu64 " ticks ago\n",
+			     idle_counts[0], idle_counts[1], idle_counts[2], idle_counts[3], idle_counts[4],
+			     idle_counts[5]);
+		}
 		{
 			// Guest memory the images cover once, and images that start where another does
 			// (several host images aliasing one guest allocation).
@@ -3195,11 +3210,38 @@ void TextureCache::RunGarbageCollector() {
 		}
 		// Titles that move render targets through new memory every frame leave each old copy
 		// idle for good; under pressure a per-title idle limit frees them sooner.
-		if (const auto idle = Config::ImageGcIdleTicks(); idle != 0u && (pressured || aggressive)) {
-			age       = std::min<uint64_t>(age, idle);
-			deletions = std::max<size_t>(deletions, 128);
+		uint64_t   idle_limit = 0;
+		const bool supersede  = Config::ImageGcIdleTicks() != 0u && (pressured || aggressive);
+		if (supersede) {
+			idle_limit = std::min<uint64_t>(age, Config::ImageGcIdleTicks());
+			// Images two ticks idle are candidates, but only those that newer GPU-written images
+			// cover whole (superseded) are freed before idle_limit.
+			age       = 2;
+			deletions = std::max<size_t>(deletions, 256);
 		}
 		age = std::min(age, tick);
+		// True when images accessed after owner and written by the GPU cover owner's guest range:
+		// the game carved the same memory into new targets, so owner's contents are stale.
+		const auto superseded = [&](const Image& owner) {
+			const auto begin = owner.info.data.address;
+			const auto end   = owner.info.data.End();
+			std::vector<std::pair<uint64_t, uint64_t>> covers;
+			ForEachImageInRegion(begin, owner.info.data.size, [&](ImageId, Image& other) {
+				if (&other == &owner || !other.registered || !other.IsGpuModified() ||
+				    other.tick_accessed_last <= owner.tick_accessed_last) {
+					return;
+				}
+				covers.emplace_back(std::max(begin, other.info.data.address),
+				                    std::min(end, other.info.data.End()));
+			});
+			std::ranges::sort(covers);
+			uint64_t reached = begin;
+			for (const auto& [from, to]: covers) {
+				if (from > reached) return false;
+				reached = std::max(reached, to);
+			}
+			return reached >= end;
+		};
 		std::vector<ImageId> candidates;
 		// Deleting depth recursively deletes its stencil association, so finish LRU traversal
 		// first.
@@ -3216,6 +3258,19 @@ void TextureCache::RunGarbageCollector() {
 				// Resident heaps sample it without touching it.
 				TouchImage(*owner);
 				continue;
+			}
+			if (supersede) {
+				if (superseded(*owner)) {
+					// Its guest memory now belongs to the newer images: nothing to write back.
+					--deletions;
+					FreeImage(id);
+					Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
+					++m_superseded_frees;
+					continue;
+				}
+				if (tick - owner->tick_accessed_last < idle_limit) {
+					continue;
+				}
 			}
 			if (owner->SafeToDownload() &&
 			    (!pressured || owner->info.HasStencil() || !DownloadImageMemory(id))) {

@@ -647,7 +647,10 @@ TextureBinding RenderExecutor::ResolveTextureUncached(
 	}
 	// An image-heap row holding a T# whose tiled layout is unsupported (stray words past the
 	// game's table in The Last of Us Part I) binds nothing instead of failing the frame.
-	if (resource.heap && samples == 1u && desc.info.IsTiled() && tile != Prospero::TileMode::kDepth) {
+	// Depth-tiled depth formats take the depth-plane layout; any other format in depth tiling (a
+	// stray word decoded as format 170) takes the texture layout and is checked like the rest.
+	if (resource.heap && samples == 1u && desc.info.IsTiled() &&
+	    (tile != Prospero::TileMode::kDepth || !desc.info.IsDepth())) {
 		TileSurfaceLayout            surface {};
 		std::array<TileMipLayout, 16> mips {};
 		const TileSurfaceDescription check {format,
@@ -659,7 +662,9 @@ TextureBinding RenderExecutor::ResolveTextureUncached(
 		                                    volume ? depth : 1u,
 		                                    levels,
 		                                    image_layers};
-		if (!TileGetTiledTextureLayout(check, surface, mips.data())) {
+		TileTextureElementLayout element {};
+		if (!TileGetTextureElementLayout(format, element) ||
+		    !TileGetTiledTextureLayout(check, surface, mips.data())) {
 			static std::atomic<uint32_t> logged {0};
 			if (logged.fetch_add(1u, std::memory_order_relaxed) < 64u) {
 				LOGF("ImageHeap: unsupported tiled layout skipped: addr=0x%010" PRIx64
