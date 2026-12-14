@@ -4702,18 +4702,6 @@ UniformFillPlan RecognizePatternFill(Program& program, const Decoder::Program& d
 
 } // namespace
 
-namespace {
-std::atomic<uint32_t> g_unbounded_image_table_rows {0};
-} // namespace
-
-void SetUnboundedImageTableRows(uint32_t rows) {
-	g_unbounded_image_table_rows.store(rows, std::memory_order_relaxed);
-}
-
-uint32_t UnboundedImageTableRows() {
-	return g_unbounded_image_table_rows.load(std::memory_order_relaxed);
-}
-
 void TrackResources(Program& program, const Decoder::Program& decoded, const CFG::Graph& native_cfg,
                     ShaderStageInputInfo input) {
 	Tracker(program, decoded, native_cfg, input).Run();

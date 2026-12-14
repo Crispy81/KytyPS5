@@ -2252,4 +2252,17 @@ void SetSpecializationFailureSink(void (*sink)(std::string_view message)) {
 	g_specialization_failure_sink.store(sink, std::memory_order_relaxed);
 }
 
+// Rows given to image tables whose key nothing bounds (0 = off); set per title.
+namespace {
+std::atomic<uint32_t> g_unbounded_image_table_rows {0};
+} // namespace
+
+void SetUnboundedImageTableRows(uint32_t rows) {
+	g_unbounded_image_table_rows.store(rows, std::memory_order_relaxed);
+}
+
+uint32_t UnboundedImageTableRows() {
+	return g_unbounded_image_table_rows.load(std::memory_order_relaxed);
+}
+
 } // namespace Libs::Graphics::ShaderRecompiler::IR
