@@ -8,14 +8,184 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdlib>
+#include <cstring>
 #include <cstdio>
 #include <filesystem>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <magic_enum.hpp>
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#include <windows.h> // IWYU pragma: keep
+#endif
+
 using namespace Common;
 using namespace Emulator;
+
+// Performance switches measured fastest on Resident Evil Requiem (docs/requiem-handoff.md) are
+// on for that game (PPSA31246 on the command line, or KYTY_REQUIEM_DEFAULTS=1) unless the
+// environment already sets them; setting one to 0 turns it off. Other games keep Kyty's normal
+// behaviour: speculation in particular can give them wrong frames. This runs before other static
+// initializers, some of which read these switches.
+#if defined(_MSC_VER)
+#pragma warning(disable : 4073)
+#pragma init_seg(lib)
+#endif
+namespace {
+struct DefaultSwitches {
+	static bool ForRequiem() {
+		if (const char* forced = std::getenv("KYTY_REQUIEM_DEFAULTS"); forced != nullptr) {
+			return *forced != '\0' && *forced != '0';
+		}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		const char* command_line = GetCommandLineA();
+		return command_line != nullptr && std::strstr(command_line, "PPSA31246") != nullptr;
+#else
+		std::FILE* file = std::fopen("/proc/self/cmdline", "rb");
+		if (file == nullptr) return false;
+		char buffer[8192] {};
+		const auto size = std::fread(buffer, 1, sizeof(buffer) - 1, file);
+		std::fclose(file);
+		return std::search(buffer, buffer + size, "PPSA31246", "PPSA31246" + 9) != buffer + size;
+#endif
+	}
+	// kyty_switches.txt beside the emulator: NAME=VALUE lines (# comments) set before anything
+	// reads them, so switches reach the emulator however it is launched. They override the
+	// environment. KYTY_NO_SWITCH_FILE=1 (the autotest) skips the file.
+	static void LoadSwitchFile() {
+		if (const char* skip = std::getenv("KYTY_NO_SWITCH_FILE");
+		    skip != nullptr && *skip != '\0' && *skip != '0') {
+			return;
+		}
+		std::string file = "kyty_switches.txt";
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		char       path[MAX_PATH] {};
+		const auto length = GetModuleFileNameA(nullptr, path, MAX_PATH);
+		if (length != 0 && length < MAX_PATH) {
+			const std::string exe(path, length);
+			const auto        slash = exe.find_last_of("\\/");
+			if (slash != std::string::npos) {
+				file = exe.substr(0, slash + 1) + file;
+			}
+		}
+#endif
+		std::FILE* input = std::fopen(file.c_str(), "r");
+		if (input == nullptr) {
+			return;
+		}
+		char line[512];
+		while (std::fgets(line, sizeof(line), input) != nullptr) {
+			std::string text(line);
+			if (text.rfind("\xEF\xBB\xBF", 0) == 0) {
+				text.erase(0, 3);
+			}
+			while (!text.empty() && (text.back() == '\n' || text.back() == '\r' ||
+			                         text.back() == ' ' || text.back() == '\t')) {
+				text.pop_back();
+			}
+			const auto start = text.find_first_not_of(" \t");
+			if (start == std::string::npos || text[start] == '#') {
+				continue;
+			}
+			const auto equals = text.find('=', start);
+			if (equals == std::string::npos || equals == start) {
+				continue;
+			}
+			const auto name  = text.substr(start, equals - start);
+			const auto value = text.substr(equals + 1);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+			_putenv_s(name.c_str(), value.c_str());
+#else
+			setenv(name.c_str(), value.c_str(), 1);
+#endif
+			std::printf("kyty_switches.txt: %s=%s\n", name.c_str(), value.c_str());
+		}
+		std::fclose(input);
+	}
+	// kyty_skip_shaders.txt beside the emulator: compute shaders the recompiler cannot translate,
+	// one hex hash per line. Resource tracking adds a shader there (KYTY_SKIP_FILE) when it stops
+	// on it; the next start adds them all to KYTY_SKIP_SHADERS, so their dispatches are skipped.
+	static void LoadSkipFile() {
+		std::string file = "kyty_skip_shaders.txt";
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		char       path[MAX_PATH] {};
+		const auto length = GetModuleFileNameA(nullptr, path, MAX_PATH);
+		if (length != 0 && length < MAX_PATH) {
+			const std::string exe(path, length);
+			const auto        slash = exe.find_last_of("\\/");
+			if (slash != std::string::npos) {
+				file = exe.substr(0, slash + 1) + file;
+			}
+		}
+#endif
+		const char* current = std::getenv("KYTY_SKIP_SHADERS");
+		std::string hashes  = current != nullptr ? current : "";
+		if (std::FILE* input = std::fopen(file.c_str(), "r"); input != nullptr) {
+			char line[128];
+			while (std::fgets(line, sizeof(line), input) != nullptr) {
+				std::string text(line);
+				const auto  start = text.find_first_not_of(" \t");
+				if (start == std::string::npos || text[start] == '#') {
+					continue;
+				}
+				const auto end = text.find_first_not_of("0123456789abcdefABCDEF", start);
+				const auto hash = text.substr(start, end == std::string::npos ? end : end - start);
+				if (!hash.empty()) {
+					hashes += (hashes.empty() ? "" : ",") + hash;
+				}
+			}
+			std::fclose(input);
+		}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		_putenv_s("KYTY_SKIP_FILE", file.c_str());
+		if (!hashes.empty()) {
+			_putenv_s("KYTY_SKIP_SHADERS", hashes.c_str());
+		}
+#else
+		setenv("KYTY_SKIP_FILE", file.c_str(), 1);
+		if (!hashes.empty()) {
+			setenv("KYTY_SKIP_SHADERS", hashes.c_str(), 1);
+		}
+#endif
+	}
+	DefaultSwitches() {
+		LoadSwitchFile();
+		LoadSkipFile();
+		if (!ForRequiem()) {
+			return;
+		}
+		constexpr std::pair<const char*, const char*> defaults[] = {
+		    {"KYTY_PRECISE_FAULTS", "1"}, {"KYTY_GUEST_BARRIERS", "1"},
+		    {"KYTY_BAR_READBACK", "1"},   {"KYTY_IMAGE_POOL", "1"},
+		    {"KYTY_OFFTHREAD_READBACK", "1"},
+		    // Unchecked SRT speculation: about 3 fps more. Guesses are checked against the GPU copy
+		    // about once a frame, and words that change stop being guessed.
+		    {"KYTY_SPEC_SRT", "3"},
+		    // Unbacked BDA pages read guest memory in place instead of zeros: without it, streamed
+		    // meshes lose pieces or turn black, differently on every run.
+		    {"KYTY_BDA_FALLBACK", "1"},
+		};
+		for (const auto& [name, value]: defaults) {
+			if (std::getenv(name) != nullptr) {
+				continue;
+			}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+			_putenv_s(name, value);
+#else
+			setenv(name, value, 0);
+#endif
+		}
+	}
+};
+#if defined(_MSC_VER)
+const DefaultSwitches g_default_switches;
+#else
+__attribute__((init_priority(101))) const DefaultSwitches g_default_switches;
+#endif
+} // namespace
 
 static void PrintUsage() {
 	::printf("%s, %s, ver = %s, git = %s, date = %s\n",

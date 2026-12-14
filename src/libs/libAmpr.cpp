@@ -1275,6 +1275,9 @@ static int ReadHostFileToGuest(const std::filesystem::path& host_path, uint64_t 
 		file.Close();
 		return OK;
 	}
+	// The GPU caches may hold copies of the destination, and a pending image write-back would
+	// overwrite the file data.
+	LibKernel::Memory::InvalidateMemory(destination, readable);
 
 	static thread_local std::vector<uint8_t> buffer;
 	const auto buffer_size = static_cast<size_t>(std::min<uint64_t>(APR_HOST_READ_CHUNK_SIZE, readable));

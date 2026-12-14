@@ -42,6 +42,8 @@ struct SrtRuntime {
 	uint64_t                  shader_base                = 0;
 	void*                     userdata                   = nullptr;
 	SrtMemoryReader           read_specialization_memory = nullptr;
+	// Reads callee shader code. Code is written by the CPU, so this may skip GPU synchronization.
+	SrtMemoryReader           read_code_memory = nullptr;
 	std::span<const uint32_t> workgroup_counts;
 	uint64_t                  indirect_args_address = 0;
 	ImageHeapSource*          image_heap            = nullptr;
@@ -82,6 +84,10 @@ bool WalkedImageActive(const ResourcePlan& plan, uint32_t image);
 // Length of the guest load at rip if it belongs to the walker running on this thread, else 0.
 // The exception handler completes such a load from the backing, else as a zero read.
 uint32_t SrtWalkerLoadLength(uint64_t rip);
+// When set before walkers compile, each walker load calls it instead of reading guest memory
+// directly, so loads of GPU-pending memory take no page fault (KYTY_SPEC_SRT).
+using SrtWalkerLoadHook = uint32_t (*)(uint64_t address);
+void SetSrtWalkerLoadHook(SrtWalkerLoadHook hook);
 
 // Nonnegative affine coefficients: element zero is constant, remaining elements are
 // caller-selected leaves. Runtime range proofs must additionally exclude U32 wrap.

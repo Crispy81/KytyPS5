@@ -625,6 +625,10 @@ static bool IsReadableRange(uint64_t addr, uint64_t size) {
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 
+	if (info->type == Common::HostException::ExceptionType::SingleStep) {
+		return Libs::LibKernel::Memory::HandleGpuStep();
+	}
+
 	if (info->type == Common::HostException::ExceptionType::IllegalInstruction &&
 	    Loader::X64InstructionEmulator::TryEmulate(info->native_context)) {
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::EmulatedInstructions);
@@ -655,7 +659,8 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length, value);
 			return true;
 		}
-		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
+		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr,
+		                                            info->native_context)) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
 			return true;
 		}

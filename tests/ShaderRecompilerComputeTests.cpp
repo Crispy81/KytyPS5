@@ -203,7 +203,7 @@ struct BufferCacheTestAccess {
 
   static bool SynchronizeBufferFromImage(BufferCache &cache, Buffer &buffer,
                                          uint64_t address, uint64_t size) {
-    return cache.SynchronizeBufferFromImage(buffer, address, size);
+    return cache.SynchronizeBufferFromImage(buffer, address, size, false);
   }
 
   static std::mutex &BdaSyncMutex(BufferCache &cache) { return cache.m_bda_sync_mutex; }

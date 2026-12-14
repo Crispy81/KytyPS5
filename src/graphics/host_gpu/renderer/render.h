@@ -12,6 +12,7 @@
 
 #include <array>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -158,6 +159,16 @@ public:
 	                                            const ShaderRecompiler::IR::DescriptorValue& value);
 
 private:
+	[[nodiscard]] TextureBinding
+	ResolveTextureUncached(const ShaderRecompiler::IR::ImageResource&   resource,
+	                       const ShaderRecompiler::IR::DescriptorValue& value);
+	// KYTY_RESOLVE_MEMO: texture resolves by descriptor, valid while their stamps hold.
+	struct TextureMemo {
+		ShaderRecompiler::IR::DescriptorValue value;
+		TextureBinding                        binding;
+	};
+	std::unordered_map<uint64_t, TextureMemo> m_texture_memo;
+
 	// False, with nothing drawn, when the draw's indirect records need CPU counts.
 	bool DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args);
 	bool DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args);

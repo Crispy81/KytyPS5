@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 
+#include "common/hostProfile.h"
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/common.h"
@@ -22,6 +23,7 @@
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/resolveCache.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
@@ -29,8 +31,14 @@
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
 
+#include <cinttypes>
+#include <mutex>
+#include <unordered_set>
 #include <algorithm>
+#include <xxhash.h>
+#include <array>
 #include <atomic>
+#include <cstdlib>
 #include <bit>
 #include <fmt/format.h>
 #include <limits>
@@ -160,7 +168,15 @@ static bool IsCanonicalTextureEncoding(const ShaderTextureResource& descriptor, 
 		return descriptor.fields[4] == 0 && descriptor.fields[5] == 0 && descriptor.fields[6] == 0 &&
 		       descriptor.fields[7] == 0;
 	}
-	return descriptor.fields[4] == field4_expected && descriptor.fields[5] == field5_expected;
+	// Word 5 fields that do not change how texels are read: ARRAY_PITCH (bits 0-3) outside 3D
+	// textures, MIN_LOD_WARN (bits 8-19, a streaming-feedback threshold), LINKED_RESOURCE (bit
+	// 24) and PRT_DEFAULT (bit 26). The Last of Us Part I sets ARRAY_PITCH and MIN_LOD_WARN on
+	// 2D-array depth T#s.
+	const uint32_t field5_ignored =
+	    0x000fff00u | (1u << 24u) | (1u << 26u) |
+	    (descriptor.Type() != Prospero::ImageType::kColor3D ? 0xfu : 0u);
+	return descriptor.fields[4] == field4_expected &&
+	       (descriptor.fields[5] & ~field5_ignored) == field5_expected;
 }
 
 bool IsSupportedDepthTextureEncoding(const ShaderTextureResource& descriptor, bool r128) {
@@ -170,15 +186,15 @@ bool IsSupportedDepthTextureEncoding(const ShaderTextureResource& descriptor, bo
 	if (r128) {
 		return true;
 	}
-	if (descriptor.MsaaDepth() && !IsMultisampledTexture(descriptor.Type())) {
-		return false;
-	}
 	// Bits 0-7 name the mip-stats counter. A clear COMPRESSION_EN disables the metadata and its
-	// settings.
+	// settings, MSAA_DEPTH included (The Last of Us Part I sets it on a 2D-array depth T#).
 	const auto         metadata_control = descriptor.fields[6] & 0x00ffff00u;
 	constexpr uint32_t pipe_aligned     = 1u << 19u;
 	if (!descriptor.MetaCompress()) {
 		return true;
+	}
+	if (descriptor.MsaaDepth() && !IsMultisampledTexture(descriptor.Type())) {
+		return false;
 	}
 	constexpr uint32_t htile_control = pipe_aligned | 1u << 21u;
 	const uint32_t expected_control  = htile_control | (descriptor.MsaaDepth() ? (1u << 10u) : 0u);
@@ -471,8 +487,56 @@ static bool ResolveTextureMipView(ImageInfo& info, uint32_t physical_levels, boo
 	return false;
 }
 
+// The resource fields a resolve reads; where in the shader it is used does not matter.
+static uint64_t TextureMemoKey(const ShaderRecompiler::IR::ImageResource&   resource,
+                               const ShaderRecompiler::IR::DescriptorValue& value) {
+	const uint32_t fields[] = {
+	    static_cast<uint32_t>(resource.resource_class), static_cast<uint32_t>(resource.numeric_class),
+	    static_cast<uint32_t>(resource.dimension),      static_cast<uint32_t>(resource.mip_mode),
+	    resource.mip_count,                             static_cast<uint32_t>(resource.conversion_format),
+	    resource.shader_swizzle,                        static_cast<uint32_t>(resource.srgb_decode),
+	    static_cast<uint32_t>(resource.read) | static_cast<uint32_t>(resource.written) << 1u |
+	        static_cast<uint32_t>(resource.atomic) << 2u | static_cast<uint32_t>(resource.atomic64) << 3u |
+	        static_cast<uint32_t>(resource.unfiltered_access_only) << 4u |
+	        static_cast<uint32_t>(resource.sample_access_only) << 5u |
+	        static_cast<uint32_t>(resource.depth_compare) << 6u |
+	        static_cast<uint32_t>(resource.skip_degamma) << 7u | static_cast<uint32_t>(resource.cube) << 8u |
+	        static_cast<uint32_t>(resource.r128) << 9u,
+	    value.dword_count};
+	return XXH3_64bits_withSeed(value.dwords.data(), sizeof(value.dwords),
+	                            XXH3_64bits(fields, sizeof(fields)));
+}
+
 TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
                                               const ShaderRecompiler::IR::DescriptorValue& value) {
+	const bool memo = ResolveMemoEnabled() && !m_lod_stats && !resource.heap &&
+	                  resource.indirect_root == ShaderRecompiler::IR::ImageResource::NoIndirectImage;
+	if (!memo) {
+		return ResolveTextureUncached(resource, value);
+	}
+	const auto key = TextureMemoKey(resource, value);
+	if (const auto it = m_texture_memo.find(key); it != m_texture_memo.end()) {
+		const auto& entry = it->second;
+		if (entry.value == value && entry.binding.image_id &&
+		    m_context.GetResolveCache().Reuse(entry.binding.image_id, entry.binding.desc.stamp)) {
+			KYTY_HOST_SCOPE("desc.resolve-texture-hit");
+			return {entry.binding.image_id, nullptr, entry.binding.desc, entry.binding.layout, {}};
+		}
+	}
+	auto binding = ResolveTextureUncached(resource, value);
+	if (binding.image_id && binding.desc.stamp.epoch != 0) {
+		if (m_texture_memo.size() >= 16384) {
+			m_texture_memo.clear();
+		}
+		m_texture_memo[key] = {value, {binding.image_id, nullptr, binding.desc, binding.layout, {}}};
+	}
+	return binding;
+}
+
+TextureBinding RenderExecutor::ResolveTextureUncached(
+    const ShaderRecompiler::IR::ImageResource& resource,
+    const ShaderRecompiler::IR::DescriptorValue& value) {
+	KYTY_HOST_SCOPE("desc.resolve-texture");
 	if (resource.atomic64 && !m_context.GetGraphics().shader_image_int64_atomics_enabled) {
 		EXIT("64-bit image atomics require shaderImageInt64Atomics\n");
 	}
@@ -581,6 +645,36 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	if (!resource.r128 && descriptor.MetaCompress() && tile != Prospero::TileMode::kDepth) {
 		desc.info.metadata.kind = ImageMetadataKind::Dcc;
 	}
+	// An image-heap row holding a T# whose tiled layout is unsupported (stray words past the
+	// game's table in The Last of Us Part I) binds nothing instead of failing the frame.
+	// Depth-tiled depth formats take the depth-plane layout; any other format in depth tiling (a
+	// stray word decoded as format 170) takes the texture layout and is checked like the rest.
+	if (resource.heap && samples == 1u && desc.info.IsTiled() &&
+	    (tile != Prospero::TileMode::kDepth || !desc.info.IsDepth())) {
+		TileSurfaceLayout            surface {};
+		std::array<TileMipLayout, 16> mips {};
+		const TileSurfaceDescription check {format,
+		                                    tile,
+		                                    volume ? TileSurfaceDimension::Dim3D
+		                                           : TileSurfaceDimension::Dim2D,
+		                                    width,
+		                                    height,
+		                                    volume ? depth : 1u,
+		                                    levels,
+		                                    image_layers};
+		TileTextureElementLayout element {};
+		if (!TileGetTextureElementLayout(format, element) ||
+		    !TileGetTiledTextureLayout(check, surface, mips.data())) {
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1u, std::memory_order_relaxed) < 64u) {
+				LOGF("ImageHeap: unsupported tiled layout skipped: addr=0x%010" PRIx64
+				     " format=%u tile=%u %ux%ux%u levels=%u layers=%u\n",
+				     address, static_cast<uint32_t>(format), static_cast<uint32_t>(tile), width,
+				     height, depth, levels, image_layers);
+			}
+			return {.layout = vk::ImageLayout::eGeneral};
+		}
+	}
 	if (levels > physical_levels) {
 		if (!ResolveTextureMipView(desc.info, physical_levels,
 		                           !resource.r128 && descriptor.MetaCompress(), view_levels,
@@ -589,12 +683,21 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 			// MAX_MIP; dynamic-mip shaders still count mips up to LAST_LEVEL.
 			if (base_level >= physical_levels ||
 			    resource.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic) {
-				EXIT("unsupported texture mip view changes physical layout: base=%u last=%u "
-				     "max=%u extent=%ux%ux%u tile=%u\n",
-				     base_level, last_level, max_mip, width, height, depth,
-				     static_cast<uint32_t>(tile));
+				// A view past the stored levels (Uncharted: Legacy of Thieves: base 3 of a
+				// one-level 480x270 layout) samples the last stored level instead of stopping.
+				static std::mutex                   mip_logged_mutex;
+				static std::unordered_set<uint64_t> mip_logged;
+				std::scoped_lock                    lock {mip_logged_mutex};
+				if (mip_logged.size() < 256 && mip_logged.insert(address).second) {
+					LOGF("Warning: texture mip view past its stored levels clamped: addr=0x%010" PRIx64
+					     " base=%u last=%u max=%u extent=%ux%ux%u tile=%u dynamic=%d\n",
+					     address, base_level, last_level, max_mip, width, height, depth,
+					     static_cast<uint32_t>(tile),
+					     resource.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic ? 1 : 0);
+				}
 			}
-			view_levels                = physical_levels - base_level;
+			view_base                  = std::min<uint32_t>(base_level, physical_levels - 1u);
+			view_levels                = physical_levels - view_base;
 			desc.info.resources.levels = physical_levels;
 			desc.info.data.size        = 0;
 			desc.info.UpdateSize();
@@ -605,11 +708,47 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	// Image heaps keep the descriptors of unmapped textures, which PS5 never samples, whatever
 	// their layout.
 	if (resource.heap && !m_context.IsMapped(address, desc.info.data.size)) {
-		return {.layout = vk::ImageLayout::eGeneral};
+		// PPSA31246: streamed textures keep their descriptor while some of their pages are
+		// unmapped and clamp their LOD to the resident mips. KYTY_HEAP_PARTIAL_MAP=1 samples a
+		// partly mapped texture, whose unmapped pages read as zeros.
+		static const bool partial = [] {
+			const char* text = std::getenv("KYTY_HEAP_PARTIAL_MAP");
+			return text != nullptr && *text != '0';
+		}();
+		const bool any = m_context.IsAnyMapped(address, desc.info.data.size);
+		static std::atomic<uint32_t> logged {0};
+		if (any && logged.fetch_add(1u, std::memory_order_relaxed) < 64u) {
+			LOGF("ImageHeap: partly mapped texture %s addr=0x%010" PRIx64 " size=0x%" PRIx64
+			     " %ux%u levels=%u format=%s\n",
+			     partial ? "sampled" : "skipped", address, desc.info.data.size, width, height,
+			     desc.info.resources.levels, vk::to_string(desc.info.pixel_format).c_str());
+		}
+		if (!partial || !any) {
+			return {.layout = vk::ImageLayout::eGeneral};
+		}
 	}
 	const auto alignment = desc.info.DataAlignment();
-	EXIT_NOT_IMPLEMENTED(desc.info.data.size == 0 || alignment == 0 ||
-	                     (address & (static_cast<uint64_t>(alignment) - 1u)) != 0);
+	if (desc.info.data.size == 0 || alignment == 0 ||
+	    (address & (static_cast<uint64_t>(alignment) - 1u)) != 0) {
+		// The texture cache cannot place a layout of no size or off its tiling alignment
+		// (Uncharted: Legacy of Thieves). Bind nothing, as for a null descriptor, and report the
+		// descriptor once so the layout can be supported.
+		static std::mutex                   logged_mutex;
+		static std::unordered_set<uint64_t> logged;
+		const auto key = address ^ (static_cast<uint64_t>(tile) << 56u) ^
+		                 (static_cast<uint64_t>(desc.info.pixel_format) << 40u);
+		std::scoped_lock lock {logged_mutex};
+		if (logged.size() < 256 && logged.insert(key).second) {
+			LOGF("Warning: unsupported texture layout skipped: addr=0x%010" PRIx64 " size=0x%" PRIx64
+			     " alignment=0x%x %ux%ux%u layers=%u levels=%u base=%u tile=%u format=%s "
+			     "storage=%d heap=%d\n",
+			     address, desc.info.data.size, alignment, width, height, desc.info.extent.depth,
+			     desc.info.resources.layers, desc.info.resources.levels, base_level,
+			     static_cast<uint32_t>(tile), vk::to_string(desc.info.pixel_format).c_str(),
+			     storage ? 1 : 0, resource.heap ? 1 : 0);
+		}
+		return {.layout = vk::ImageLayout::eGeneral};
+	}
 	if (storage) {
 		ValidateStorageTexture(resource, descriptor, desc.info.data.size);
 	}
@@ -620,6 +759,24 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		                     std::countr_zero(samples));
 		desc.info.metadata.range         = {descriptor.MetaAddr() << 8u, metadata_size.size};
 		desc.info.metadata.dcc_alpha_msb = descriptor.DccAlphaPos();
+		// DCC whose metadata address is not guest memory: a stray heap row binds nothing; any
+		// other T# is read as uncompressed (The Last of Us Part I exited "invalid color
+		// metadata" in gameplay).
+		if (!GuestRange {desc.info.metadata.range.address,
+		                 std::max<uint64_t>(desc.info.metadata.range.size, 1)}.Valid()) {
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1u, std::memory_order_relaxed) < 32u) {
+				LOGF("Warning: texture DCC metadata address invalid (%s): addr=0x%010" PRIx64
+				     " meta=0x%010" PRIx64 " %ux%u format=%u tile=%u\n",
+				     resource.heap ? "heap row skipped" : "read uncompressed", address,
+				     desc.info.metadata.range.address, width, height,
+				     static_cast<uint32_t>(format), static_cast<uint32_t>(tile));
+			}
+			if (resource.heap) {
+				return {.layout = vk::ImageLayout::eGeneral};
+			}
+			desc.info.metadata = {};
+		}
 	}
 	desc.view_info = TextureViewInfo(resource, descriptor, view_format, surface_format, storage,
 	                                 view_levels, desc.info.resources.layers);
@@ -627,6 +784,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	desc.type = storage ? TextureCache::BindingType::Storage : TextureCache::BindingType::Texture;
 	desc.heap = resource.heap;
 
+	TextureCache::NoteImageOrigin(storage ? "storage" : "texture", descriptor.fields, 8);
 	auto id = texture_cache.FindImage(desc);
 	if (!id) {
 		// Another extent at the address holds it; the heap retries once an image is created.

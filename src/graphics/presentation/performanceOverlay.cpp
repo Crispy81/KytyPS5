@@ -8,6 +8,7 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -779,7 +780,12 @@ uint64_t PerformanceOverlayRevision() noexcept {
 }
 
 float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent) {
-	if (!PerformanceOverlayEnabled()) {
+	// KYTY_OVERLAY_HIDDEN=1 keeps the counters but draws nothing, for clean screenshots.
+	static const bool hidden = [] {
+		const char* text = std::getenv("KYTY_OVERLAY_HIDDEN");
+		return text != nullptr && text[0] == '1';
+	}();
+	if (!PerformanceOverlayEnabled() || hidden) {
 		return 0.0f;
 	}
 	EnsureSampler();

@@ -8,6 +8,10 @@
 #include "graphics/shader/shaderBindings.h"
 
 #include <algorithm>
+#include <atomic>
+#include <string>
+#include <unordered_map>
+#include <mutex>
 #include <array>
 #include <bit>
 #include <cstdio>
@@ -30,9 +34,14 @@ namespace {
 
 constexpr uint64_t AddressMask            = 0x0000ffffffffffffull;
 
+std::atomic<void (*)(std::string_view)> g_specialization_failure_sink {nullptr};
+
 bool SpecializationFail(std::string_view message) {
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
 	             static_cast<int>(message.size()), message.data());
+	if (const auto sink = g_specialization_failure_sink.load(std::memory_order_relaxed)) {
+		sink(message);
+	}
 	return false;
 }
 
@@ -657,6 +666,19 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			if (byte_keys) {
 				table_base += uint64_t {indirect.table_offset} + (indirect.table_immediate & ~3u);
 				table_size = (uint64_t {*indirect.table_maximum} + 1u) * indirect.table_stride;
+				// An unbounded table given UnboundedImageTableRows rows can run past its mapping
+				// (The Last of Us Part I: ~90 real rows of 4096), which failed the whole read and
+				// skipped the draw. Keep the largest readable prefix, halving the row count.
+				if (const auto rows = UnboundedImageTableRows();
+				    rows != 0u && dword_count == 8u && indirect.table_stride != 0u &&
+				    uint64_t {*indirect.table_maximum} + 1u == rows) {
+					std::array<uint32_t, 1> probe {};
+					while (table_size > indirect.table_stride &&
+					       !ReadScalarTable(table_base, table_size, table_size - 4u, runtime, probe)) {
+						table_size = std::max<uint64_t>(table_size / 2u / indirect.table_stride, 1u) *
+						             indirect.table_stride;
+					}
+				}
 			}
 		} else if (DecodeBufferDescriptor(table_value, table)) {
 			table_base = table.Base48();
@@ -1484,6 +1506,20 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 		if (const auto found = cloned.find(source); found != cloned.end()) {
 			return Value(found->second);
 		}
+		if (Value condition, on_true, on_false;
+		    source->GetOpcode() == ValueOpcode::Phi &&
+		    ResolveBranchPhi(value, condition, on_true, on_false)) {
+			// The walker evaluates a uniform branch merge as a select on the branch condition.
+			const auto select = value.GetType() == Type::U1    ? ValueOpcode::SelectU1
+			                    : value.GetType() == Type::F32 ? ValueOpcode::SelectF32
+			                                                   : ValueOpcode::SelectU32;
+			auto& target = plan.value_storage.emplace_back(select);
+			cloned.emplace(source, &target);
+			target.SetArg(0, Clone(condition));
+			target.SetArg(1, Clone(on_true));
+			target.SetArg(2, Clone(on_false));
+			return Value(&target);
+		}
 		if (source->GetOpcode() == ValueOpcode::LoadBufferU32) plan.capture_specialization_reads = true;
 		auto& target =
 		    plan.value_storage.emplace_back(source->GetOpcode(), source->Flags<uint64_t>());
@@ -1633,7 +1669,7 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
 	for (auto& keys: program.selector_keys) keys.resolved = false;
-	if (!program.resource_tracking_complete) return false;
+	if (!program.resource_tracking_complete) return SpecializationFail("resource tracking incomplete");
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
 		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;
 	};
@@ -1655,7 +1691,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			    !uses_workgroup_count(program.descriptor_sources[source])) continue;
 			if ((runtime.indirect_args_address & 3u) != 0u ||
 			    !ReadTable(runtime.indirect_args_address, sizeof(workgroup_counts), 0u,
-			               observed, workgroup_counts)) return false;
+			               observed, workgroup_counts)) return SpecializationFail("indirect dispatch arguments unreadable");
 			observed.workgroup_counts = workgroup_counts;
 			break;
 		}
@@ -1680,7 +1716,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	}
 	const auto evaluate = [&](uint32_t source, DescriptorValue& value) {
 		if (source >= program.descriptor_sources.size()) {
-			return false;
+			return SpecializationFail(fmt::format("descriptor source {} out of range", source));
 		}
 		if (WalkedActive(program, source)) {
 			return WalkedDescriptor(program, source, value) ||
@@ -1701,11 +1737,11 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	for (uint32_t i = 0; i < snapshot.buffers.size(); ++i) {
 		const auto base_index =
 		    i < program.info.buffers.size() ? i : specialization.buffers[i].indirect_root;
-		if (base_index >= program.info.buffers.size()) return false;
+		if (base_index >= program.info.buffers.size()) return SpecializationFail("buffer index out of range");
 		const auto& base = program.info.buffers[base_index];
 		if (i < program.info.buffers.size()) {
 			const auto* source = Source(program, base.source);
-			if (source == nullptr) return false;
+			if (source == nullptr) return SpecializationFail("buffer source missing");
 			if (source->indirect_descriptor.has_value()) {
 				snapshot.buffers[i] = {.dword_count = 4u};
 				if (WalkedActive(program, base.source)) {
@@ -1773,7 +1809,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		};
 		const auto* source = Source(program, image.source);
 		if (source == nullptr) {
-			return false;
+			return SpecializationFail("image source missing");
 		}
 		if (source->indirect_descriptor.has_value()) {
 			snapshot.images[i] = {.dword_count = 8u};
@@ -1812,11 +1848,11 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	for (uint32_t i = 0; i < snapshot.samplers.size(); ++i) {
 		const auto base_index =
 		    i < program.info.samplers.size() ? i : specialization.samplers[i].indirect_root;
-		if (base_index >= program.info.samplers.size()) return false;
+		if (base_index >= program.info.samplers.size()) return SpecializationFail("sampler index out of range");
 		if (i < program.info.samplers.size()) {
 			auto source = program.info.samplers[i].source;
 			const auto* descriptor = Source(program, source);
-			if (descriptor == nullptr) return false;
+			if (descriptor == nullptr) return SpecializationFail("sampler descriptor missing");
 			const auto* indirect = descriptor->indirect_descriptor ? &*descriptor->indirect_descriptor : nullptr;
 			if (indirect != nullptr && indirect->sources.empty()) {
 				snapshot.samplers[i] = {.dword_count = 4u};
@@ -2210,6 +2246,23 @@ bool LoadResourcePlan(std::span<const uint8_t> bytes, ResourcePlan& plan) {
 	Reader reader {bytes};
 	IoPlan(reader, plan);
 	return reader.ok && reader.bytes.empty() && DerivePlanState(plan);
+}
+
+void SetSpecializationFailureSink(void (*sink)(std::string_view message)) {
+	g_specialization_failure_sink.store(sink, std::memory_order_relaxed);
+}
+
+// Rows given to image tables whose key nothing bounds (0 = off); set per title.
+namespace {
+std::atomic<uint32_t> g_unbounded_image_table_rows {0};
+} // namespace
+
+void SetUnboundedImageTableRows(uint32_t rows) {
+	g_unbounded_image_table_rows.store(rows, std::memory_order_relaxed);
+}
+
+uint32_t UnboundedImageTableRows() {
+	return g_unbounded_image_table_rows.load(std::memory_order_relaxed);
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

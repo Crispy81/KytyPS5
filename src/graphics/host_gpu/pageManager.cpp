@@ -80,8 +80,12 @@ struct PageManager::Impl {
 	struct PageState {
 		uint8_t write_watchers  = 0;
 		uint8_t access_watchers = 0;
+		uint8_t open            = 0;
 
 		[[nodiscard]] Common::VirtualMemory::Mode Perms() const noexcept {
+			if (open != 0) {
+				return Common::VirtualMemory::Mode::ReadWrite;
+			}
 			if (access_watchers != 0) {
 				return Common::VirtualMemory::Mode::NoAccess;
 			}
@@ -125,7 +129,7 @@ struct PageManager::Impl {
 			}
 		}
 	};
-	static_assert(sizeof(PageState) == 2);
+	static_assert(sizeof(PageState) == 3);
 
 	struct Region {
 		std::atomic_flag                    lock = ATOMIC_FLAG_INIT;
@@ -301,6 +305,89 @@ void PageManager::UpdatePageWatchersForRegion(uint64_t base_addr, RegionBits& ma
 		Fatal("untracking unknown region 0x%016" PRIx64, base_addr);
 	}
 	m_impl->UpdateRegionWatchers<track, is_read, true>(*region, base_addr, first, last, &mask);
+}
+
+uint64_t PageManager::Rewatch(uint64_t vaddr, uint64_t size) {
+	ValidateRange(vaddr, size);
+	const auto begin = Common::AlignDown(vaddr, PAGE_SIZE);
+	const auto end   = Common::AlignUp(vaddr + size, PAGE_SIZE);
+	uint64_t   total = 0;
+	for (auto chunk_begin = begin; chunk_begin < end;) {
+		const auto chunk_end   = std::min(end, Common::AlignUp(chunk_begin + 1, REGION_SIZE));
+		const auto region_base = Common::AlignDown(chunk_begin, REGION_SIZE);
+		auto*      region      = m_impl->FindRegion(chunk_begin);
+		if (region != nullptr) {
+			SpinGuard  lock(region->lock);
+			const auto first      = static_cast<size_t>((chunk_begin - region_base) / PAGE_SIZE);
+			const auto last       = static_cast<size_t>((chunk_end - region_base) / PAGE_SIZE);
+			uint64_t   run_begin  = 0;
+			uint64_t   run_bytes  = 0;
+			auto       run_perms  = Common::VirtualMemory::Mode::ReadWrite;
+			const auto flush      = [&] {
+				if (run_bytes != 0) {
+					m_impl->Protect(run_begin, run_bytes, run_perms);
+					total += run_bytes;
+				}
+				run_bytes = 0;
+			};
+			for (size_t index = first; index < last; index++) {
+				const auto perms   = region->pages[index].Perms();
+				const auto address = region_base + index * PAGE_SIZE;
+				if (perms == Common::VirtualMemory::Mode::ReadWrite) {
+					flush();
+					continue;
+				}
+				if (run_bytes != 0 && perms == run_perms && run_begin + run_bytes == address) {
+					run_bytes += PAGE_SIZE;
+					continue;
+				}
+				flush();
+				run_begin = address;
+				run_bytes = PAGE_SIZE;
+				run_perms = perms;
+			}
+			flush();
+		}
+		chunk_begin = chunk_end;
+	}
+	return total;
+}
+
+bool PageManager::OpenPage(uint64_t page_addr) {
+	ValidateRange(page_addr, PAGE_SIZE);
+	auto* region = m_impl->FindRegion(page_addr);
+	if (region == nullptr) {
+		return false;
+	}
+	const auto index = static_cast<size_t>((page_addr % REGION_SIZE) / PAGE_SIZE);
+	SpinGuard  lock(region->lock);
+	auto&      page = region->pages[index];
+	if (page.open == UINT8_MAX) {
+		return false;
+	}
+	const auto old_perms = page.Perms();
+	page.open++;
+	if (old_perms != Common::VirtualMemory::Mode::ReadWrite) {
+		m_impl->Protect(page_addr, PAGE_SIZE, Common::VirtualMemory::Mode::ReadWrite);
+	}
+	return true;
+}
+
+void PageManager::ClosePage(uint64_t page_addr) {
+	auto* region = m_impl->FindRegion(page_addr);
+	if (region == nullptr) {
+		Fatal("closing unknown page 0x%016" PRIx64, page_addr);
+	}
+	const auto index = static_cast<size_t>((page_addr % REGION_SIZE) / PAGE_SIZE);
+	SpinGuard  lock(region->lock);
+	auto&      page = region->pages[index];
+	if (page.open == 0) {
+		Fatal("closing a page that is not open 0x%016" PRIx64, page_addr);
+	}
+	page.open--;
+	if (const auto perms = page.Perms(); perms != Common::VirtualMemory::Mode::ReadWrite) {
+		m_impl->Protect(page_addr, PAGE_SIZE, perms);
+	}
 }
 
 template void PageManager::UpdatePageWatchersForRegion<true, true>(uint64_t, RegionBits&);

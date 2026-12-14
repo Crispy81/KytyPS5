@@ -4,6 +4,7 @@
 #include "common/debugCounters.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <memory>
 
 namespace Config {
@@ -225,12 +226,116 @@ bool ReadbackLinearImagesEnabled() {
 	return g_config->readback_linear_images;
 }
 
+void ForceReadbackLinearImages() {
+	g_config->readback_linear_images = true;
+}
+
+bool TrackArrayLayerWritesEnabled() {
+	return g_config->track_array_layer_writes;
+}
+
+void ForceTrackArrayLayerWrites() {
+	g_config->track_array_layer_writes = true;
+}
+
 bool ReadbackTiledImagesEnabled() {
 	return g_config->readback_tiled_images;
 }
 
 bool ReadbackStorageImagesEnabled() {
 	return g_config->readback_storage_images;
+}
+
+void ForceReadbackTiledImages() {
+	g_config->readback_tiled_images = true;
+}
+
+void ForceReadbackStorageImages() {
+	g_config->readback_storage_images = true;
+}
+
+bool StencilFromR8WritesEnabled() {
+	return g_config->stencil_from_r8_writes;
+}
+
+void ForceStencilFromR8Writes() {
+	g_config->stencil_from_r8_writes = true;
+}
+
+bool RewatchAfterMprotectEnabled() {
+	// KYTY_REWATCH_MPROTECT=1 turns it on for any title, =0 off.
+	static const int env = [] {
+		const char* text = std::getenv("KYTY_REWATCH_MPROTECT");
+		return text == nullptr || *text == '\0' ? -1 : (*text != '0' ? 1 : 0);
+	}();
+	return env >= 0 ? env == 1 : g_config->rewatch_after_mprotect;
+}
+
+void ForceRewatchAfterMprotect() {
+	g_config->rewatch_after_mprotect = true;
+}
+
+uint32_t UnboundedImageTableRows() {
+	// KYTY_IMAGE_TABLE_ROWS=N sets it for any title (0 = off).
+	if (const char* text = std::getenv("KYTY_IMAGE_TABLE_ROWS"); text != nullptr && *text != '\0') {
+		return static_cast<uint32_t>(std::strtoul(text, nullptr, 10));
+	}
+	return g_config->unbounded_image_table_rows;
+}
+
+void ForceUnboundedImageTableRows(uint32_t rows) {
+	g_config->unbounded_image_table_rows = rows;
+}
+
+bool BranchPhiDescriptorsEnabled() {
+	// KYTY_BRANCH_PHI=1/0 overrides the title default.
+	if (const char* text = std::getenv("KYTY_BRANCH_PHI"); text != nullptr && *text != '\0') {
+		return *text != '0';
+	}
+	return g_config->branch_phi_descriptors;
+}
+
+void ForceBranchPhiDescriptors() {
+	g_config->branch_phi_descriptors = true;
+}
+
+uint32_t ImageGcIdleTicks() {
+	// KYTY_IMAGE_GC_IDLE=N sets it for any title (0 = default ages).
+	static const uint32_t value = [] {
+		const char* text = std::getenv("KYTY_IMAGE_GC_IDLE");
+		return text != nullptr && *text != '\0' ? static_cast<uint32_t>(std::strtoul(text, nullptr, 10))
+		                                         : UINT32_MAX;
+	}();
+	return value != UINT32_MAX ? value : g_config->image_gc_idle_ticks;
+}
+
+void ForceImageGcIdleTicks(uint32_t ticks) {
+	g_config->image_gc_idle_ticks = ticks;
+}
+
+uint32_t DedicatedImageTexels() {
+	static const uint32_t value = [] {
+		const char* text = std::getenv("KYTY_DEDICATED_IMAGE_TEXELS");
+		return text != nullptr && *text != '\0' ? static_cast<uint32_t>(std::strtoul(text, nullptr, 10))
+		                                         : UINT32_MAX;
+	}();
+	return value != UINT32_MAX ? value : g_config->dedicated_image_texels;
+}
+
+void ForceDedicatedImageTexels(uint32_t texels) {
+	g_config->dedicated_image_texels = texels;
+}
+
+bool ImageOverBudgetFallback() {
+	static const int value = [] {
+		const char* text = std::getenv("KYTY_IMAGE_OVER_BUDGET");
+		return text != nullptr && *text != '\0' ? (*text != '0' ? 1 : 0) : -1;
+	}();
+	return value >= 0 ? value == 1 : g_config->image_over_budget_fallback;
+}
+
+void ForceImageOverBudgetFallback() {
+	g_config->image_over_budget_fallback = true;
 }
 
 bool SyncRawImageBuffersEnabled() {
@@ -247,6 +352,10 @@ bool TessellationEnabled() {
 
 bool OcclusionQueriesEnabled() {
 	return g_config->occlusion_queries_enabled;
+}
+
+void ForceOcclusionQueriesOff() {
+	g_config->occlusion_queries_enabled = false;
 }
 
 bool RelaxedShaderFloatEnabled() {
@@ -269,8 +378,11 @@ uint32_t GetTrophyDurationSeconds() {
 	return std::clamp(g_config->trophy_duration_seconds, 5u, 10u);
 }
 
+// KYTY_PLAYGO_HACK=1 (environment or kyty_switches.txt) does the same as --playgo-hack, for
+// dumps without PlayGo chunk data started from the launcher.
 bool PlayGoHackEnabled() {
-	return g_config->playgo_hack_enabled;
+	const char* text = std::getenv("KYTY_PLAYGO_HACK");
+	return g_config->playgo_hack_enabled || (text != nullptr && *text != '0');
 }
 
 bool SkipNoticeScreen() {

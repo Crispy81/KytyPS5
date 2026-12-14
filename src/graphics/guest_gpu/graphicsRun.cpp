@@ -1,3 +1,8 @@
+#include "graphics/host_gpu/renderer/guestSync.h"
+#include "common/hostProfile.h"
+#include "common/threadSampler.h"
+#include "common/threadUsage.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 
 #include "common/assert.h"
@@ -24,11 +29,13 @@
 #include <array>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <semaphore>
 #include <thread>
+#include <chrono>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -304,6 +311,7 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		return;
 	}
 
+	WatchAddressLog("cp-write-data", dst, uint64_t {dw_num} * 4u, src[0]);
 	// Completion labels can be reused immediately; memcpy may write a destination twice.
 	auto* output = reinterpret_cast<volatile uint32_t*>(dst);
 	for (uint32_t i = 0; i < dw_num; i++) {
@@ -391,12 +399,132 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 	                        dst_gds, src_gds);
 }
 
+namespace {
+// KYTY_COMPUTE_FIRST=1: run ready compute-queue submissions before graphics ones, so draws are
+// recorded after the async compute work submitted for them.
+bool ComputeFirst() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_COMPUTE_FIRST");
+		return text != nullptr && *text == '1';
+	}();
+	return enabled;
+}
+
+bool QueueStatsEveryFlip() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_QUEUE_STATS");
+		return text != nullptr && *text == '1';
+	}();
+	return enabled;
+}
+
+// Per-frame queue counts, touched only by the GPU thread.
+struct QueueStats {
+	uint64_t gfx              = 0; // graphics submissions taken
+	uint64_t compute          = 0; // compute submissions taken
+	uint64_t compute_suspend  = 0; // compute submissions that stopped on a wait
+	uint64_t gfx_over_compute = 0; // graphics taken while a compute submission was ready
+	uint32_t queues           = 0; // bit per compute queue used
+	uint64_t flips            = 0;
+};
+QueueStats g_queue_frame;
+QueueStats g_queue_total;
+
+void NoteQueueFlip() {
+	auto& f = g_queue_frame;
+	auto& t = g_queue_total;
+	t.gfx += f.gfx;
+	t.compute += f.compute;
+	t.compute_suspend += f.compute_suspend;
+	t.gfx_over_compute += f.gfx_over_compute;
+	t.queues |= f.queues;
+	t.flips++;
+	if (QueueStatsEveryFlip() || FrameDiffActive()) {
+		LOGF("QueueStat frame=%" PRIu64 " gfx=%" PRIu64 " compute=%" PRIu64 " suspended=%" PRIu64
+		     " gfx_over_compute=%" PRIu64 " queues=0x%x\n",
+		     FrameDiffFrame(), f.gfx, f.compute, f.compute_suspend, f.gfx_over_compute, f.queues);
+	}
+	if (t.flips % 600 == 0) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "QueueStat total flips={} gfx={} compute={} suspended={} gfx_over_compute={} "
+		    "queues=0x{:x} compute_first={}\n",
+		    t.flips, t.gfx, t.compute, t.compute_suspend, t.gfx_over_compute, t.queues,
+		    ComputeFirst() ? 1 : 0));
+	}
+	f = QueueStats {};
+}
+} // namespace
+
+namespace {
+std::atomic<uint64_t> g_enqueue_seq {0};
+std::atomic<uint64_t> g_processing_seq {0};
+std::atomic<uint64_t> g_enqueued_flips {0};
+std::atomic<uint64_t> g_completed_seq {0};
+// Bumped whenever the command processor finds no submission it can run (all wait on something).
+std::atomic<uint64_t> g_stall_epoch {0};
+// KYTY_SYNC_SUBMIT=1: a guest thread that hands commands to the GPU waits until the command
+// processor has taken them (or it stalls, or 100 ms pass, for work that waits on the CPU), so CPU reads made
+// after a submission see its GPU writes. A/B test for CPU-ahead-of-GPU timing; slow.
+bool SyncSubmit() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_SYNC_SUBMIT");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+void WaitSubmissionTaken(uint64_t seq, uint64_t epoch) {
+	if (!SyncSubmit() || GuestGpu::IsGpuThread() || CommandScheduler::InDeferredOperation()) return;
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+	while (g_completed_seq.load(std::memory_order_acquire) < seq) {
+		if (g_stall_epoch.load(std::memory_order_acquire) != epoch) return;
+		if (std::chrono::steady_clock::now() > deadline) {
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1) < 50u) {
+				LOGF("SyncSubmit: submission %" PRIu64 " not taken after 100 ms (taken %" PRIu64 ")\n",
+				     seq, g_completed_seq.load());
+			}
+			return;
+		}
+		std::this_thread::yield();
+	}
+}
+// KYTY_LATE_WRITE=1 also logs `QueueLag:` when a flip is processed while a compute queue still
+// holds a submission handed over two or more flips earlier (first 500).
+bool QueueLagEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_LATE_WRITE");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+} // namespace
+
+uint64_t GuestGpu::EnqueuedSequence() noexcept {
+	return g_enqueue_seq.load(std::memory_order_acquire);
+}
+
+uint64_t GuestGpu::ProcessingSequence() noexcept {
+	return g_processing_seq.load(std::memory_order_acquire);
+}
+
 void GuestGpu::Enqueue(Submission submission) {
+	uint64_t seq   = 0;
+	uint64_t epoch = 0;
+	{
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
+	submission.enqueue_seq = g_enqueue_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+	if (submission.type == SubmissionType::FlipPreparation) {
+		g_enqueued_flips.fetch_add(1, std::memory_order_acq_rel);
+	}
+	submission.enqueue_flip = g_enqueued_flips.load(std::memory_order_acquire);
+	seq   = submission.enqueue_seq;
+	epoch = g_stall_epoch.load(std::memory_order_acquire);
 	m_queues[submission.queue_id].push_back(std::move(submission));
 	m_submission_count++;
 	m_work_available.Signal();
+	}
+	WaitSubmissionTaken(seq, epoch);
 }
 
 void GuestGpu::WaitForIdle() {
@@ -411,6 +539,8 @@ void GuestGpu::ThreadRun(void* data) {
 	auto* gpu = static_cast<GuestGpu*>(data);
 	EXIT_IF(gpu == nullptr);
 	KYTY_PROFILER_THREAD("Thread_Gpu");
+	Common::ThreadSampler::StartForCurrentThread("gpu");
+	Common::ThreadUsage::NameCurrentThread("kyty-gpu");
 	g_gpu_state = gpu;
 	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(); processor >= 0) {
 		Log::WriteToConsoleAndLog(fmt::format(
@@ -438,15 +568,46 @@ void GuestGpu::ThreadRun(void* data) {
 				EXIT_IF(gpu->m_pending_commands.fetch_sub(1, std::memory_order_acq_rel) == 0);
 				gpu->m_processing = true;
 			} else {
+				const auto ready = [&](uint32_t id) {
+					return !gpu->m_queues[id].empty() && !gpu->m_queues[id].front().blocked;
+				};
 				int selected_queue = -1;
-				for (uint32_t offset = 0; offset < QueueCount; offset++) {
-					const auto id = (gpu->m_next_queue + offset) % QueueCount;
-					if (!gpu->m_queues[id].empty() && !gpu->m_queues[id].front().blocked) {
-						selected_queue = static_cast<int>(id);
-						break;
+				if (ComputeFirst()) {
+					// Compute queues round-robin among themselves, graphics only when none is ready.
+					for (uint32_t offset = 0; offset < ComputeQueueCount; offset++) {
+						const auto id =
+						    1 + (gpu->m_next_queue + ComputeQueueCount - 1 + offset) % ComputeQueueCount;
+						if (ready(id)) {
+							selected_queue = static_cast<int>(id);
+							break;
+						}
+					}
+					if (selected_queue < 0 && ready(0)) {
+						selected_queue = 0;
+					}
+				} else {
+					for (uint32_t offset = 0; offset < QueueCount; offset++) {
+						const auto id = (gpu->m_next_queue + offset) % QueueCount;
+						if (ready(id)) {
+							selected_queue = static_cast<int>(id);
+							break;
+						}
 					}
 				}
+				if (selected_queue == 0) {
+					g_queue_frame.gfx++;
+					for (uint32_t id = 1; id < QueueCount; id++) {
+						if (ready(id)) {
+							g_queue_frame.gfx_over_compute++;
+							break;
+						}
+					}
+				} else if (selected_queue > 0) {
+					g_queue_frame.compute++;
+					g_queue_frame.queues |= 1u << ((selected_queue - 1) % 32);
+				}
 				if (selected_queue < 0) {
+					g_stall_epoch.fetch_add(1, std::memory_order_acq_rel);
 					gpu->m_processing = false;
 					gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
 					for (auto& queue: gpu->m_queues) {
@@ -459,6 +620,20 @@ void GuestGpu::ThreadRun(void* data) {
 				auto& queue = gpu->m_queues[static_cast<uint32_t>(selected_queue)];
 				submission  = std::move(queue.front());
 				queue.pop_front();
+				if (QueueLagEnabled() && submission.type == SubmissionType::FlipPreparation) {
+					static uint32_t logged = 0;
+					for (uint32_t id = 1; id < QueueCount && logged < 500u; id++) {
+						const auto& pending = gpu->m_queues[id];
+						if (!pending.empty() && pending.front().enqueue_flip + 2u <= submission.enqueue_flip) {
+							logged++;
+							LOGF("QueueLag: flip=%" PRIu64 " compute queue %u front from flip %" PRIu64
+							     " (%" PRIu64 " flips behind) depth=%zu blocked=%d\n",
+							     submission.enqueue_flip, id - 1u, pending.front().enqueue_flip,
+							     submission.enqueue_flip - pending.front().enqueue_flip,
+							     pending.size(), pending.front().blocked ? 1 : 0);
+						}
+					}
+				}
 				gpu->m_submission_count--;
 				gpu->m_next_queue = (static_cast<uint32_t>(selected_queue) + 1) % QueueCount;
 				gpu->m_processing = true;
@@ -485,14 +660,25 @@ void GuestGpu::ThreadRun(void* data) {
 			continue;
 		}
 
+		g_processing_seq.store(submission.enqueue_seq, std::memory_order_release);
 		const bool complete = [&] {
+			KYTY_HOST_SCOPE("gpu.process");
 			Common::DebugCounters::ScopedTimer busy(
 			    Common::DebugCounters::Counter::GpuThreadBusyNs);
 			return gpu->Process(submission);
 		}();
 
+		if (complete) {
+			auto done = g_completed_seq.load(std::memory_order_relaxed);
+			while (done < submission.enqueue_seq &&
+			       !g_completed_seq.compare_exchange_weak(done, submission.enqueue_seq)) {
+			}
+		}
 		Common::LockGuard lock(gpu->m_queue_mutex);
 		if (!complete) {
+			if (submission.queue_id != 0) {
+				g_queue_frame.compute_suspend++;
+			}
 			submission.blocked = true;
 			gpu->m_queues[submission.queue_id].push_front(std::move(submission));
 			gpu->m_submission_count++;
@@ -517,13 +703,19 @@ bool GuestGpu::Process(Submission& submission) {
 	bool complete = true;
 
 	switch (submission.type) {
-		case SubmissionType::Commands:
+		case SubmissionType::Commands: {
+			// Per-queue split of gpu.process, to size a per-queue command processor thread.
+			static auto* const gfx_slot     = Common::HostProfile::Register("gpu.queue.gfx");
+			static auto* const compute_slot = Common::HostProfile::Register("gpu.queue.compute");
+			const Common::HostProfile::Scope queue_scope(submission.queue_id == 0 ? gfx_slot
+			                                                                      : compute_slot);
 			complete =
 			    cp.Process(submission.execution, submission.commands) == Pm4ProcessResult::Complete;
 			if (submission.execution.MadeProgress()) {
 				cp.BufferFlush();
 			}
 			break;
+		}
 		case SubmissionType::FlipPreparation:
 			cp.PrepareCpuFlip(submission.flip_request_id);
 			break;
@@ -580,6 +772,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if (g_gpu_state != nullptr) {
 			g_gpu_state->ProcessCommands();
 		}
+		m_renderer.GetBufferCache().ReleaseZeroCopyWrites();
 		auto& cursor = execution.m_buffer_stack.back();
 		if (cursor.offset_dw == cursor.commands.size()) {
 			execution.m_buffer_stack.pop_back();
@@ -820,9 +1013,11 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	                     stride_in_bytes < (indexed ? sizeof(vk::DrawIndexedIndirectCommand)
 	                                                : sizeof(vk::DrawIndirectCommand)));
 
-	const auto draw_count = count_addr == nullptr
-	                            ? max_count_or_count
-	                            : std::min(uint32_t {*count_addr}, max_count_or_count);
+	uint32_t draw_count = max_count_or_count;
+	if (count_addr != nullptr) {
+		KYTY_HOST_SCOPE("mdi.read-count");
+		draw_count = std::min(uint32_t {*count_addr}, max_count_or_count);
+	}
 	if (draw_count == 0) {
 		return;
 	}
@@ -837,6 +1032,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	// from the index VGPRs and copies them only to the user SGPRs the packet patches.
 	DrawIndirectArgs records {args_addr, draw_count, stride_in_bytes};
 	if (IndirectDrawOffsets(registers, records.offsets)) {
+		KYTY_HOST_SCOPE("mdi.gpu-path");
 		if (!indexed && executor.DrawAuto(CurrentBuffer(), {.indirect = records})) {
 			return;
 		}
@@ -849,6 +1045,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 		}
 	}
 
+	KYTY_HOST_SCOPE("mdi.cpu-expand");
 	const uint32_t max_indices = m_index_buffer_size != 0 ? m_index_buffer_size : UINT32_MAX;
 	for (uint32_t i = 0; i < draw_count; i++) {
 		const auto addr = args_addr + static_cast<uint64_t>(i) * stride_in_bytes;
@@ -1014,7 +1211,7 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 		// CsPartialFlush, GsPartialFlush, PsPartialFlush.
 		case 0x00000007:
 		case 0x0000000f:
-		case 0x00000010: break;
+		case 0x00000010: RequestGuestBarrier(); break;
 		// CbDbDataWritebackInvalidate, CbDataWritebackInvalidate, DbDataWritebackInvalidate,
 		// DbMetadataWritebackInvalidate, CbMetadataWritebackInvalidate.
 		case 0x00000016:
@@ -1026,6 +1223,7 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 				EXIT("unknown event type: 0x%08" PRIx32 ", 0x%08" PRIx32 "\n", event_type,
 				     event_index);
 			}
+			RequestGuestBarrier();
 			break;
 		case 0x0000000d:
 		case 0x0000000e:
@@ -1080,6 +1278,9 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 		LOGF("CommandProcessor::Flip()\n");
 	}
 	m_renderer.GetOcclusionQueries().Publish();
+	// The flip ends the frame in GPU order; the suspend point can fall a little before or after.
+	NoteQueueFlip();
+	FrameDiffBoundary();
 
 	auto& command = CurrentBuffer();
 	auto  request = Sync::PrepareVideoOutFlip(command, handle, index, flip_mode, flip_arg);
@@ -1089,6 +1290,8 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 }
 
 void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
+	NoteQueueFlip();
+	FrameDiffBoundary();
 	auto& command = CurrentBuffer();
 	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
 	GetScheduler().DeferPriorityOperation(

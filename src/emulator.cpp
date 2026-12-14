@@ -88,6 +88,86 @@ static void MountSandboxDirs() {
 	MountOrCreateDir("_TempData/" + title_id, "/temp");
 }
 
+// Settings a title needs to render correctly, applied whatever the launcher chose, for that title
+// only. KYTY_NO_TITLE_DEFAULTS=1 turns them off (to check a title without them).
+static void ApplyTitleDefaults() {
+	if (const char* off = std::getenv("KYTY_NO_TITLE_DEFAULTS");
+	    off != nullptr && *off != '\0' && *off != '0') {
+		return;
+	}
+	std::string title_id;
+	if (!Loader::SystemContentParamSfoGetString("TITLE_ID", &title_id) || title_id.empty()) {
+		std::string content_id;
+		if (Loader::SystemContentParamSfoGetString("CONTENT_ID", &content_id) &&
+		    content_id.size() == 36 && content_id[6] == '-' && content_id[16] == '_') {
+			title_id = content_id.substr(7, 9);
+		}
+	}
+	// Dead Space (PPSA03845) reads small GPU-written linear images on the CPU (1x1 exposure
+	// targets, 16x16 cube probes) to compute its lighting probes. Without readback its CPU sees
+	// stale memory and the probes blow up into green, red or blue tints.
+	if (title_id == "PPSA03845" && !Config::ReadbackLinearImagesEnabled()) {
+		Config::ForceReadbackLinearImages();
+		Log::WriteToConsoleAndLog("Title defaults: linear image readback on for PPSA03845\n");
+	}
+	// The Callisto Protocol (PPSA03352) writes each reflection capture into its cube array on the
+	// CPU, one face after another. Only the first face's page faults before the image stops being
+	// tracked, so the other five faces kept stale bytes and the reflections glared.
+	// PPSA03351 is the US release, PPSA03352 the European one.
+	if ((title_id == "PPSA03351" || title_id == "PPSA03352") &&
+	    !Config::TrackArrayLayerWritesEnabled()) {
+		Config::ForceTrackArrayLayerWrites();
+		Log::WriteToConsoleAndLog("Title defaults: array layer write tracking on for " + title_id +
+		                          "\n");
+	}
+	// With occlusion queries on, its lights flicker on and off; with them off (the launcher
+	// checkbox, tested 2026-12-13) the lights stay solid.
+	if ((title_id == "PPSA03351" || title_id == "PPSA03352") && Config::OcclusionQueriesEnabled()) {
+		Config::ForceOcclusionQueriesOff();
+		Log::WriteToConsoleAndLog("Title defaults: occlusion queries off for " + title_id + "\n");
+	}
+	// Its CPU reads back small GPU-written images (1x1 RGBA32F, linear and tiled) to compute the
+	// sky light's average brightness. Without readback that reads 0, the reflection pass divides
+	// by its 1e-4 floor and the walls turn white (tiled + storage fixes that). The opening
+	// cutscene also flickers badly unless linear readback is on, so all three (tested 2026-12-13).
+	if (title_id == "PPSA03351" || title_id == "PPSA03352") {
+		Config::ForceReadbackLinearImages();
+		Config::ForceReadbackTiledImages();
+		Config::ForceReadbackStorageImages();
+		Log::WriteToConsoleAndLog("Title defaults: linear + tiled + storage image readback on for " + title_id + "\n");
+		// Its distortion pass writes the particle depth buffer's stencil plane from a compute
+		// shader as an R8Uint image. Without carrying that into the depth target, stale stencil
+		// gates the stochastic refraction pass over big blocks: speckles (2026-12-13).
+		Config::ForceStencilFromR8Writes();
+		Log::WriteToConsoleAndLog("Title defaults: stencil plane from R8 compute writes on for " + title_id + "\n");
+	}
+	// The Last of Us Part I (PPSA03396) changes the protection of memory holding indirect
+	// dispatch arguments (sceKernelMtypeprotect) after the GPU caches started watching it. The
+	// host protection change dropped their write watches, so the CPU's later writes of the group
+	// counts never reached the GPU copy: stale counts, a runaway dispatch, device lost.
+	if (title_id == "PPSA03396") {
+		Config::ForceRewatchAfterMprotect();
+		Log::WriteToConsoleAndLog("Title defaults: page watches restored after mprotect for " + title_id + "\n");
+		// Its decal pixel shaders pick a texture from a table at a raw address by an index read
+		// from vertex data; nothing in the shader bounds it, so resource tracking stopped.
+		Config::ForceUnboundedImageTableRows(4096);
+		// Others build a sampler word from a value loaded only when a uniform branch is taken.
+		Config::ForceBranchPhiDescriptors();
+		// Its cutscenes put full-screen render targets at new addresses every frame; the old
+		// copies filled video memory (thousands of 2560x1440 images) until image creation failed.
+		Config::ForceImageGcIdleTicks(8);
+		// Freed full-screen targets left sub-allocated blocks sparse (12.3 GiB of blocks for
+		// 5 GiB in use); give images of 1920x1080 and up their own memory, and let an image
+		// that still does not fit go past the budget.
+		Config::ForceDedicatedImageTexels(1920u * 1080u);
+		Config::ForceImageOverBudgetFallback();
+		Log::WriteToConsoleAndLog("Title defaults: dedicated memory for large images, over-budget fallback for " + title_id + "\n");
+		Log::WriteToConsoleAndLog("Title defaults: image GC frees images idle 8 ticks under pressure for " + title_id + "\n");
+		Log::WriteToConsoleAndLog("Title defaults: branch-selected descriptor words for " + title_id + "\n");
+		Log::WriteToConsoleAndLog("Title defaults: unbounded image tables get 4096 heap rows for " + title_id + "\n");
+	}
+}
+
 static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& param_json,
                  Common::Subsystems& subsystems) {
 	EXIT_IF(!Common::Thread::IsMainThread());
@@ -99,6 +179,7 @@ static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& 
 	if (Common::File::IsFileExisting(param_json)) {
 		Loader::SystemContentLoadParamSfo(param_json);
 	}
+	ApplyTitleDefaults();
 	if (cfg.splash_enabled) {
 		Libs::Graphics::InitializeSplashScreen(param_json.parent_path());
 	}

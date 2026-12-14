@@ -123,6 +123,7 @@ private:
 
 		SDL_AudioStream*                      stream  = nullptr;
 		Controller::DualSenseHaptics::Stream* haptics = nullptr;
+		bool                                  playback_started = false;
 	};
 
 	struct PortIn {
@@ -391,6 +392,8 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 		auto       queued          = SDL_GetAudioStreamQueued(port->stream);
 		while (queued > static_cast<int>(min_queued_size)) {
 			if (LibKernel::KernelGetProcessTime() - wait_start > 200000) {
+				LOGF("AudioOut: SDL queue did not drain for 200 ms; dropping %d queued bytes\n",
+				     queued);
 				SDL_ClearAudioStream(port->stream);
 				port->queue_primed = false;
 				break;
@@ -405,6 +408,13 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 			port->queue_primed = false;
 		}
 	}
+
+	// An empty SDL queue before a put after playback started is an audible gap. Blocking puts count
+	// it above; count non-blocking ones here.
+	if (!blocking && port->playback_started && SDL_GetAudioStreamQueued(port->stream) == 0) {
+		Common::DebugCounters::Add(Common::DebugCounters::Counter::AudioUnderruns);
+	}
+	port->playback_started = true;
 
 	if (!SDL_PutAudioStreamData(port->stream, prepared_data, static_cast<int>(prepared_size))) {
 		LOGF("AudioOut: SDL_PutAudioStreamData failed: %s\n", SDL_GetError());

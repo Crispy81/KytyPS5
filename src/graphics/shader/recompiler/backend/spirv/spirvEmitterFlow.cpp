@@ -25,8 +25,9 @@ uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t c
 	if (kind == IR::StageInputKind::LocalInvocationIndex) {
 		return EmitLocalInvocationIndex(state);
 	}
-	if (state.lane_count == 2 && (kind == IR::StageInputKind::LocalInvocationId ||
-	                              kind == IR::StageInputKind::GlobalInvocationId)) {
+	if ((state.lane_count == 2 || state.padded_threads != 0u) &&
+	    (kind == IR::StageInputKind::LocalInvocationId ||
+	     kind == IR::StageInputKind::GlobalInvocationId)) {
 		const auto* cs      = ShaderWorkgroupInput(state.program.stage, state.input_info);
 		uint32_t    divisor = 1;
 		for (uint32_t axis = 0; axis < component; axis++) {
@@ -528,6 +529,10 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 	    exp.index != 0 && state.input_info.pixel->alpha_blend_source != ShaderAlphaBlendSource::None) {
 		return;
 	}
+	if (state.nan_trace && state.program.stage == ShaderType::Pixel &&
+	    exp.kind == IR::ExportTargetKind::Mrt) {
+		EmitNanTraceReport(state);
+	}
 	EmitIfCondition(state, exec, [&]() {
 		const auto data = ctx.Arg(inst, 0);
 		if (exp.kind == IR::ExportTargetKind::Primitive) {
@@ -552,6 +557,23 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 				state.builder.AddFunction(spv::OpBitcast, TypeF32(state), f32, raw);
 				state.builder.AddFunction(spv::OpStore, state.depth_variable, f32);
 			}
+			if ((exp.en & 2u) != 0u && state.stencil_ref_variable != 0) {
+				// MRTZ.y: test value in bits 7:0, operation value in bits 15:8. Vulkan has one
+				// reference, so an exported operation value takes it.
+				auto raw = ExportRawComponent(ctx, data, 1);
+				if (state.input_info.pixel->ps_stencil_export_op) {
+					const auto shifted = state.builder.AllocateId();
+					state.builder.AddFunction(spv::OpShiftRightLogical, TypeU32(state), shifted, raw,
+					                          ConstantU32(state, 8));
+					raw = shifted;
+				}
+				const auto masked = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpBitwiseAnd, TypeU32(state), masked, raw,
+				                          ConstantU32(state, 0xff));
+				const auto value = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpBitcast, TypeI32(state), value, masked);
+				state.builder.AddFunction(spv::OpStore, state.stencil_ref_variable, value);
+			}
 			if ((exp.en & 4u) != 0u && state.sample_mask_variable != 0) {
 				const auto raw     = ExportRawComponent(ctx, data, 2);
 				const auto value   = state.builder.AllocateId();
@@ -572,6 +594,42 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 		const auto vector_type = MrtOutputMode(state, exp) != 0u ? MrtOutputType(state, exp.index)
 		                                                         : TypeF32Vector(state, 4);
 		auto       value       = ExportVector(ctx, data, exp, vector_type);
+		if (state.program.stage == ShaderType::Pixel && exp.kind == IR::ExportTargetKind::Mrt) {
+			EmitPixelProbeExport(state, value, vector_type == TypeF32Vector(state, 4), exp.index);
+		}
+		if (state.nan_trace && state.program.stage == ShaderType::Pixel &&
+		    exp.kind == IR::ExportTargetKind::Mrt && vector_type == TypeF32Vector(state, 4)) {
+			EmitNanTraceExport(state, ctx.half, value, exp.index);
+		}
+		if (state.program.stage == ShaderType::Pixel && exp.kind == IR::ExportTargetKind::Mrt &&
+		    vector_type == TypeF32Vector(state, 4) && exp.index < 8u &&
+		    (state.input_info.pixel->target_ufloat_clamp_mask & (1u << exp.index)) != 0u) {
+			// 64512 is the largest finite 10-bit value; larger values round to infinity in the
+			// narrowest channel. NaN and infinities become zero: a clamped infinity blows up
+			// into a screen-sized bloom.
+			EmitExportWatch(state, value, exp.index);
+			const auto vec4 = TypeF32Vector(state, 4);
+			const auto zero = ConstantF32Value(state, 0.0f);
+			{
+				const auto infinite = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpIsInf, TypeBoolVector(state, 4), infinite, value);
+				const auto zeros = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpCompositeConstruct, vec4, zeros, zero, zero, zero,
+				                          zero);
+				const auto finite = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpSelect, vec4, finite, infinite, zeros, value);
+				value = finite;
+			}
+			const auto top  = ConstantF32Value(state, 64512.0f);
+			const auto lo   = state.builder.AllocateId();
+			const auto hi   = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpCompositeConstruct, vec4, lo, zero, zero, zero, zero);
+			state.builder.AddFunction(spv::OpCompositeConstruct, vec4, hi, top, top, top, top);
+			const auto clamped = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpExtInst, vec4, clamped, GlslStd450(state),
+			                          GLSLstd450NClamp, value, lo, hi);
+			value = clamped;
+		}
 		if (state.program.stage == ShaderType::Pixel && exp.kind == IR::ExportTargetKind::Mrt &&
 		    exp.index == 0 && vector_type == TypeF32Vector(state, 4) &&
 		    state.input_info.pixel->alpha_blend_source != ShaderAlphaBlendSource::None) {
@@ -615,6 +673,45 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 				                          mapping.Map(0), mapping.Map(1), mapping.Map(2),
 				                          mapping.Map(3));
 				value = mapped;
+			}
+			if (const auto truncate = state.input_info.pixel->target_truncate_format[exp.index];
+			    truncate != Prospero::BufferFormat::kInvalid &&
+			    vector_type == TypeF32Vector(state, 4)) {
+				// CB ROUND_MODE truncates UNorm conversions; Vulkan rounds to nearest. Snap each
+				// component down to a representable value, which the conversion keeps exactly.
+				const auto info = Format::GetFormatInfo(truncate);
+				// Component c of the info is Vulkan component c except for 2_10_10_10, whose
+				// 2-bit field comes first; leave that one alone.
+				if (info.type == Format::ComponentType::Unorm &&
+				    truncate != Prospero::BufferFormat::k2_10_10_10UNorm) {
+					const auto f32 = TypeF32(state);
+					uint32_t   components[4];
+					for (uint32_t c = 0; c < 4u; c++) {
+						components[c] = state.builder.AllocateId();
+						state.builder.AddFunction(spv::OpCompositeExtract, f32, components[c], value, c);
+						if (c >= info.component_count || info.component_bits[c] == 0u ||
+						    info.component_bits[c] > 16u) {
+							continue;
+						}
+						const auto scale = ConstantF32Value(
+						    state, static_cast<float>((1u << info.component_bits[c]) - 1u));
+						const auto clamped = state.builder.AllocateId();
+						state.builder.AddFunction(spv::OpExtInst, f32, clamped, GlslStd450(state),
+						                          GLSLstd450NClamp, components[c],
+						                          ConstantF32Value(state, 0.0f),
+						                          ConstantF32Value(state, 1.0f));
+						const auto scaled = Binary(state, spv::OpFMul, f32, clamped, scale);
+						const auto floored = state.builder.AllocateId();
+						state.builder.AddFunction(spv::OpExtInst, f32, floored, GlslStd450(state),
+						                          GLSLstd450Floor, scaled);
+						components[c] = Binary(state, spv::OpFDiv, f32, floored, scale);
+					}
+					const auto truncated = state.builder.AllocateId();
+					state.builder.AddFunction(spv::OpCompositeConstruct, vector_type, truncated,
+					                          components[0], components[1], components[2],
+					                          components[3]);
+					value = truncated;
+				}
 			}
 			if ((state.input_info.pixel->target_packed_unorm_mask & (1u << exp.index)) != 0u) {
 				if (exp.compr || MrtOutputMode(state, exp) != 9u ||
@@ -848,8 +945,20 @@ uint32_t EmitReadFirstLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 	return ctx.Shuffle(inst, 0, lane);
 }
 
+// A wave32 lane number names a lane of the caller's own wave, which in a 64-lane host subgroup
+// may be lanes 32-63.
+static uint32_t Wave32HostLane(EmitterState& state, uint32_t lane) {
+	if (state.program.wave_size != 32u || state.lane_count != 1) {
+		return lane;
+	}
+	const auto base = EmitBinaryU32(state, spv::OpBitwiseAnd, EmitSubgroupLocalInvocationId(state),
+	                                ConstantU32(state, 32));
+	return EmitBinaryU32(state, spv::OpBitwiseOr,
+	                     EmitBinaryU32(state, spv::OpBitwiseAnd, lane, ConstantU32(state, 31)), base);
+}
+
 uint32_t EmitReadLane(ValueEmitContext& ctx, const IR::Inst& inst) {
-	return ctx.Shuffle(inst, 0, ctx.Arg(inst, 1));
+	return ctx.Shuffle(inst, 0, Wave32HostLane(ctx.state, ctx.Arg(inst, 1)));
 }
 
 uint32_t EmitSubgroupReduceU32(ValueEmitContext& ctx, const IR::Inst& inst) {
@@ -873,18 +982,43 @@ uint32_t EmitSubgroupReduceU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (ctx.other_half != nullptr) {
 		value = combine(state, ctx.HalfArg(inst, 0, 0), ctx.HalfArg(inst, 0, 1));
 	}
-	const auto result = state.builder.AllocateId();
-	state.builder.AddFunction(reduce, TypeU32(state), result,
-	                          ConstantU32(state, spv::ScopeSubgroup), spv::GroupOperationReduce,
-	                          value);
-	return result;
+	const auto reduce_value = [&](uint32_t operand) {
+		const auto result = state.builder.AllocateId();
+		state.builder.AddFunction(reduce, TypeU32(state), result,
+		                          ConstantU32(state, spv::ScopeSubgroup), spv::GroupOperationReduce,
+		                          operand);
+		return result;
+	};
+	if (state.program.wave_size != 32u || state.lane_count != 1) {
+		return reduce_value(value);
+	}
+	// A wave32 shader in a 64-lane host subgroup reduces each 32-lane wave on its own: each half
+	// contributes the operation's identity to the other's reduction.
+	const auto identity = [&]() -> uint32_t {
+		switch (inst.Flags<Op>()) {
+			case Op::SMin32: return 0x7fffffffu;
+			case Op::SMax32: return 0x80000000u;
+			case Op::UMin32:
+			case Op::BitwiseAnd32: return 0xffffffffu;
+			default: return 0u;
+		}
+	}();
+	const auto upper = Binary(state, spv::OpINotEqual, TypeBool(state),
+	                          EmitBinaryU32(state, spv::OpBitwiseAnd,
+	                                        EmitSubgroupLocalInvocationId(state),
+	                                        ConstantU32(state, 32)),
+	                          ConstantU32(state, 0));
+	const auto low  = reduce_value(Select(state, TypeU32(state), upper, ConstantU32(state, identity), value));
+	const auto high = reduce_value(Select(state, TypeU32(state), upper, value, ConstantU32(state, identity)));
+	return Select(state, TypeU32(state), upper, high, low);
 }
 
 uint32_t EmitWriteLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state = ctx.state;
 	const auto hit   = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpIEqual, TypeBool(state), hit,
-	                          EmitSubgroupLocalInvocationId(state), ctx.Arg(inst, 2));
+	                          EmitSubgroupLocalInvocationId(state),
+	                          Wave32HostLane(state, ctx.Arg(inst, 2)));
 	return EmitNative<spv::OpSelect, IR::Type::U32>(ctx.state, hit, ctx.Arg(inst, 1),
 	                                                ctx.Arg(inst, 0));
 }

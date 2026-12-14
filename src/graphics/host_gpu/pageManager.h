@@ -23,6 +23,14 @@ public:
 	template <bool track, bool is_read = false>
 	void UpdatePageWatchersForRegion(uint64_t base_addr, RegionBits& mask);
 
+	// Grants read/write access to one tracked page until ClosePage, whatever its watchers ask.
+	// Watcher changes in between take effect at ClosePage. Returns false for an untracked page.
+	bool OpenPage(uint64_t page_addr);
+	void ClosePage(uint64_t page_addr);
+	// Puts the watchers' protection back over tracked pages in the range after something else
+	// (a guest mprotect) set the host protection there. Returns the bytes protected again.
+	uint64_t Rewatch(uint64_t vaddr, uint64_t size);
+
 private:
 	struct Impl;
 	std::unique_ptr<Impl> m_impl;

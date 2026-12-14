@@ -98,8 +98,16 @@ struct ConfigOptions {
 	bool                   gpu_assisted_validation_enabled = false;
 	bool                   renderdoc_enabled           = false;
 	bool                   readback_linear_images      = false;
+	bool                   track_array_layer_writes    = false;
 	bool                   readback_tiled_images       = false;
 	bool                   readback_storage_images     = false;
+	bool                   stencil_from_r8_writes      = false;
+	bool                   rewatch_after_mprotect      = false;
+	uint32_t               unbounded_image_table_rows  = 0;
+	bool                   branch_phi_descriptors      = false;
+	uint32_t               image_gc_idle_ticks         = 0;
+	uint32_t               dedicated_image_texels      = 0;
+	bool                   image_over_budget_fallback  = false;
 	bool                   sync_raw_image_buffers      = false;
 	uint32_t               flush_draws                 = 0; // 0 is off
 	bool                   tessellation_enabled        = false;
@@ -181,12 +189,47 @@ bool GpuAssistedValidationEnabled();
 
 bool RenderDocEnabled();
 bool ReadbackLinearImagesEnabled();
+// Per-title defaults: turns linear image readback on for this run (see emulator.cpp).
+void ForceReadbackLinearImages();
+// Per-title defaults: a CPU write into a GPU-written texture array also uploads every other layer
+// whose guest bytes changed while the image was untracked (see emulator.cpp).
+bool TrackArrayLayerWritesEnabled();
+void ForceTrackArrayLayerWrites();
 bool ReadbackTiledImagesEnabled();
 bool ReadbackStorageImagesEnabled();
+void ForceReadbackTiledImages();
+void ForceReadbackStorageImages();
+// Per-title defaults: a GPU-written R8 image at a depth target's stencil address becomes its
+// stencil contents when the two are joined (see TextureCache::AssociateStencil).
+bool StencilFromR8WritesEnabled();
+void ForceStencilFromR8Writes();
+// Per-title defaults: a guest protection change puts the GPU caches' page watches back over the
+// pages it touched, so later CPU writes there still fault (see PageManager::Rewatch).
+bool RewatchAfterMprotectEnabled();
+void ForceRewatchAfterMprotect();
+// Per-title defaults: rows given to a shader's image table whose key nothing bounds (0 = off).
+uint32_t UnboundedImageTableRows();
+void     ForceUnboundedImageTableRows(uint32_t rows);
+// Per-title defaults: descriptor words chosen by a uniform if/else are evaluated as a select.
+bool BranchPhiDescriptorsEnabled();
+void ForceBranchPhiDescriptors();
+// Per-title defaults: under memory pressure, free images idle this many GC ticks (0 = default).
+uint32_t ImageGcIdleTicks();
+void     ForceImageGcIdleTicks(uint32_t ticks);
+// Per-title defaults: images of at least this many texels (width*height*depth*layers) get their
+// own device memory (0 = sub-allocated); KYTY_DEDICATED_IMAGE_TEXELS overrides.
+uint32_t DedicatedImageTexels();
+void     ForceDedicatedImageTexels(uint32_t texels);
+// Per-title defaults: an image that does not fit the memory budget is allocated past it instead of
+// failing; KYTY_IMAGE_OVER_BUDGET=1/0 overrides.
+bool ImageOverBudgetFallback();
+void ForceImageOverBudgetFallback();
 bool SyncRawImageBuffersEnabled();
 uint32_t GetFlushDraws();
 bool TessellationEnabled();
 bool OcclusionQueriesEnabled();
+// Per-title default: occlusion queries off (see emulator.cpp).
+void ForceOcclusionQueriesOff();
 bool RelaxedShaderFloatEnabled();
 bool NativeRtEnabled();
 bool LodStatsEnabled();

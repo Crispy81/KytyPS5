@@ -484,7 +484,10 @@ void DefineInputs(EmitterState& state) {
 		add_builtin(IR::StageInputKind::WorkgroupId, 3, "gl_WorkGroupID");
 		add_builtin(IR::StageInputKind::NumWorkgroups, 3, "gl_NumWorkGroups");
 	}
-	if (state.lane_count == 2) {
+	if (PixelProbeSelected(state) && state.program.stage == ShaderType::Pixel) {
+		add_builtin(IR::StageInputKind::FragCoord, 4, "gl_FragCoord");
+	}
+	if (state.lane_count == 2 || state.padded_threads != 0u) {
 		add_builtin(IR::StageInputKind::LocalInvocationIndex, 1, "gl_LocalInvocationIndex");
 		if (std::ranges::any_of(state.inputs, [](const InputBinding& input) {
 			    return input.kind == IR::StageInputKind::GlobalInvocationId;
@@ -678,6 +681,12 @@ void DefineOutputs(EmitterState& state) {
 				    BuiltIn(state.sample_mask_variable, SampleMaskArrayType(state), "gl_SampleMask",
 				            spv::BuiltInSampleMask);
 				break;
+			case IR::StageOutputKind::StencilRef:
+				binding.variable_id = BuiltIn(state.stencil_ref_variable, TypeI32(state),
+				                              "gl_FragStencilRefEXT", spv::BuiltInFragStencilRefEXT);
+				state.builder.RequireCapability(spv::CapabilityStencilExportEXT);
+				state.builder.RequireExtension("SPV_EXT_shader_stencil_export");
+				break;
 			case IR::StageOutputKind::ObjectPrimitiveId:
 				binding.variable_id = DefineInterfaceVariable(
 				    state, TypeU32(state), spv::StorageClassOutput, binding.debug_name.c_str());
@@ -722,6 +731,7 @@ void DefineModule(EmitterState& state) {
 	                                  state.program.info.outputs.size());
 	DefineInputs(state);
 	DefineOutputs(state);
+	DefineNanTrace(state);
 	DefineTessellationInterfaces(state);
 	DefineDescriptors(state);
 	if (state.program.info.function_lds) {
@@ -770,9 +780,11 @@ void DefineModule(EmitterState& state) {
 	if (state.program.info.buffer_u16) {
 		state.builder.RequireCapability(spv::CapabilityStorageBuffer16BitAccess);
 	}
+	// A NaN trace target writes its results through a device address.
 	const bool physical_addresses =
 	    state.program.info.uses_dma || state.program.info.uses_image_heap ||
-	    state.program.info.uses_device_address || state.program.info.ray_query;
+	    state.program.info.uses_device_address || state.program.info.ray_query ||
+	    NanTraceSelected(state) || ExportWatchSelected(state);
 	if (physical_addresses) {
 		state.builder.RequireCapability(spv::CapabilityInt64);
 		state.builder.RequireCapability(spv::CapabilityPhysicalStorageBufferAddresses);
@@ -874,6 +886,10 @@ void DefineModule(EmitterState& state) {
 		local_x             = cs->threads_num[0] != 0u ? cs->threads_num[0] : local_x;
 		local_y             = cs->threads_num[1] != 0u ? cs->threads_num[1] : local_y;
 		local_z             = cs->threads_num[2] != 0u ? cs->threads_num[2] : local_z;
+		if (state.padded_threads != 0u) {
+			local_x = state.padded_threads;
+			local_y = local_z = 1u;
+		}
 		if (state.lane_count == 2) {
 			local_x = ((local_x * local_y * local_z + 63u) / 64u) * 32u;
 			local_y = local_z = 1u;

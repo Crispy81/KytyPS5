@@ -83,6 +83,10 @@ void StoreDispatcherPhiEdge(ValueEmitContext& ctx, const DispatcherFunctionState
 }
 
 void EmitReturn(ValueEmitContext& ctx) {
+	// A traced compute shader reports its NaN origins as it ends; image stores count as exports.
+	if (ctx.state.nan_trace && ctx.state.program.stage == ShaderType::Compute) {
+		EmitNanTraceReport(ctx.state);
+	}
 	EmitKillIfPixelValidMaskInactive(ctx.state);
 	if (ctx.state.object_primitive_id_variable != 0) {
 		auto& state = ctx.state;
@@ -231,7 +235,19 @@ void Invoke(Return (*emit)(Context&, Args...), ValueEmitContext& ctx, const IR::
 	}(std::index_sequence_for<Args...> {});
 }
 
+void EmitDirectInstructionBody(ValueEmitContext& ctx, const IR::Inst& inst);
+
 void EmitDirectInstruction(ValueEmitContext& ctx, const IR::Inst& inst) {
+	EmitDirectInstructionBody(ctx, inst);
+	if (ctx.state.nan_trace) {
+		EmitNanTrace(ctx, inst);
+	}
+	if (ctx.state.pixel_probe) {
+		EmitPixelProbe(ctx, inst);
+	}
+}
+
+void EmitDirectInstructionBody(ValueEmitContext& ctx, const IR::Inst& inst) {
 	using Op = IR::ValueOpcode;
 	const auto op = inst.GetOpcode();
 	if (ctx.half != 0 &&
@@ -315,6 +331,9 @@ void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& 
 			}
 		}
 		ctx.state.lane_half = 0;
+	}
+	if (ctx.state.pixel_probe) {
+		EmitPixelProbeFlush(ctx.state, block->terminator.loop_header);
 	}
 }
 
@@ -502,6 +521,18 @@ uint32_t ValueEmitContext::FirstLane(uint32_t ballot) {
 		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), bits, ballot, word);
 		return std::pair {bits, EmitGlsl<GLSLstd450FindILsb, IR::Type::U32>(state, bits)};
 	};
+	if (state.program.wave_size == 32u && other_half == nullptr) {
+		// In a 64-lane host subgroup, lanes 32-63 are a second wave32 whose lanes are the
+		// ballot's second word; return a host lane in the caller's own wave.
+		const auto base  = EmitBinaryU32(state, spv::OpBitwiseAnd,
+		                                 EmitSubgroupLocalInvocationId(state), ConstantU32(state, 32));
+		const auto upper = Binary(state, spv::OpINotEqual, TypeBool(state), base,
+		                          ConstantU32(state, 0));
+		const auto word  = Select(state, TypeU32(state), upper, first(1).first, first(0).first);
+		const auto lane  = EmitGlsl<GLSLstd450SMax, IR::Type::U32>(
+		    state, EmitGlsl<GLSLstd450FindILsb, IR::Type::U32>(state, word), ConstantU32(state, 0));
+		return EmitBinaryU32(state, spv::OpBitwiseOr, lane, base);
+	}
 	const auto [low, low_first] = first(0);
 	if (state.program.wave_size == 32u) {
 		return EmitGlsl<GLSLstd450SMax, IR::Type::U32>(state, low_first, ConstantU32(state, 0));
@@ -727,6 +758,11 @@ void EmitProgram(EmitterState& state) {
 			                          TypePointer(state, spv::StorageClassFunction, TypeU32(state)),
 			                          lane.scratch_u32_variable, spv::StorageClassFunction);
 		}
+	}
+	// The mesh entry point starts the trace before it calls this function.
+	if ((state.nan_trace || state.pixel_probe) &&
+	    (state.program.stage == ShaderType::Pixel || state.program.stage == ShaderType::Compute)) {
+		EmitNanTraceBegin(state);
 	}
 	if (state.gds_variable != 0) {
 		state.gds_length = state.builder.AllocateId();

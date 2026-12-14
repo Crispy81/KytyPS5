@@ -5,6 +5,8 @@
 #include <fmt/format.h>
 #include <xbyak/xbyak.h>
 #include <cstdlib>
+#include <array>
+#include <atomic>
 #include <map>
 #include <new>
 #include <unordered_map>
@@ -172,6 +174,83 @@ bool EquivalentSelectorDomain(const ResourcePlan& program,
 	       EquivalentValue(program, left.key_count, right.key_count) &&
 	       EquivalentValue(program, left.selector_first, right.selector_first) &&
 	       EquivalentValue(program, left.selector_mask, right.selector_mask);
+}
+
+namespace {
+std::atomic<bool> g_branch_phi_descriptors {false};
+} // namespace
+
+void SetBranchPhiDescriptors(bool enabled) {
+	g_branch_phi_descriptors.store(enabled, std::memory_order_relaxed);
+}
+
+bool BranchPhiDescriptors() {
+	return g_branch_phi_descriptors.load(std::memory_order_relaxed);
+}
+
+bool ResolveBranchPhi(Value value, Value& condition, Value& on_true, Value& on_false) {
+	if (!BranchPhiDescriptors()) return false;
+	const auto* phi = value.Resolve().TryInstruction();
+	if (phi == nullptr || phi->GetOpcode() != ValueOpcode::Phi || phi->NumArgs() != 2u ||
+	    phi->NumPhiBlocks() != 2u ||
+	    (value.GetType() != Type::U1 && value.GetType() != Type::U32 && value.GetType() != Type::F32)) {
+		return false;
+	}
+	const Block* merge = phi->Parent();
+	if (merge == nullptr || merge->terminator.loop_header) return false;
+	const auto branch = [](const Block* block) {
+		return block != nullptr && block->terminator.kind == CFG::TerminatorKind::ConditionalBranch &&
+		       !block->terminator.loop_header && !block->condition.IsEmpty() &&
+		       block->terminator.true_block != block->terminator.false_block;
+	};
+	// An arm runs only from its header and falls straight into the merge.
+	const auto arm = [&](const Block* block, const Block* header) {
+		const auto predecessors = block->ImmPredecessors();
+		return block->terminator.kind == CFG::TerminatorKind::Branch &&
+		       block->terminator.true_block == merge && predecessors.size() == 1u &&
+		       predecessors[0] == header;
+	};
+	const auto merge_predecessors = merge->ImmPredecessors();
+	if (merge_predecessors.size() != 2u) return false;
+	const std::array<const Block*, 2> from {phi->PhiBlock(0), phi->PhiBlock(1)};
+	for (uint32_t h = 0; h < 2u; ++h) {
+		// If-then: the header goes to the merge itself on one side.
+		const auto* header = from[h];
+		const auto* other  = from[1u - h];
+		if (!branch(header) || !arm(other, header)) continue;
+		const auto& terminator = header->terminator;
+		if (terminator.true_block == other && terminator.false_block == merge) {
+			condition = header->condition;
+			on_true   = phi->Arg(1u - h);
+			on_false  = phi->Arg(h);
+			return true;
+		}
+		if (terminator.false_block == other && terminator.true_block == merge) {
+			condition = header->condition;
+			on_true   = phi->Arg(h);
+			on_false  = phi->Arg(1u - h);
+			return true;
+		}
+	}
+	// If-else: both arms come from one header.
+	const auto first = from[0]->ImmPredecessors();
+	if (first.size() != 1u) return false;
+	const auto* header = first[0];
+	if (!branch(header) || !arm(from[0], header) || !arm(from[1], header)) return false;
+	const auto& terminator = header->terminator;
+	if (terminator.true_block == from[0] && terminator.false_block == from[1]) {
+		condition = header->condition;
+		on_true   = phi->Arg(0);
+		on_false  = phi->Arg(1);
+		return true;
+	}
+	if (terminator.true_block == from[1] && terminator.false_block == from[0]) {
+		condition = header->condition;
+		on_true   = phi->Arg(1);
+		on_false  = phi->Arg(0);
+		return true;
+	}
+	return false;
 }
 
 Value ResolveInvariantPhi(const ResourcePlan& program, Value value) {
