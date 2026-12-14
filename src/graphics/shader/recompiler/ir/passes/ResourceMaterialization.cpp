@@ -666,6 +666,19 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			if (byte_keys) {
 				table_base += uint64_t {indirect.table_offset} + (indirect.table_immediate & ~3u);
 				table_size = (uint64_t {*indirect.table_maximum} + 1u) * indirect.table_stride;
+				// An unbounded table given UnboundedImageTableRows rows can run past its mapping
+				// (The Last of Us Part I: ~90 real rows of 4096), which failed the whole read and
+				// skipped the draw. Keep the largest readable prefix, halving the row count.
+				if (const auto rows = UnboundedImageTableRows();
+				    rows != 0u && dword_count == 8u && indirect.table_stride != 0u &&
+				    uint64_t {*indirect.table_maximum} + 1u == rows) {
+					std::array<uint32_t, 1> probe {};
+					while (table_size > indirect.table_stride &&
+					       !ReadScalarTable(table_base, table_size, table_size - 4u, runtime, probe)) {
+						table_size = std::max<uint64_t>(table_size / 2u / indirect.table_stride, 1u) *
+						             indirect.table_stride;
+					}
+				}
 			}
 		} else if (DecodeBufferDescriptor(table_value, table)) {
 			table_base = table.Base48();
