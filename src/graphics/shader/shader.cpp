@@ -85,6 +85,38 @@ static uint32_t ShaderProgramSize(const uint32_t* binary, uint32_t size) {
 	return static_cast<uint32_t>(end);
 }
 
+static void ShaderDbgLogCodePrefix(const char* phase, uint64_t addr, uint64_t hash,
+                                    Prospero::ShaderBinaryType type, uint32_t source_size_bytes,
+                                    uint32_t program_size_bytes) {
+	if (type != Prospero::ShaderBinaryType::kPs || addr == 0 ||
+	    source_size_bytes < sizeof(uint32_t)) {
+		return;
+	}
+
+	const auto* words = reinterpret_cast<const volatile uint32_t*>(addr);
+	if (words[0] != 1u) {
+		return;
+	}
+
+	std::array<uint32_t, 16> prefix {};
+	const auto word_count = std::min<size_t>(program_size_bytes / sizeof(uint32_t), prefix.size());
+	for (size_t i = 0; i < word_count; i++) {
+		prefix[i] = words[i];
+	}
+
+	LOGF("Shader code address diagnostic: phase=%s stage=PS addr=0x%016" PRIx64
+	     " hash=0x%016" PRIx64 " source_size=0x%08" PRIx32
+	     " program_size=0x%08" PRIx32 " prefix_words=%u first16="
+	     "[%08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32
+	     " %08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32
+	     " %08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32
+	     " %08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32 "]\\n",
+	     phase, addr, hash, source_size_bytes, program_size_bytes,
+	     static_cast<uint32_t>(word_count), prefix[0], prefix[1], prefix[2], prefix[3],
+	     prefix[4], prefix[5], prefix[6], prefix[7], prefix[8], prefix[9], prefix[10],
+	     prefix[11], prefix[12], prefix[13], prefix[14], prefix[15]);
+}
+
 void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
 	EXIT_IF(g_shader_map == nullptr);
 
@@ -97,6 +129,8 @@ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
 	// Translation reads the bytes the hash covers.
 	mapped.code_size_bytes = ShaderProgramSize(binary, data.code_size_bytes);
 	const auto hash        = XXH3_64bits(binary, mapped.code_size_bytes);
+	ShaderDbgLogCodePrefix("map", addr, hash, data.type, data.code_size_bytes,
+	                       mapped.code_size_bytes);
 	mapped.vertex_error =
 	    ShaderReadVertexMetadata(data, HW::UserSgprInfo::SGPRS_MAX, mapped.vertex);
 	std::scoped_lock lock(g_shader_map_mutex);
@@ -119,6 +153,8 @@ static ShaderParams GetShaderParams(uint64_t shader_addr, uint64_t hash,
 	                                std::span<const uint32_t> user_data,
 	                                const ShaderMappedData& data, uint32_t user_data_base = 0) {
 	const auto code_words = data.code_size_bytes / sizeof(uint32_t);
+	ShaderDbgLogCodePrefix("compile", shader_addr, hash, data.type, data.code_size_bytes,
+	                       data.code_size_bytes);
 	const auto code = std::span {reinterpret_cast<const uint32_t*>(shader_addr), code_words};
 	ShaderParams params {
 	    .code            = code,
