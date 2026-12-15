@@ -550,6 +550,15 @@ static int patch_program_address_register(ShaderRegister* regs, uint32_t num_reg
 		                           ((static_cast<uint64_t>(regs[hi_index].value) & 0xffu) << 40u);
 		const auto addr          = base + shader_offset;
 
+		if (type == static_cast<uint8_t>(Prospero::ShaderBinaryType::kPs)) {
+			LOGF("AGC shader address diagnostic: PGM relocation stage=PS code_base=0x%016" PRIx64
+			     " encoded_shader_offset=0x%016" PRIx64 " resolved_program_address=0x%016" PRIx64
+			     " PGM_LO(offset=0x%08" PRIx32 ",value=0x%08" PRIx32
+			     ") PGM_HI(offset=0x%08" PRIx32 ",value=0x%08" PRIx32 ")\\n",
+			     base, shader_offset, addr, regs[lo_index].offset, regs[lo_index].value,
+			     regs[hi_index].offset, regs[hi_index].value);
+		}
+
 		regs[lo_index].value = static_cast<uint32_t>((addr >> 8u) & 0xffffffffu);
 		regs[hi_index].value &= 0xffffff00u;
 		regs[hi_index].value |= static_cast<uint32_t>((addr >> 40u) & 0xffu);
@@ -595,6 +604,37 @@ static void patch_shader_register_address(ShaderRegister* regs, uint32_t num_reg
 	hi->value |= static_cast<uint32_t>((address >> 40u) & 0xffu);
 }
 
+static void dbg_log_shader_code_prefix(const Shader* shader, const volatile void* code) {
+	if (shader->type != static_cast<uint8_t>(Prospero::ShaderBinaryType::kPs) ||
+	    shader->shader_size < sizeof(uint32_t)) {
+		return;
+	}
+
+	const auto* words = static_cast<const volatile uint32_t*>(code);
+	if (words[0] != 1u) {
+		return;
+	}
+
+	std::array<uint32_t, 16> prefix {};
+	const auto word_count = std::min<size_t>(shader->shader_size / sizeof(uint32_t), prefix.size());
+	for (size_t i = 0; i < word_count; i++) {
+		prefix[i] = words[i];
+	}
+
+	LOGF("AGC shader code diagnostic: stage=PS header=0x%016" PRIx64
+	     " code=0x%016" PRIx64 " header_size=0x%08" PRIx32
+	     " shader_size=0x%08" PRIx32 " prefix_words=%u first16="
+	     "[%08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32
+	     " %08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32
+	     " %08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32
+	     " %08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32 "]\\n",
+	     reinterpret_cast<uint64_t>(shader), reinterpret_cast<uint64_t>(code),
+	     shader->header_size, shader->shader_size, static_cast<uint32_t>(word_count),
+	     prefix[0], prefix[1], prefix[2], prefix[3], prefix[4], prefix[5], prefix[6], prefix[7],
+	     prefix[8], prefix[9], prefix[10], prefix[11], prefix[12], prefix[13], prefix[14],
+	     prefix[15]);
+}
+
 int KYTY_SYSV_ABI AgcCreateShader(Shader** dst, void* header, const volatile void* code) {
 	PRINT_NAME();
 
@@ -633,6 +673,8 @@ int KYTY_SYSV_ABI AgcCreateShader(Shader** dst, void* header, const volatile voi
 
 	EXIT_NOT_IMPLEMENTED(h->file_header != 0x34333231);
 	EXIT_NOT_IMPLEMENTED(h->version != 0x00000018);
+
+	dbg_log_shader_code_prefix(h, code);
 
 	auto base = reinterpret_cast<uint64_t>(code);
 
