@@ -627,7 +627,7 @@ static void dbg_log_shader_code_prefix(const Shader* shader, const volatile void
 	     "[%08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32
 	     " %08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32
 	     " %08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32
-	     " %08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32 "]\\n",
+	     " %08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32 "]\n",
 	     reinterpret_cast<uint64_t>(shader), reinterpret_cast<uint64_t>(code),
 	     shader->header_size, shader->shader_size, static_cast<uint32_t>(word_count),
 	     prefix[0], prefix[1], prefix[2], prefix[3], prefix[4], prefix[5], prefix[6], prefix[7],
