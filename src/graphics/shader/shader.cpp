@@ -110,7 +110,7 @@ static void ShaderDbgLogCodePrefix(const char* phase, uint64_t addr, uint64_t ha
 	     "[%08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32
 	     " %08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32
 	     " %08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32
-	     " %08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32 "]\\n",
+	     " %08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32 "]\n",
 	     phase, addr, hash, source_size_bytes, program_size_bytes,
 	     static_cast<uint32_t>(word_count), prefix[0], prefix[1], prefix[2], prefix[3],
 	     prefix[4], prefix[5], prefix[6], prefix[7], prefix[8], prefix[9], prefix[10],
