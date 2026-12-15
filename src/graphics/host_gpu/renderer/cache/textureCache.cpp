@@ -1872,6 +1872,27 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		const auto address = run(slice);
 		uint8_t code = 0;
 		if (!LibKernel::Memory::TryReadBacking(address, &code, sizeof(code))) {
+			const auto address_extent = LibKernel::Memory::MappingExtent(address);
+			const auto range_extent   = LibKernel::Memory::MappingExtent(range.address);
+			LOGF("TextureCache: color metadata backing read failed:"
+			     " frame=%" PRIu64 " image_id=%u binding_type=%u metadata_kind=%u compression=%u"
+			     " data=0x%016" PRIx64 " metadata_range=0x%016" PRIx64 "+0x%016" PRIx64
+			     " viewed=0x%016" PRIx64 "+0x%016" PRIx64
+			     " first=%u count=%u slice_size=0x%016" PRIx64
+			     " mip_offset=0x%08" PRIx32 " mip_size=0x%08" PRIx32
+			     " slice=%u failed_address=0x%016" PRIx64
+			     " address_mapping_extent=0x%016" PRIx64
+			     " metadata_base_mapping_extent=0x%016" PRIx64
+			     " data_extent=%ux%ux%u levels=%u view_level=%u view_levels=%u"
+			     " view_layer=%u view_layers=%u metadata_base_layer=%u\n",
+			     m_gc_tick, id.index, static_cast<uint32_t>(desc.type),
+			     static_cast<uint32_t>(desc.info.metadata.kind),
+			     static_cast<uint32_t>(desc.info.metadata.compression),
+			     desc.info.data.address, range.address, range.size, viewed.address, viewed.size,
+			     first, count, slice_size, mip.offset, mip.size, slice, address, address_extent,
+			     range_extent, desc.info.extent.width, desc.info.extent.height, desc.info.extent.depth,
+			     desc.info.resources.levels, view.base_level, view.level_count, view.base_layer,
+			     view.layer_count, metadata_base_layer);
 			EXIT("TextureCache: failed to read color metadata backing\n");
 		}
 		vk::ClearValue clear {};
