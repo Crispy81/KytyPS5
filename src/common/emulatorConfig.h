@@ -106,6 +106,7 @@ struct ConfigOptions {
 	uint32_t               unbounded_image_table_rows  = 0;
 	bool                   branch_phi_descriptors      = false;
 	bool                   invariant_vertex_position   = false;
+	bool                   shared_memory_fences        = false;
 	uint32_t               image_gc_idle_ticks         = 0;
 	uint32_t               dedicated_image_texels      = 0;
 	bool                   image_over_budget_fallback  = false;
@@ -217,6 +218,9 @@ void ForceBranchPhiDescriptors();
 // Per-title defaults: vertex shader positions are Invariant, so passes agree on depth.
 bool InvariantVertexPositionEnabled();
 void ForceInvariantVertexPosition();
+// Per-title defaults: groupshared reads and writes of a compute wave keep their order.
+bool SharedMemoryFencesEnabled();
+void ForceSharedMemoryFences();
 // Per-title defaults: under memory pressure, free images idle this many GC ticks (0 = default).
 uint32_t ImageGcIdleTicks();
 void     ForceImageGcIdleTicks(uint32_t ticks);

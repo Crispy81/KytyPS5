@@ -113,6 +113,8 @@ struct EmitterState {
 
 	uint32_t                                         lane_count              = 1;
 	uint32_t                                         lane_half               = 0;
+	// Profile::shared_memory_fences: blocks every invocation of the workgroup runs exactly once.
+	std::vector<const IR::Block*>                    uniform_blocks;
 	// A compute workgroup that ends mid-wave runs this many host invocations (0: as declared).
 	uint32_t                                         padded_threads          = 0;
 	std::array<BufferDefinition, 4>                  storage_buffers {};

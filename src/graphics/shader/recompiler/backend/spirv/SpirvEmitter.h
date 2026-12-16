@@ -25,6 +25,9 @@ struct Profile {
 	bool relaxed_float = false;
 	// Vertex shader positions are Invariant: the same math gives the same depth in every pass.
 	bool invariant_position = false;
+	// Compute: a memory barrier between groupshared writes and reads, which a guest wave orders
+	// by running in lockstep.
+	bool shared_memory_fences = false;
 	// Ray queries: recognized traversal loops trace the dispatch's host TLAS.
 	bool ray_query = false;
 };

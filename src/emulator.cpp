@@ -141,6 +141,13 @@ static void ApplyTitleDefaults() {
 		Config::ForceStencilFromR8Writes();
 		Log::WriteToConsoleAndLog("Title defaults: stencil plane from R8 compute writes on for " + title_id + "\n");
 	}
+	// Resident Evil Requiem (PPSA31246): its reflection denoiser fills groupshared memory and reads
+	// the neighbours' texels without a barrier, relying on the wave's lockstep. Reordered reads
+	// gave garbage and NaN texels: coloured speckles over the picture (2026-12-17).
+	if (title_id == "PPSA31246") {
+		Config::ForceSharedMemoryFences();
+		Log::WriteToConsoleAndLog("Title defaults: groupshared memory fences for " + title_id + "\n");
+	}
 	// The Last of Us Part I (PPSA03396) changes the protection of memory holding indirect
 	// dispatch arguments (sceKernelMtypeprotect) after the GPU caches started watching it. The
 	// host protection change dropped their write watches, so the CPU's later writes of the group

@@ -307,12 +307,75 @@ void EmitDispatcherInstruction(ValueEmitContext& ctx, const DispatcherFunctionSt
 	}
 }
 
+// The blocks every invocation runs exactly once: from the entry, over each selection or loop to
+// its merge block. An early return would let an invocation skip the rest, so only the entry
+// counts then.
+std::vector<const IR::Block*> FindUniformBlocks(const IR::Program& program) {
+	std::vector<const IR::Block*> result {program.blocks.front()};
+	if (program.blocks.front()->terminator.loop_header) {
+		return {};
+	}
+	const auto returns = std::ranges::count_if(program.blocks, [](const IR::Block* block) {
+		const auto& term = block->terminator;
+		return !(term.kind == CFG::TerminatorKind::Branch && term.true_block != nullptr) &&
+		       !(term.kind == CFG::TerminatorKind::ConditionalBranch &&
+		         term.true_block != nullptr && term.false_block != nullptr &&
+		         !block->condition.IsEmpty());
+	});
+	if (program.dispatcher_fallback || returns != 1) {
+		return result;
+	}
+	const auto* block = program.blocks.front();
+	for (size_t step = 0; step < program.blocks.size(); step++) {
+		const auto& term = block->terminator;
+		const bool  jump = term.kind == CFG::TerminatorKind::Branch && !term.loop_header;
+		block            = jump ? term.true_block : term.merge_block;
+		if (block == nullptr) {
+			break;
+		}
+		if (!block->terminator.loop_header) {
+			result.push_back(block);
+		}
+	}
+	return result;
+}
+
 template <typename EmitInstruction>
 void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& emit_instruction) {
 	ctx.state.current_block = block;
 	EmitLabel(ctx.state, block->Definition());
 	bool emitted_non_phi = false;
+	// A guest wave runs in lockstep, so its shaders write groupshared memory and read the other
+	// lanes' values without S_BARRIER. Where every invocation passes, wait for the writes. In
+	// divergent code only their order can be kept; what earlier blocks did is not tracked, so a
+	// block's first access is fenced.
+	const bool fence_shared = ctx.state.profile.shared_memory_fences &&
+	                          ctx.state.program.stage == ShaderType::Compute &&
+	                          ctx.state.program.info.uses_lds;
+	const bool uniform = fence_shared &&
+	                     std::ranges::find(ctx.state.uniform_blocks, block) !=
+	                         ctx.state.uniform_blocks.end();
+	bool pending_write = false;
+	auto last_shared   = IR::SharedAccess::ReadWrite;
 	for (const auto& inst: *block) {
+		if (fence_shared) {
+			const auto access = IR::SharedAccessOf(inst.GetOpcode());
+			if (inst.GetOpcode() == IR::ValueOpcode::Barrier) {
+				pending_write = false;
+			} else if (uniform && access != IR::SharedAccess::None) {
+				if (pending_write && access != IR::SharedAccess::Write) {
+					EmitBarrier(ctx.state);
+					pending_write = false;
+				}
+				pending_write = pending_write || access != IR::SharedAccess::Read;
+			} else if (access != IR::SharedAccess::None) {
+				if (access != last_shared || (access != IR::SharedAccess::Read &&
+				                              access != IR::SharedAccess::Write)) {
+					EmitSharedMemoryFence(ctx.state);
+				}
+				last_shared = access;
+			}
+		}
 		if (inst.GetOpcode() == IR::ValueOpcode::Phi) {
 			if (emitted_non_phi) {
 				ctx.Fail(inst, "appears after a non-Phi instruction");
@@ -331,6 +394,9 @@ void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& 
 			}
 		}
 		ctx.state.lane_half = 0;
+	}
+	if (pending_write) {
+		EmitBarrier(ctx.state);
 	}
 	if (ctx.state.pixel_probe) {
 		EmitPixelProbeFlush(ctx.state, block->terminator.loop_header);
@@ -785,6 +851,9 @@ void EmitProgram(EmitterState& state) {
 		                                     ConstantU32(state, LdsDwordCount(state)));
 	}
 	EmitMemoryBindings(state);
+	if (state.profile.shared_memory_fences && !program.blocks.empty()) {
+		state.uniform_blocks = FindUniformBlocks(program);
+	}
 	if (program.blocks.empty()) {
 		EmitReturn(ctx);
 	} else if (state.program.dispatcher_fallback) {

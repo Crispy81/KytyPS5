@@ -311,6 +311,18 @@ void ForceInvariantVertexPosition() {
 	g_config->invariant_vertex_position = true;
 }
 
+bool SharedMemoryFencesEnabled() {
+	// KYTY_SHARED_FENCES=1/0 overrides the title default.
+	if (const char* text = std::getenv("KYTY_SHARED_FENCES"); text != nullptr && *text != '\0') {
+		return *text != '0';
+	}
+	return g_config->shared_memory_fences;
+}
+
+void ForceSharedMemoryFences() {
+	g_config->shared_memory_fences = true;
+}
+
 uint32_t ImageGcIdleTicks() {
 	// KYTY_IMAGE_GC_IDLE=N sets it for any title (0 = default ages).
 	static const uint32_t value = [] {
