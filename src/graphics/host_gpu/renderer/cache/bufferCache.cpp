@@ -397,6 +397,14 @@ void BufferCache::DeleteBuffer(BufferId id) {
 
 template <bool async>
 bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size) {
+	static const bool timing_enabled = [] {
+		const char* value = std::getenv("KYTY_READBACK_TIMING");
+		return value != nullptr && *value != '\0' && *value != '0';
+	}();
+	static std::atomic<uint64_t> timing_calls {0};
+	const uint64_t timing_id =
+	    timing_enabled ? timing_calls.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
+	const bool timing_sample = timing_enabled && timing_id % 100 == 0;
 	// A download must not overwrite CPU bytes still on their way to the GPU copy.
 	ApplyCpuPatches();
 	std::vector<vk::BufferCopy> copies;
@@ -419,6 +427,13 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	    });
 	if (copies.empty()) {
 		return false;
+	}
+	const size_t timing_ranges = timing_sample ? copies.size() : 0;
+	uint64_t timing_bytes = 0;
+	if (timing_sample) {
+		for (const auto& copy: copies) {
+			timing_bytes += copy.size;
+		}
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total_size);
 	std::vector<std::vector<uint8_t>> bar_staging;
@@ -509,8 +524,24 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		m_scheduler.DeferPriorityOperation(std::move(publish));
 	} else {
 		const auto tick = m_scheduler.CurrentTick();
+
+		const auto wait_start = std::chrono::steady_clock::now();
 		m_scheduler.Wait(tick);
+		const auto wait_end = std::chrono::steady_clock::now();
+
 		m_scheduler.WaitPriorityOperations(tick);
+		const auto priority_end = std::chrono::steady_clock::now();
+
+		if (timing_sample) {
+			const double wait_ms =
+			    std::chrono::duration<double, std::milli>(wait_end - wait_start).count();
+			const double priority_ms =
+			    std::chrono::duration<double, std::milli>(priority_end - wait_end).count();
+
+			LOGF("ReadbackTiming: id=%" PRIu64 " ranges=%zu bytes=%" PRIu64
+			     " wait=%.3fms priority=%.3fms\\n",
+			     timing_id, timing_ranges, timing_bytes, wait_ms, priority_ms);
+		}
 		if (!bar_staging.empty()) {
 			// publish() still owns the copies; compare the mapped reads with the copied bytes.
 			const auto* first = publish_view.data();
