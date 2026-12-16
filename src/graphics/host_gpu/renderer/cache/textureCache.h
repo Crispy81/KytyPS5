@@ -278,6 +278,10 @@ private:
 	void DownloadImage(Image& image, Buffer& destination, uint64_t destination_offset,
 	                   uint64_t destination_size, uint32_t levels);
 	void DownloadDepth(Image& image, Buffer& destination, uint64_t destination_offset);
+	// Caller holds m_lock. Copies the drawn stencil over the buffer's bytes of its plane.
+	[[nodiscard]] bool SyncStencilToBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size);
+	// The plane's guest bytes are plain 8-bit stencil values the owner image can supply.
+	[[nodiscard]] bool IsRawStencilPlane(const Image& plane) const;
 	void CommitGpuWrite(Image& image);
 	// Caller holds m_lock. Volume layer ranges select depth slices.
 	void ClearImage(CommandBuffer& command, ImageId id, vk::Format format,

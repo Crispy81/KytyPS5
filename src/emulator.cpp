@@ -155,6 +155,11 @@ static void ApplyTitleDefaults() {
 	if (title_id == "PPSA03396") {
 		Config::ForceRewatchAfterMprotect();
 		Log::WriteToConsoleAndLog("Title defaults: page watches restored after mprotect for " + title_id + "\n");
+		// It clears its stencil with a compute fill, draws into it, then copies it with a compute
+		// shader. The copy read the fill, so character pixels lost their surface type in the
+		// lighting passes: black skin and clothes (2026-12-17).
+		Config::ForceStencilRawReads();
+		Log::WriteToConsoleAndLog("Title defaults: stencil copies read the drawn stencil for " + title_id + "\n");
 		// Its decal pixel shaders pick a texture from a table at a raw address by an index read
 		// from vertex data; nothing in the shader bounds it, so resource tracking stopped.
 		Config::ForceUnboundedImageTableRows(4096);

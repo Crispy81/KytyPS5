@@ -2372,7 +2372,11 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 	CommitGpuWrite(image);
 	if (image.info.HasSeparateStencil()) {
 		if (desc.info.HasSeparateStencil()) {
-			RefreshImage(AssociateStencil(id, desc.info.stencil));
+			const auto plane = AssociateStencil(id, desc.info.stencil);
+			RefreshImage(plane);
+			if (Config::StencilRawReadsEnabled() && IsRawStencilPlane(m_slot_images[plane])) {
+				CommitGpuWrite(m_slot_images[plane]);
+			}
 		} else {
 			const auto plane = FindStencilPlane(image, desc.info.stencil);
 			if (plane) RefreshImage(plane);
@@ -2407,9 +2411,64 @@ void TextureCache::CommitGpuWrite(Image& image) {
 	image.MarkGpuModified();
 	image.gpu_write_serial++;
 	image.tick_gpu_written = m_gc_tick;
-	if (!image.depth_id) {
+	if (!image.depth_id || (Config::StencilRawReadsEnabled() && IsRawStencilPlane(image))) {
 		m_buffer_cache.SupersedeGpuWrites(image.info.data.address, image.info.data.size);
 	}
+}
+
+bool TextureCache::IsRawStencilPlane(const Image& plane) const {
+	if (!plane.depth_id) {
+		return false;
+	}
+	const auto& owner = m_slot_images[plane.depth_id];
+	return plane.info.samples == 1 && owner.info.samples == 1 && owner.backing.samples == 1 &&
+	       owner.backing.image != nullptr && owner.info.HasStencil() &&
+	       !owner.info.metadata.stencil_compressed && plane.info.bytes_per_block == 1 &&
+	       plane.info.LinearSize() != 0;
+}
+
+bool TextureCache::SyncStencilToBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size) {
+	ImageId selected {};
+	ForEachImageWithAddress(vaddr, [&](ImageId id, Image& image) {
+		if (image.depth_id && image.info.data.size <= size) {
+			selected = id;
+		}
+	});
+	if (!selected) {
+		return false;
+	}
+	auto& plane = m_slot_images[selected];
+	// The same rules as other raw reads: once per GPU write, and not from an older frame.
+	if (!plane.SafeToDownload() || !IsRawStencilPlane(plane) ||
+	    plane.raw_sync_serial == plane.gpu_write_serial ||
+	    m_gc_tick > plane.tick_gpu_written + 1 ||
+	    !buffer.IsInBounds(plane.info.data.address, plane.info.data.size)) {
+		return false;
+	}
+	const auto& info   = plane.info;
+	auto&       owner  = m_slot_images[plane.depth_id];
+	const auto  offset = buffer.Offset(info.data.address);
+	const bool  tiled  = info.IsTiled();
+	const auto  linear = tiled ? m_tiler.GetScratchBuffer(info.LinearSize())
+	                           : TileManager::Result {buffer.Handle(), offset, info.data.size};
+	auto        copies = info.BufferCopies(linear.offset);
+	for (auto& copy: copies) {
+		copy.imageSubresource.aspectMask = vk::ImageAspectFlagBits::eStencil;
+		copy.imageSubresource.baseArrayLayer += plane.stencil_subresources.base_layer;
+	}
+	owner.Download(copies, linear.buffer, linear.offset, linear.size);
+	if (tiled) {
+		m_tiler.Tile(linear.buffer, linear.offset, linear.size, buffer.Handle(), offset,
+		             info.data.size, info);
+	}
+	plane.raw_sync_serial = plane.gpu_write_serial;
+	static std::atomic<uint32_t> logged {0};
+	if (logged.fetch_add(1, std::memory_order_relaxed) < 16u) {
+		LOGF("StencilRawRead: addr=0x%016" PRIx64 " size=0x%" PRIx64 " %ux%u tiled=%d\n",
+		     info.data.address, info.data.size, info.extent.width, info.extent.height,
+		     tiled ? 1 : 0);
+	}
+	return true;
 }
 
 bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
@@ -2661,6 +2720,12 @@ void TextureCache::DownloadImage(Image& image, Buffer& destination, uint64_t des
 
 bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uint64_t size,
                                              bool raw) {
+	if (raw && Config::StencilRawReadsEnabled()) {
+		std::scoped_lock lock {m_texture_cache.m_lock};
+		if (m_texture_cache.SyncStencilToBuffer(buffer, vaddr, size)) {
+			return true;
+		}
+	}
 	const auto selected = m_texture_cache.FindImageFromRange(vaddr, size);
 	if (!selected) {
 		return false;
@@ -2668,6 +2733,10 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 
 	std::scoped_lock lock {m_texture_cache.m_lock};
 	auto& image = m_texture_cache.m_slot_images[selected];
+	// A stencil plane resolves to its depth owner, whose own bytes live elsewhere.
+	if (raw && Config::StencilRawReadsEnabled() && image.info.data.address != vaddr) {
+		return false;
+	}
 	// The GPU thread owns image retirement; CPU invalidation can dirty this image after lookup.
 	if (!image.SafeToDownload()) {
 		return false;

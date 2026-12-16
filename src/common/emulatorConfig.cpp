@@ -275,6 +275,19 @@ void ForceRewatchAfterMprotect() {
 	g_config->rewatch_after_mprotect = true;
 }
 
+bool StencilRawReadsEnabled() {
+	// KYTY_STENCIL_RAW_READ=1 turns it on for any title, =0 off.
+	static const int env = [] {
+		const char* text = std::getenv("KYTY_STENCIL_RAW_READ");
+		return text == nullptr || *text == '\0' ? -1 : (*text != '0' ? 1 : 0);
+	}();
+	return env >= 0 ? env == 1 : g_config->stencil_raw_reads;
+}
+
+void ForceStencilRawReads() {
+	g_config->stencil_raw_reads = true;
+}
+
 uint32_t UnboundedImageTableRows() {
 	// KYTY_IMAGE_TABLE_ROWS=N sets it for any title (0 = off).
 	if (const char* text = std::getenv("KYTY_IMAGE_TABLE_ROWS"); text != nullptr && *text != '\0') {
