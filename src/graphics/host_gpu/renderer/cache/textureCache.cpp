@@ -274,6 +274,11 @@ bool DecodeTexel(vk::Format format, const uint8_t* texel, std::array<double, 4>&
 				out[i] = f;
 			}
 			return true;
+		case vk::Format::eR16G16B16A16Uint:
+			// Packed G-buffers: the first four bytes, two 8-bit values per channel.
+			channels = 4;
+			out      = {u8(0), u8(1), u8(2), u8(3)};
+			return true;
 		case vk::Format::eR32Uint:
 		case vk::Format::eR32G32Uint:
 		case vk::Format::eR32G32B32A32Uint:

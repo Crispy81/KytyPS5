@@ -163,6 +163,9 @@ enum class Kind { Norm, Float, Int, Depth };
 	if (depth) {
 		return Kind::Depth;
 	}
+	if (format == vk::Format::eR16G16B16A16Uint) {
+		return Kind::Norm; // Decoded as the packed bytes of a G-buffer.
+	}
 	const auto name = vk::to_string(format);
 	if (name.find("float") != std::string::npos) {
 		return Kind::Float;
