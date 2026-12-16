@@ -446,8 +446,20 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			const auto tick = buffer.write_pending || buffer.gpu_write_tick == 0
 			                      ? m_scheduler.CurrentTick()
 			                      : buffer.gpu_write_tick;
+			const auto wait_start = std::chrono::steady_clock::now();
 			m_scheduler.Wait(tick);
+			const auto wait_end = std::chrono::steady_clock::now();
 			m_scheduler.WaitPriorityOperations(tick);
+			const auto priority_end = std::chrono::steady_clock::now();
+			if (timing_sample) {
+				const double wait_ms =
+				    std::chrono::duration<double, std::milli>(wait_end - wait_start).count();
+				const double priority_ms =
+				    std::chrono::duration<double, std::milli>(priority_end - wait_end).count();
+				LOGF("ReadbackTiming: id=%" PRIu64 " mode=bar ranges=%zu bytes=%" PRIu64
+				     " wait=%.3fms priority=%.3fms\\n",
+				     timing_id, copies.size(), total_size, wait_ms, priority_ms);
+			}
 			std::vector<std::vector<uint8_t>> staging(copies.size());
 			for (size_t i = 0; i < copies.size(); i++) {
 				staging[i].resize(copies[i].size);
@@ -521,6 +533,11 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		}
 	};
 	if constexpr (async) {
+		if (timing_sample) {
+			LOGF("ReadbackTiming: id=%" PRIu64 " mode=async ranges=%zu bytes=%" PRIu64
+			     " wait=deferred priority=deferred\\n",
+			     timing_id, timing_ranges, timing_bytes);
+		}
 		m_scheduler.DeferPriorityOperation(std::move(publish));
 	} else {
 		const auto tick = m_scheduler.CurrentTick();
