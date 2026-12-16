@@ -105,6 +105,7 @@ struct ConfigOptions {
 	bool                   rewatch_after_mprotect      = false;
 	uint32_t               unbounded_image_table_rows  = 0;
 	bool                   branch_phi_descriptors      = false;
+	bool                   invariant_vertex_position   = false;
 	uint32_t               image_gc_idle_ticks         = 0;
 	uint32_t               dedicated_image_texels      = 0;
 	bool                   image_over_budget_fallback  = false;
@@ -213,6 +214,9 @@ void     ForceUnboundedImageTableRows(uint32_t rows);
 // Per-title defaults: descriptor words chosen by a uniform if/else are evaluated as a select.
 bool BranchPhiDescriptorsEnabled();
 void ForceBranchPhiDescriptors();
+// Per-title defaults: vertex shader positions are Invariant, so passes agree on depth.
+bool InvariantVertexPositionEnabled();
+void ForceInvariantVertexPosition();
 // Per-title defaults: under memory pressure, free images idle this many GC ticks (0 = default).
 uint32_t ImageGcIdleTicks();
 void     ForceImageGcIdleTicks(uint32_t ticks);

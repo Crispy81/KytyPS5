@@ -23,6 +23,8 @@ struct Profile {
 	bool r8g8_srgb_views = false;
 	// Native float ops: NaN, signed-zero and denormal results may differ from the guest.
 	bool relaxed_float = false;
+	// Vertex shader positions are Invariant: the same math gives the same depth in every pass.
+	bool invariant_position = false;
 	// Ray queries: recognized traversal loops trace the dispatch's host TLAS.
 	bool ray_query = false;
 };

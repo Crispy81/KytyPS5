@@ -450,6 +450,7 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	        .r8_srgb_views          = graphics.r8_srgb_views,
 	        .r8g8_srgb_views        = graphics.r8g8_srgb_views,
 	        .relaxed_float          = Config::RelaxedShaderFloatEnabled(),
+	        .invariant_position     = Config::InvariantVertexPositionEnabled(),
 	        .ray_query              = graphics.ray_query_enabled};
 }
 
@@ -471,6 +472,7 @@ std::filesystem::path ShaderStorePath() {
 		name += ".rows" + std::to_string(rows);
 	}
 	if (Config::BranchPhiDescriptorsEnabled()) name += ".phi";
+	if (Config::InvariantVertexPositionEnabled()) name += ".inv";
 	return std::filesystem::path("_PipelineCache") / (name + ".shaders");
 }
 

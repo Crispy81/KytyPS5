@@ -153,6 +153,10 @@ static void ApplyTitleDefaults() {
 		Config::ForceUnboundedImageTableRows(4096);
 		// Others build a sampler word from a value loaded only when a uniform branch is taken.
 		Config::ForceBranchPhiDescriptors();
+		// Characters and props looked shattered: a later pass whose vertex shader rounds the
+		// position differently from the depth pass fails the depth test triangle by triangle.
+		Config::ForceInvariantVertexPosition();
+		Log::WriteToConsoleAndLog("Title defaults: invariant vertex positions for " + title_id + "\n");
 		// Its cutscenes put full-screen render targets at new addresses every frame; the old
 		// copies filled video memory (thousands of 2560x1440 images) until image creation failed.
 		Config::ForceImageGcIdleTicks(8);

@@ -299,6 +299,18 @@ void ForceBranchPhiDescriptors() {
 	g_config->branch_phi_descriptors = true;
 }
 
+bool InvariantVertexPositionEnabled() {
+	// KYTY_INVARIANT_POSITION=1/0 overrides the title default.
+	if (const char* text = std::getenv("KYTY_INVARIANT_POSITION"); text != nullptr && *text != '\0') {
+		return *text != '0';
+	}
+	return g_config->invariant_vertex_position;
+}
+
+void ForceInvariantVertexPosition() {
+	g_config->invariant_vertex_position = true;
+}
+
 uint32_t ImageGcIdleTicks() {
 	// KYTY_IMAGE_GC_IDLE=N sets it for any title (0 = default ages).
 	static const uint32_t value = [] {
