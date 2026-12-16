@@ -104,6 +104,8 @@ struct ConfigOptions {
 	bool                   stencil_from_r8_writes      = false;
 	bool                   rewatch_after_mprotect      = false;
 	bool                   stencil_raw_reads           = false;
+	bool                   id_pass_empty_pixel_shader  = false;
+	bool                   htile_pending_fills         = false;
 	uint32_t               unbounded_image_table_rows  = 0;
 	bool                   branch_phi_descriptors      = false;
 	bool                   invariant_vertex_position   = false;
@@ -213,6 +215,12 @@ void ForceRewatchAfterMprotect();
 // Buffer reads of a stencil plane take the stencil the GPU drew, not older buffer writes there.
 bool StencilRawReadsEnabled();
 void ForceStencilRawReads();
+// A draw that only outputs object/primitive IDs runs an empty pixel shader, not the bound one.
+bool IdPassEmptyPixelShaderEnabled();
+void ForceIdPassEmptyPixelShader();
+// A fill of an HTile range before its depth image exists still clears that depth image.
+bool HtilePendingFillsEnabled();
+void ForceHtilePendingFills();
 // Per-title defaults: rows given to a shader's image table whose key nothing bounds (0 = off).
 uint32_t UnboundedImageTableRows();
 void     ForceUnboundedImageTableRows(uint32_t rows);

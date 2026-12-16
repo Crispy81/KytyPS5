@@ -103,6 +103,12 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 					m_context.GetCommandScheduler().TraceGpuWork("meta-clear-slices",
 					                                             program.shader_hash, 0, base,
 					                                             meta_size, 0);
+				} else if (const auto& fill = resources.uniform_fill;
+				           !resource.read && Config::HtilePendingFillsEnabled() &&
+				           fill.kind == ShaderRecompiler::IR::UniformFillKind::Buffer &&
+				           fill.resource == i) {
+					// Perhaps the HTile of a depth image that does not exist yet.
+					cache.NoteMetaFill(base, meta_size, fill.value);
 				}
 			}
 		}

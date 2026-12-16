@@ -284,6 +284,32 @@ bool StencilRawReadsEnabled() {
 	return env >= 0 ? env == 1 : g_config->stencil_raw_reads;
 }
 
+bool IdPassEmptyPixelShaderEnabled() {
+	// KYTY_ID_PASS_EMPTY_PS=1 turns it on for any title, =0 off.
+	static const int env = [] {
+		const char* text = std::getenv("KYTY_ID_PASS_EMPTY_PS");
+		return text == nullptr || *text == '\0' ? -1 : (*text != '0' ? 1 : 0);
+	}();
+	return env >= 0 ? env == 1 : g_config->id_pass_empty_pixel_shader;
+}
+
+void ForceIdPassEmptyPixelShader() {
+	g_config->id_pass_empty_pixel_shader = true;
+}
+
+bool HtilePendingFillsEnabled() {
+	// KYTY_HTILE_PENDING_CLEAR=1 turns it on for any title, =0 off.
+	static const int env = [] {
+		const char* text = std::getenv("KYTY_HTILE_PENDING_CLEAR");
+		return text == nullptr || *text == '\0' ? -1 : (*text != '0' ? 1 : 0);
+	}();
+	return env >= 0 ? env == 1 : g_config->htile_pending_fills;
+}
+
+void ForceHtilePendingFills() {
+	g_config->htile_pending_fills = true;
+}
+
 void ForceStencilRawReads() {
 	g_config->stencil_raw_reads = true;
 }

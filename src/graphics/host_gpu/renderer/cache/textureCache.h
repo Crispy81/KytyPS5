@@ -109,6 +109,9 @@ public:
 	// size) covers exactly; false when the write is not whole slices of a known HTile range.
 	[[nodiscard]] bool ClearMetaSlices(uint64_t address, uint64_t size);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
+	// Remembers a uniform fill of memory no depth image uses as HTile. A depth target that takes
+	// exactly this range as its HTile in this frame or the next starts cleared.
+	void NoteMetaFill(uint64_t address, uint64_t size, uint32_t value);
 
 	// Returns true when GPU-written image data was queued for write-back: the caller must finish
 	// the GPU work and its priority operations before the range is unmapped.
@@ -335,6 +338,11 @@ private:
 		std::bitset<8192> pending_clears;
 	};
 	std::map<uint64_t, HtileLayout>                   m_htile_layouts;
+	struct MetaFill {
+		uint64_t size = 0;
+		uint64_t tick = 0;
+	};
+	std::map<uint64_t, MetaFill>                      m_meta_fills;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t                                          m_trigger_gc_memory  = 0;
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;

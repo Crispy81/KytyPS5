@@ -160,6 +160,14 @@ static void ApplyTitleDefaults() {
 		// lighting passes: black skin and clothes (2026-12-17).
 		Config::ForceStencilRawReads();
 		Log::WriteToConsoleAndLog("Title defaults: stencil copies read the drawn stencil for " + title_id + "\n");
+		// Characters go through a depth pass that outputs only triangle IDs. It ran whatever pixel
+		// shader an earlier pass left bound; one that discards punched holes into the characters.
+		Config::ForceIdPassEmptyPixelShader();
+		Log::WriteToConsoleAndLog("Title defaults: empty pixel shader in ID passes for " + title_id + "\n");
+		// Its depth targets move every frame and are cleared by a compute fill of their HTile,
+		// usually before the depth image exists; the lost clear kept depth of other surfaces.
+		Config::ForceHtilePendingFills();
+		Log::WriteToConsoleAndLog("Title defaults: early HTile fills clear depth for " + title_id + "\n");
 		// Its decal pixel shaders pick a texture from a table at a raw address by an index read
 		// from vertex data; nothing in the shader bounds it, so resource tracking stopped.
 		Config::ForceUnboundedImageTableRows(4096);

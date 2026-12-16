@@ -2372,6 +2372,20 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 			metadata->second.clear_mask |= layout.pending_clears;
 			layout.pending_clears.reset();
 		}
+		if (const auto fill = m_meta_fills.find(desc.info.metadata.range.address);
+		    fill != m_meta_fills.end() && desc.info.metadata.kind == ImageMetadataKind::Htile) {
+			if (fill->second.size == desc.info.metadata.range.size &&
+			    m_gc_tick - fill->second.tick <= 1) {
+				metadata->second.clear_mask.set();
+				static std::atomic_uint logged = 0;
+				if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+					LOGF("TextureCache: HTile 0x%010" PRIx64 " filled before its depth image %u "
+					     "existed; the depth starts cleared\n",
+					     desc.info.metadata.range.address, static_cast<uint32_t>(id.index));
+				}
+			}
+			m_meta_fills.erase(fill);
+		}
 	}
 	RefreshImage(id);
 	CommitGpuWrite(image);
@@ -3120,6 +3134,20 @@ bool TextureCache::ClearMetaSlices(uint64_t address, uint64_t size) {
 	return true;
 }
 
+void TextureCache::NoteMetaFill(uint64_t address, uint64_t size, uint32_t value) {
+	std::scoped_lock lock {m_lock};
+	// ZMASK, the low four bits of an HTile word, is 0 for a cleared tile.
+	if ((value & 0xfu) != 0 || size == 0) {
+		m_meta_fills.erase(address);
+		return;
+	}
+	if (m_meta_fills.size() >= 1024) {
+		std::erase_if(m_meta_fills,
+		              [&](const auto& entry) { return m_gc_tick - entry.second.tick > 1; });
+	}
+	m_meta_fills[address] = {size, m_gc_tick};
+}
+
 bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
 	std::scoped_lock lock {m_lock};
 	const auto       found = m_surface_metas.find(address);
@@ -3147,6 +3175,8 @@ bool TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	                      m_surface_metas.lower_bound(address + size));
 	m_htile_layouts.erase(m_htile_layouts.lower_bound(address),
 	                      m_htile_layouts.lower_bound(address + size));
+	m_meta_fills.erase(m_meta_fills.lower_bound(address),
+	                   m_meta_fills.lower_bound(address + size));
 	Common::SmallVector<ImageId, 16> deleted_images;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image&) { deleted_images.push_back(id); });
 	for (const auto id: deleted_images) {

@@ -1040,6 +1040,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	const bool  object_primitive_id = context.HasObjectPrimitiveIdOutput();
 	const auto  write_mask          = context.GetRenderTargetMask() & sh.m_cbShaderMask;
 	uint32_t    color_output_mask   = object_primitive_id ? 1u << 7u : 0;
+	bool        shader_colors       = false; // The bound shader writes a bound target.
 	for (uint32_t index = 0; index < RENDER_COLOR_ATTACHMENTS_MAX; index++) {
 		const auto slot = ShaderPixelExportTarget(sh.m_cbShaderMask, index);
 		if (slot >= RENDER_COLOR_ATTACHMENTS_MAX) {
@@ -1047,16 +1048,46 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		}
 		if (sh.target_output_mode[index] != 0 && render_target_mask_slot(write_mask, slot) != 0) {
 			color_output_mask |= 1u << slot;
+			shader_colors |= context.GetRenderTarget(slot).base.addr != 0;
 		}
 	}
 	const auto& db = sh.db_shader_control;
+	// The hardware makes the IDs itself. With no other reason to run a pixel shader, the one in
+	// the registers is left over from an earlier draw; its discards and inputs are not part of
+	// this one.
+	const bool id_only =
+	    object_primitive_id && !shader_colors && !db.shader_kill_enable &&
+	    !db.shader_z_export_enable && !db.shader_mask_export_enable &&
+	    !db.shader_dual_export_enable && !db.shader_stencil_test_export_enable &&
+	    !db.shader_stencil_op_export_enable && !db.shader_execute_on_noop && !sh.AlphaToMask() &&
+	    Config::IdPassEmptyPixelShaderEnabled();
+	if (object_primitive_id) {
+		static std::mutex         id_mutex;
+		static std::set<uint64_t> id_logged;
+		const uint64_t state_key = (uint64_t {context.GetRenderTargetMask()} << 32u) ^
+		                           sh.m_cbShaderMask ^ (uint64_t {db.shader_kill_enable} << 1u) ^
+		                           (uint64_t {id_only} << 2u);
+		std::scoped_lock lock {id_mutex};
+		if (id_logged.size() < 64 && id_logged.insert(state_key).second) {
+			LOGF("IdPass: target_mask=0x%08x shader_mask=0x%08x ps=0x%" PRIx64
+			     " z_behavior=%u kill=%u noop=%u early=%u empty_ps=%u\n",
+			     context.GetRenderTargetMask(), sh.m_cbShaderMask, pixel_regs.ps_regs.data_addr,
+			     static_cast<uint32_t>(db.shader_z_behavior),
+			     static_cast<uint32_t>(db.shader_kill_enable),
+			     static_cast<uint32_t>(db.shader_execute_on_noop),
+			     static_cast<uint32_t>(db.depth_before_shader), static_cast<uint32_t>(id_only));
+		}
+	}
+	if (id_only) {
+		color_output_mask = 1u << 7u;
+	}
 	// Without color outputs, a pixel shader still runs for its depth or coverage side effects.
 	const bool pixel_active =
-	    pixel_regs.ps_regs.data_addr != 0 &&
+	    id_only || (pixel_regs.ps_regs.data_addr != 0 &&
 	    (color_output_mask != 0 || db.shader_kill_enable || db.shader_z_export_enable ||
 	     db.shader_mask_export_enable || db.shader_dual_export_enable ||
 	     db.shader_stencil_test_export_enable || db.shader_stencil_op_export_enable ||
-	     db.shader_execute_on_noop || sh.AlphaToMask());
+	     db.shader_execute_on_noop || sh.AlphaToMask()));
 	state.ps_active = pixel_active;
 	const bool tess_active = user_config.GetPrimType() == Prospero::PrimitiveType::kPatch;
 	std::array<ShaderParams, 3> vertex_params;
@@ -1150,7 +1181,14 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 				        .export_mapping;
 			}
 		}
-		pixel_params      = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info);
+		if (id_only) {
+			static constexpr uint32_t EmptyPixelShader[] = {0xbf810000u}; // s_endpgm
+			pixel_params.code     = EmptyPixelShader;
+			pixel_params.hash     = XXH3_64bits(EmptyPixelShader, sizeof(EmptyPixelShader));
+			pixel_info.ps_early_z = true;
+		} else {
+			pixel_params = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info);
+		}
 		pixel_info.object_primitive_id = object_primitive_id;
 		// Exports skip targets that CB_SHADER_MASK leaves out; log each shader where a hole
 		// below an output target moves its exports.
@@ -1251,7 +1289,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		}
 		const auto& blend = context.GetBlendControl(0);
 		pixel_info.dual_source_blending =
-		    blend.enable && !context.GetRenderTarget(0).info.blend_bypass &&
+		    !id_only && blend.enable && !context.GetRenderTarget(0).info.blend_bypass &&
 		    (BlendFactorIsDualSource(blend.color_srcblend) ||
 		     BlendFactorIsDualSource(blend.color_destblend) ||
 		     (blend.separate_alpha_blend && (BlendFactorIsDualSource(blend.alpha_srcblend) ||
