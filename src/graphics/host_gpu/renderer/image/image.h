@@ -44,6 +44,8 @@ struct ImageBinding {
 	bool             needs_rebind  = false;
 	bool             force_general = false;
 	bool             shader_write  = false;
+	// A freed image the current draw still samples: how often its erase may be put off.
+	uint8_t          keep_replaced = 0;
 };
 
 class Image final {

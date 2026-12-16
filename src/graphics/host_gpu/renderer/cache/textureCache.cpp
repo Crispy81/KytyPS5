@@ -730,10 +730,21 @@ void TextureCache::DeleteImage(ImageId id) {
 	}
 	UnregisterImage(id);
 	if (m_scheduler.Active()) {
-		m_scheduler.DeferOperation([this, id] { m_slot_images.erase(id); });
+		m_scheduler.DeferOperation([this, id] { EraseReplacedImage(id); });
 	} else {
 		m_slot_images.erase(id);
 	}
+}
+
+void TextureCache::EraseReplacedImage(ImageId id) {
+	// Preparing a draw can submit the scheduler after the draw chose to keep this image.
+	auto& keep = m_slot_images[id].binding.keep_replaced;
+	if (keep != 0) {
+		keep--;
+		m_scheduler.DeferOperation([this, id] { EraseReplacedImage(id); });
+		return;
+	}
+	m_slot_images.erase(id);
 }
 
 void TextureCache::FreeImage(ImageId id) {

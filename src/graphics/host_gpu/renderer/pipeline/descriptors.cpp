@@ -1076,12 +1076,33 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 			depth.image_id    = cache.FindImage(depth.desc);
 			BindRenderTarget(depth.image_id);
 			// Depth found again from a color copy frees the image a binding of this draw holds.
+			// The shader reads the depth bytes through a format no depth view provides, so the
+			// two images cannot both own the address, and finding the texture again would free
+			// the depth target. The freed copy holds what the draw should read: keep it until
+			// the draw is recorded.
 			for (auto* stage: stages) {
 				for (const auto& binding: stage->images) {
-					const auto* bound = cache.m_slot_images.try_get(binding.image_id);
-					if (binding.image_id &&
-					    (bound == nullptr || !bound->registered || bound->binding.needs_rebind)) {
-						EXIT("TextureCache: depth target rediscovery replaced a bound image\n");
+					auto* bound = cache.m_slot_images.try_get(binding.image_id);
+					if (!binding.image_id) {
+						continue;
+					}
+					if (bound == nullptr) {
+						EXIT("TextureCache: depth target rediscovery destroyed a bound image\n");
+					}
+					if (bound->registered && !bound->binding.needs_rebind) {
+						continue;
+					}
+					bound->binding.keep_replaced = 8;
+					static std::atomic<uint32_t> logged {0};
+					if (logged.fetch_add(1, std::memory_order_relaxed) < 32u) {
+						LOGF("DepthFeedback: draw samples a copy of its depth target addr=0x%016" PRIx64
+						     " copy=%s %ux%u layers=%u target=%s layers=%u storage=%d\n",
+						     bound->info.data.address,
+						     vk::to_string(bound->info.pixel_format).c_str(),
+						     bound->info.extent.width, bound->info.extent.height,
+						     bound->info.resources.layers,
+						     vk::to_string(depth.desc.info.pixel_format).c_str(),
+						     depth.desc.info.resources.layers, bound->binding.shader_write ? 1 : 0);
 					}
 				}
 			}
