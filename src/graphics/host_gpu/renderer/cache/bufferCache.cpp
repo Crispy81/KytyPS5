@@ -539,7 +539,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			    std::chrono::duration<double, std::milli>(priority_end - wait_end).count();
 
 			LOGF("ReadbackTiming: id=%" PRIu64 " ranges=%zu bytes=%" PRIu64
-			     " wait=%.3fms priority=%.3fms\\n",
+			     " wait=%.3fms priority=%.3fms\n",
 			     timing_id, timing_ranges, timing_bytes, wait_ms, priority_ms);
 		}
 		if (!bar_staging.empty()) {
