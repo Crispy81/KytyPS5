@@ -437,6 +437,15 @@ namespace {
 constexpr uint64_t NumFramesBeforeRemoval = 16;
 // Largest GPU-written tiled image (in texels) that is written back to guest memory on submit.
 constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
+// KYTY_TILED_READBACK_MAX_TEXELS=<n>: write back tiled images up to n texels instead (testing).
+[[nodiscard]] uint64_t TiledReadbackMaxTexels() {
+	static const uint64_t max = [] {
+		const char* text = std::getenv("KYTY_TILED_READBACK_MAX_TEXELS");
+		const auto  value = text == nullptr ? uint64_t {0} : static_cast<uint64_t>(std::strtoull(text, nullptr, 10));
+		return value == 0 ? SmallTiledReadbackTexels : value;
+	}();
+	return max;
+}
 
 [[nodiscard]] bool DecodeColorClear(const TextureCache::ImageDesc& desc, uint8_t code,
                                   vk::ClearColorValue& clear) {
@@ -887,7 +896,7 @@ void TextureCache::TrackImageDownload(ImageId id, Image& image) {
 	const auto& info   = image.info;
 	const auto  texels = static_cast<uint64_t>(info.extent.width) * info.extent.height *
 	                     info.extent.depth * info.resources.layers;
-	if (info.IsTiled() ? m_readback_tiled_images && texels <= SmallTiledReadbackTexels
+	if (info.IsTiled() ? m_readback_tiled_images && texels <= TiledReadbackMaxTexels()
 	                   : m_readback_linear_images) {
 		m_download_images.insert(id);
 	}
@@ -2891,7 +2900,7 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 		return false;
 	}
 	std::vector<uint8_t> before;
-	if ((ImageReadbackLogEnabled() || MergeSmallWriteBacks()) && range.size <= 0x10000) {
+	if ((ImageReadbackLogEnabled() && range.size <= 0x10000) || MergeSmallWriteBacks()) {
 		before.assign(download.mapped, download.mapped + range.size);
 	}
 	download.buffer->Flush(download.offset, range.size);
@@ -2924,7 +2933,7 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	                                    trapped = m_readback_storage_images,
 	                                    before = std::move(before)] {
 		download.buffer->Invalidate(download.offset, range.size);
-		if (!before.empty() && ImageReadbackLogEnabled()) {
+		if (!before.empty() && ImageReadbackLogEnabled() && range.size <= 0x10000) {
 			LogSmallWriteBack(range.address, before.data(), download.mapped, range.size);
 		}
 		std::vector<uint8_t> merged;
