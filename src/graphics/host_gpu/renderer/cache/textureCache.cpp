@@ -3123,7 +3123,7 @@ bool TextureCache::ClearMeta(uint64_t address) {
 	return true;
 }
 
-bool TextureCache::ClearMetaSlices(uint64_t address, uint64_t size) {
+bool TextureCache::ClearMetaSlices(uint64_t address, uint64_t size, bool is_clear) {
 	std::scoped_lock lock {m_lock};
 	if (size == 0) {
 		return false;
@@ -3153,7 +3153,7 @@ bool TextureCache::ClearMetaSlices(uint64_t address, uint64_t size) {
 	auto&      mask = meta != m_surface_metas.end() ? meta->second.clear_mask
 	                                                : layout->second.pending_clears;
 	for (uint64_t slice = first; slice < first + count; slice++) {
-		mask.set(slice);
+		mask.set(slice, is_clear);
 	}
 	return true;
 }

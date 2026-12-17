@@ -107,9 +107,10 @@ public:
 	[[nodiscard]] bool ClaimMetaRange(uint64_t address, uint64_t size);
 	// The live depth image that uses exactly this HTile range, its owner first; null when none does.
 	[[nodiscard]] ImageId HtileDepthImage(uint64_t address, uint64_t size);
-	// Marks cleared the array slices of a depth HTile range that a write of [address, address +
-	// size) covers exactly; false when the write is not whole slices of a known HTile range.
-	[[nodiscard]] bool ClearMetaSlices(uint64_t address, uint64_t size);
+	// Marks cleared (or, with is_clear false, not cleared) the array slices of a depth HTile range
+	// that a write of [address, address + size) covers exactly; false when the write is not whole
+	// slices of a known HTile range.
+	[[nodiscard]] bool ClearMetaSlices(uint64_t address, uint64_t size, bool is_clear = true);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
 	// Remembers a uniform fill of memory no depth image uses as HTile. A depth target that takes
 	// exactly this range as its HTile in this frame or the next starts cleared.

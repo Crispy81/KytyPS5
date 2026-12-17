@@ -227,6 +227,17 @@ static void ApplyTitleDefaults() {
 #endif
 		Log::WriteToConsoleAndLog("Title defaults: selects on the pre-WQM lane mask read live lanes for " + title_id + "\n");
 	}
+	// The Last of Us Part II writes a downsampled depth from compute, then marks its HTile expanded
+	// with a fill shader whose value the fill recognizer cannot read; taken for a clear, it emptied
+	// the depth the sun glow is tested against and the sun shone through roofs (tlou2_5, 2026-12-17).
+	if (title_id == "PPSA15508" && std::getenv("KYTY_HTILE_FILL_VALUE_SGPR") == nullptr) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		_putenv_s("KYTY_HTILE_FILL_VALUE_SGPR", "fb68de356391dd7a:4");
+#else
+		setenv("KYTY_HTILE_FILL_VALUE_SGPR", "fb68de356391dd7a:4", 0);
+#endif
+		Log::WriteToConsoleAndLog("Title defaults: HTile fills read their value from s4 for " + title_id + "\n");
+	}
 }
 
 static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& param_json,

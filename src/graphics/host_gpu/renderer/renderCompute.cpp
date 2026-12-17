@@ -2,6 +2,8 @@
 #include <bit>
 #include <string>
 #include <cstdlib>
+#include <optional>
+#include <utility>
 #include "graphics/host_gpu/renderer/guestSync.h"
 #include "common/hostProfile.h"
 #include "common/assert.h"
@@ -63,8 +65,37 @@ static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::Descriptor
 	return true;
 }
 
+// KYTY_HTILE_FILL_VALUE_SGPR=<hex hash>:<sgpr>: the fill shader with that hash stores the user
+// SGPR's value (TLOU Part II's HTile fill stores s4 and s5, two words a thread, a shape the fill
+// recognizer does not read). Its value tells an HTile clear (ZMASK 0) from a fill that marks
+// depth written by compute as expanded, which must not clear it.
+static std::optional<std::pair<uint32_t, uint32_t>> KnownHtileFillValue(uint64_t hash, const uint32_t* user_sgpr) {
+	static const auto rule = [] {
+		std::pair<uint64_t, uint32_t> parsed {0, UINT32_MAX};
+		const char*                   text = std::getenv("KYTY_HTILE_FILL_VALUE_SGPR");
+		if (text == nullptr || *text == '\0') {
+			return parsed;
+		}
+		char*      end   = nullptr;
+		const auto value = std::strtoull(text, &end, 16);
+		if (end != nullptr && *end == ':') {
+			const auto reg = std::strtoul(end + 1, nullptr, 10);
+			if (reg < 31) {
+				parsed = {value, static_cast<uint32_t>(reg)};
+			}
+		}
+		return parsed;
+	}();
+	if (user_sgpr == nullptr || rule.second == UINT32_MAX || hash != rule.first) {
+		return std::nullopt;
+	}
+	// The value and the next SGPR's, which holds the second word of each pair.
+	return std::pair {user_sgpr[rule.second], user_sgpr[rule.second + 1]};
+}
+
 bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
-                                                const CommandBuffer&          buffer) {
+                                                const CommandBuffer&          buffer,
+                                                const uint32_t*               user_sgpr) {
 	const auto& program   = input.stage.module->info;
 	const auto& resources = *input.stage.resources;
 	if (resources.buffers.size() != program.info.buffers.size()) {
@@ -93,6 +124,29 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 				// queue that is then never reset hangs the GPU, a larger buffer is never filled).
 				const auto base      = descriptor.Base48();
 				const auto meta_size = descriptor.GetSize();
+				const auto value = KnownHtileFillValue(program.shader_hash, user_sgpr);
+				if (value && (value->first & 0xfu) == 0) {
+					static std::atomic_uint clears_logged = 0;
+					if (clears_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+						LOGF("HTile fill clears: addr=0x%016" PRIx64 " size=0x%" PRIx64 " value=0x%08x/0x%08x\n",
+						     base, static_cast<uint64_t>(meta_size), value->first, value->second);
+					}
+				}
+				if (value && (value->first & 0xfu) != 0 && !resource.read) {
+					// ZMASK is not 0: the tiles are expanded, the depth plane holds the values (TLOU
+					// Part II writes a downsampled depth from compute, then marks its HTile so).
+					// Drop any clear still pending for these slices; the dispatch runs as written.
+					const bool slices = cache.ClearMetaSlices(base, meta_size, false);
+					cache.NoteMetaFill(base, meta_size, value->first);
+					static std::atomic_uint logged = 0;
+					if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+						LOGF("HTile fill keeps depth: shader=0x%016" PRIx64 " addr=0x%016" PRIx64
+						     " size=0x%" PRIx64 " value=0x%08x/0x%08x slices=%d\n",
+						     program.shader_hash, base, static_cast<uint64_t>(meta_size), value->first,
+						     value->second, static_cast<int>(slices));
+					}
+					continue;
+				}
 				if (cache.ClaimMetaRange(base, meta_size) && cache.ClearMeta(base)) {
 					m_context.GetCommandScheduler().TraceGpuWork("meta-clear", program.shader_hash, 0,
 					                                             base, meta_size, 0);
@@ -792,7 +846,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	const auto& program   = input_info.stage.module->info;
 	const auto& resources = *input_info.stage.resources;
 	if (resources.specialization_reads.empty() &&
-	    (TryConsumeComputeMetaClear(input_info, buffer) ||
+	    (TryConsumeComputeMetaClear(input_info, buffer, cs_regs.cs_user_sgpr.value) ||
 	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
 	                           thread_group_z, mode))) {
 		ResetBindings();
