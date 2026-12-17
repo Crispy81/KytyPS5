@@ -152,7 +152,9 @@ static void ApplyTitleDefaults() {
 	// dispatch arguments (sceKernelMtypeprotect) after the GPU caches started watching it. The
 	// host protection change dropped their write watches, so the CPU's later writes of the group
 	// counts never reached the GPU copy: stale counts, a runaway dispatch, device lost.
-	if (title_id == "PPSA03396") {
+	// The Last of Us Part II Remastered (PPSA15508) runs on the same engine, so it starts with
+	// the same set (2026-12-17); split it if a fix turns out to hurt Part II.
+	if (title_id == "PPSA03396" || title_id == "PPSA15508") {
 		Config::ForceRewatchAfterMprotect();
 		Log::WriteToConsoleAndLog("Title defaults: page watches restored after mprotect for " + title_id + "\n");
 		// It updates material constants and object tables with a compute shader that copies up to
