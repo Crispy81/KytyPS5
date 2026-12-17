@@ -106,7 +106,7 @@ struct ConfigOptions {
 	bool                   stencil_raw_reads           = false;
 	bool                   id_pass_empty_pixel_shader  = false;
 	bool                   htile_pending_fills         = false;
-	bool                   htile_expanded_reads        = false;
+	bool                   htile_clear_writes          = false;
 	uint32_t               unbounded_image_table_rows  = 0;
 	bool                   branch_phi_descriptors      = false;
 	bool                   invariant_vertex_position   = false;
@@ -222,9 +222,10 @@ void ForceIdPassEmptyPixelShader();
 // A fill of an HTile range before its depth image exists still clears that depth image.
 bool HtilePendingFillsEnabled();
 void ForceHtilePendingFills();
-// A compute shader that reads the HTile of a live depth image gets "any depth" for every tile.
-bool HtileExpandedReadsEnabled();
-void ForceHtileExpandedReads();
+// A compute clear of a live HTile range still runs after it clears the depth image, so the
+// guest HTile holds the cleared words for shaders that read it.
+bool HtileClearWritesEnabled();
+void ForceHtileClearWrites();
 // Per-title defaults: rows given to a shader's image table whose key nothing bounds (0 = off).
 uint32_t UnboundedImageTableRows();
 void     ForceUnboundedImageTableRows(uint32_t rows);

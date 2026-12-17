@@ -181,11 +181,12 @@ static void ApplyTitleDefaults() {
 		Config::ForceHtilePendingFills();
 		Log::WriteToConsoleAndLog("Title defaults: early HTile fills clear depth for " + title_id + "\n");
 		// Its volumetric fog reads each tile's farthest depth from the HTile of the main depth
-		// target, to skip fog cells behind it. Nothing writes that HTile here, so stale words
-		// left most cells unwritten, and the fog drew the leftover memory: flashing colored
-		// blocks over the picture (2026-12-17).
-		Config::ForceHtileExpandedReads();
-		Log::WriteToConsoleAndLog("Title defaults: HTile reads see expanded tiles for " + title_id + "\n");
+		// target, to skip fog cells behind it. Its HTile clear was consumed without writing, so
+		// stale words left most cells unwritten, and the fog drew the leftover memory: flashing
+		// colored blocks over the picture. Words of "any depth" instead made the fog skip nearly
+		// every cell (2026-12-17). Running the clear gives the fog the game's own clear words.
+		Config::ForceHtileClearWrites();
+		Log::WriteToConsoleAndLog("Title defaults: HTile clears also write the HTile for " + title_id + "\n");
 		// Its decal pixel shaders pick a texture from a table at a raw address by an index read
 		// from vertex data; nothing in the shader bounds it, so resource tracking stopped.
 		Config::ForceUnboundedImageTableRows(4096);

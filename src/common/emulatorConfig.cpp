@@ -310,17 +310,17 @@ void ForceHtilePendingFills() {
 	g_config->htile_pending_fills = true;
 }
 
-bool HtileExpandedReadsEnabled() {
-	// KYTY_HTILE_EXPANDED_READS=1 turns it on for any title, =0 off.
+bool HtileClearWritesEnabled() {
+	// KYTY_HTILE_CLEAR_WRITES=1 turns it on for any title, =0 off.
 	static const int env = [] {
-		const char* text = std::getenv("KYTY_HTILE_EXPANDED_READS");
+		const char* text = std::getenv("KYTY_HTILE_CLEAR_WRITES");
 		return text == nullptr || *text == '\0' ? -1 : (*text != '0' ? 1 : 0);
 	}();
-	return env >= 0 ? env == 1 : g_config->htile_expanded_reads;
+	return env >= 0 ? env == 1 : g_config->htile_clear_writes;
 }
 
-void ForceHtileExpandedReads() {
-	g_config->htile_expanded_reads = true;
+void ForceHtileClearWrites() {
+	g_config->htile_clear_writes = true;
 }
 
 void ForceStencilRawReads() {

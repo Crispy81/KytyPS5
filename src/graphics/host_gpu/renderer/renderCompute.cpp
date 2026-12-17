@@ -94,6 +94,17 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 				if (cache.ClaimMetaRange(base, meta_size) && cache.ClearMeta(base)) {
 					m_context.GetCommandScheduler().TraceGpuWork("meta-clear", program.shader_hash, 0,
 					                                             base, meta_size, 0);
+					// The host depth image keeps no HTile, so the guest range keeps old words
+					// unless the clear runs too; some games read them back from compute.
+					if (Config::HtileClearWritesEnabled()) {
+						static std::atomic_uint logged = 0;
+						if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+							LOGF("HTile clear also writes: shader=0x%016" PRIx64 " addr=0x%016" PRIx64
+							     " size=0x%" PRIx64 "\n",
+							     program.shader_hash, base, static_cast<uint64_t>(meta_size));
+						}
+						continue;
+					}
 					return true;
 				}
 				// Requiem clears single slices of its shadow atlas by writing their part of
@@ -247,32 +258,6 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		     descriptor.Base48(), size, packed_clear);
 	}
 	return true;
-}
-
-// The host depth image keeps no HTile, so its guest range holds old bytes. Before a compute shader
-// reads the HTile of a live depth image, fill it with the word of an expanded tile, which hardware
-// also writes when it decompresses depth: every tile may hold any depth, always a valid bound.
-static void ExpandHtileReads(RenderContext& context, const ShaderStageRuntime& stage) {
-	if (!Config::HtileExpandedReadsEnabled()) return;
-	const auto& buffers = stage.module->info.info.buffers;
-	for (size_t i = 0; i < buffers.size(); ++i) {
-		if (buffers[i].written) continue;
-		const auto descriptor =
-		    DecodeNativeDescriptor<ShaderBufferResource>(stage.resources->buffers[i]);
-		const auto base = descriptor.Base48();
-		const auto size = descriptor.GetSize();
-		const auto word = context.GetTextureCache().ExpandedHtileWord(base, size);
-		if (word == 0) continue;
-		context.GetTextureCache().InvalidateMemoryFromGPU(base, size);
-		auto [buffer, offset] = context.GetBufferCache().ObtainBuffer(base, size, true, true);
-		buffer->Fill(offset, size, word);
-		static std::atomic<uint32_t> logged {0};
-		if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
-			LOGF("HTile read: shader=0x%016" PRIx64 " addr=0x%016" PRIx64 " size=0x%" PRIx64
-			     " sees expanded tiles 0x%08" PRIx32 "\n",
-			     stage.module->info.shader_hash, base, static_cast<uint64_t>(size), word);
-		}
-	}
 }
 
 // Global loads read pages without a buffer as zero. Cache the 32 KiB after each base the shader
@@ -707,7 +692,6 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		          bindings.shader_data.begin() + program.bindings.dispatch_thread_dword);
 	}
 	PreparedBindings* descriptor_stage = &bindings;
-	ExpandHtileReads(m_context, input_info.stage);
 	CacheDmaBases(m_context, input_info.stage);
 	FindBuffers(std::span {&descriptor_stage, 1u});
 	if (program.info.uses_dma) {
@@ -890,7 +874,6 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
 	PreparedBindings* descriptor_stage = &bindings;
-	ExpandHtileReads(m_context, input_info.stage);
 	CacheDmaBases(m_context, input_info.stage);
 	FindBuffers(std::span {&descriptor_stage, 1u});
 	const auto& program = input_info.stage.module->info;
