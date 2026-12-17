@@ -1688,7 +1688,13 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		const char* text = std::getenv("KYTY_RAW_IMAGE_SYNC");
 		return text == nullptr || *text != '0';
 	}();
-	constexpr uint64_t RAW_IMAGE_READ_MIN = 0x10000;
+	// KYTY_RAW_IMAGE_READ_MIN=<bytes>: smallest raw read synchronized (PPSA15508 reads small
+	// tile-summary images such as 80x45 R16G16 through buffers).
+	static const uint64_t RAW_IMAGE_READ_MIN = [] {
+		const char* text = std::getenv("KYTY_RAW_IMAGE_READ_MIN");
+		return text == nullptr || *text == '\0' ? uint64_t {0x10000}
+		                                       : static_cast<uint64_t>(std::strtoull(text, nullptr, 0));
+	}();
 	const bool         raw = !is_texel_buffer && raw_image_sync && size >= RAW_IMAGE_READ_MIN &&
 	                 // GPU writes to the buffer range are newer than the image beneath it.
 	                 !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
@@ -1708,7 +1714,9 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		const bool synchronized = SynchronizeBufferFromImage(buffer, vaddr, size, raw);
 		if (synchronized) {
 			static std::atomic<uint32_t> reported {0};
-			if (reported.fetch_add(1, std::memory_order_relaxed) < 32) {
+			static std::atomic<uint32_t> reported_small {0};
+			if (reported.fetch_add(1, std::memory_order_relaxed) < 32 ||
+			    (size < 0x10000 && reported_small.fetch_add(1, std::memory_order_relaxed) < 64)) {
 				LOGF("Image-buffer synchronization: addr=0x%016" PRIx64
 				     " size=0x%" PRIx64 " raw=%d\n", vaddr, size, raw ? 1 : 0);
 			}
