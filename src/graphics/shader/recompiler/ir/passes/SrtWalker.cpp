@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -75,6 +76,41 @@ bool IsDescriptorHandle(ValueOpcode opcode) {
 bool IsRuntimeSelect(ValueOpcode op) {
 	return op == ValueOpcode::SelectU1 || op == ValueOpcode::SelectU32 ||
 	       op == ValueOpcode::SelectF32;
+}
+
+static bool DependsOnWqm(Value value, uint32_t depth) {
+	const auto* inst = value.Resolve().TryInstruction();
+	if (inst == nullptr) return false;
+	if (inst->GetOpcode() == ValueOpcode::WqmU64) return true;
+	if (depth == 0) return false;
+	for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
+		if (DependsOnWqm(inst->Arg(arg), depth - 1)) return true;
+	}
+	return false;
+}
+
+// Whether a select on condition reads its true operand under the EXEC mask mask. That holds for
+// the mask itself. With KYTY_WQM_LANE_SELECTS=1 it also holds for a mask that S_WQM widened from
+// condition (condition OR a WQM lane bit): the lanes WQM adds are helpers of the live lanes in
+// their quads, and a V_READFIRSTLANE of a value computed under condition means the live lanes'
+// value. The Last of Us Part II builds a sampler's minimum LOD that way (2026-12-17).
+static bool SelectsActiveLanes(Value condition, Value mask) {
+	condition = condition.Resolve();
+	mask      = mask.Resolve();
+	if (condition == mask) return true;
+	static const bool wqm_selects = [] {
+		const char* text = std::getenv("KYTY_WQM_LANE_SELECTS");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	if (!wqm_selects) return false;
+	const auto* widened = mask.TryInstruction();
+	if (widened == nullptr || widened->GetOpcode() != ValueOpcode::LogicalOr || widened->NumArgs() != 2)
+		return false;
+	for (size_t side = 0; side < 2; ++side) {
+		if (widened->Arg(side).Resolve() == condition && DependsOnWqm(widened->Arg(1 - side), 8))
+			return true;
+	}
+	return false;
 }
 
 bool IsRuntimeUniformOp(ValueOpcode op) {
@@ -250,7 +286,7 @@ private:
 		}
 		if (!require_uniform) return finish(ValidateArguments(*inst, false));
 		if (!m_active_mask.IsEmpty() && IsRuntimeSelect(op) && inst->NumArgs() == 3 &&
-		    inst->Arg(0).Resolve() == m_active_mask) {
+		    SelectsActiveLanes(inst->Arg(0), m_active_mask)) {
 			// Empty EXEC reads lane zero, so ignored operands still require integer types.
 			if (m_type != RuntimeValueType::Any && !Validate(inst->Arg(2), false)) {
 				return finish(false);
@@ -544,7 +580,7 @@ WalkerCompiler::Ref WalkerCompiler::Evaluate(Value value, uint32_t context) {
 	const auto* inst = value.TryInstruction();
 	if (inst == nullptr) return {};
 	const auto op = inst->GetOpcode();
-	if (context != 0 && IsRuntimeSelect(op) && inst->NumArgs() == 3 && inst->Arg(0).Resolve() == mask) {
+	if (context != 0 && IsRuntimeSelect(op) && inst->NumArgs() == 3 && SelectsActiveLanes(inst->Arg(0), mask)) {
 		return {Evaluate(inst->Arg(1), context).operand, true};
 	}
 	switch (op) {

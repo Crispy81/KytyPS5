@@ -216,6 +216,17 @@ static void ApplyTitleDefaults() {
 		Log::WriteToConsoleAndLog("Title defaults: branch-selected descriptor words for " + title_id + "\n");
 		Log::WriteToConsoleAndLog("Title defaults: unbounded image tables get 4096 heap rows for " + title_id + "\n");
 	}
+	// The Last of Us Part II sets a sampler's minimum LOD from a value its pixel shader computes
+	// under the live lanes' EXEC mask and reads with V_READFIRSTLANE after S_WQM widened the mask;
+	// resource tracking could not evaluate the sampler and stopped (tlou2_2, 2026-12-17).
+	if (title_id == "PPSA15508" && std::getenv("KYTY_WQM_LANE_SELECTS") == nullptr) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		_putenv_s("KYTY_WQM_LANE_SELECTS", "1");
+#else
+		setenv("KYTY_WQM_LANE_SELECTS", "1", 0);
+#endif
+		Log::WriteToConsoleAndLog("Title defaults: selects on the pre-WQM lane mask read live lanes for " + title_id + "\n");
+	}
 }
 
 static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& param_json,
