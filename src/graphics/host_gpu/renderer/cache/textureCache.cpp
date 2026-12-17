@@ -3067,6 +3067,26 @@ bool TextureCache::ClaimMetaRange(uint64_t address, uint64_t size) {
 	return false;
 }
 
+uint32_t TextureCache::ExpandedHtileWord(uint64_t address, uint64_t size) {
+	std::scoped_lock lock {m_lock};
+	const auto       found = m_surface_metas.find(address);
+	if (found == m_surface_metas.end() || size == 0) {
+		return 0;
+	}
+	for (auto it = found->second.users.rbegin(); it != found->second.users.rend(); ++it) {
+		const auto* image = m_slot_images.try_get(*it);
+		if (image != nullptr && image->registered &&
+		    image->info.metadata.kind == ImageMetadataKind::Htile &&
+		    image->info.metadata.range.address == address &&
+		    image->info.metadata.range.size == size) {
+			// Depth only: ZMASK 15, MINZ 0, MAXZ 0x3fff. With stencil: ZMASK 15, stencil state
+			// unknown, the widest ZDELTA below ZBASE 0x3fff.
+			return image->info.HasSeparateStencil() ? 0xfffff3ffu : 0xfffc000fu;
+		}
+	}
+	return 0;
+}
+
 void TextureCache::ReleaseMeta(ImageId id, uint64_t address) {
 	const auto found = m_surface_metas.find(address);
 	if (found == m_surface_metas.end()) {
