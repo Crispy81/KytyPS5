@@ -9,6 +9,7 @@
 #include "kernel/pthread.h"
 #include "libs/errno.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
@@ -45,6 +46,17 @@ uint64_t ReadReferenceClock() {
 	if (!ScaleReferenceClock(host_ticks, host_frequency, value)) {
 		EXIT("cannot scale host clock, ticks=0x%016" PRIx64 " frequency=%" PRIu64 "\n", host_ticks,
 		     host_frequency);
+	}
+	// KYTY_GPU_CLOCK_SCALE=<f>: GPU-written timestamps advance f times as fast as real time from the
+	// first one read (testing: a game that times its GPU work sees the emulator's speed).
+	static const double scale = [] {
+		const char* text = std::getenv("KYTY_GPU_CLOCK_SCALE");
+		const double f    = text == nullptr ? 1.0 : std::strtod(text, nullptr);
+		return f > 0.0 && f < 1.0 ? f : 1.0;
+	}();
+	if (scale != 1.0) {
+		static const uint64_t origin = value;
+		value = origin + static_cast<uint64_t>(static_cast<double>(value - origin) * scale);
 	}
 	return value;
 }

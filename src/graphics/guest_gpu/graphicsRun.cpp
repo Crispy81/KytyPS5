@@ -1165,7 +1165,16 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 			write_label(&value, sizeof(value));
 			break;
 		}
-		case 3: data = Sync::ReadReferenceClock(); [[fallthrough]];
+		case 3: {
+			data = Sync::ReadReferenceClock();
+			static std::atomic<uint32_t> timestamp_log_count {0};
+			if (timestamp_log_count.fetch_add(1) < 64) {
+				LOGF("\t release_mem reference clock: dst=0x%016" PRIx64 " value=0x%016" PRIx64 "\n",
+				     reinterpret_cast<uint64_t>(address), data);
+			}
+			write_label(&data, sizeof(data));
+			break;
+		}
 		case 2: write_label(&data, sizeof(data)); break;
 		case 5: {
 			GetScheduler().Finish();
