@@ -337,7 +337,8 @@ void RenderExecutor::BuildHtileFromDepth(CommandBuffer& buffer, const ShaderStag
 		image.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead, std::nullopt,
 		              command);
 		constexpr auto memory = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
-		const vk::MemoryBarrier before {memory, vk::AccessFlagBits::eShaderWrite};
+		const vk::MemoryBarrier before {.srcAccessMask = memory,
+		                                .dstAccessMask = vk::AccessFlagBits::eShaderWrite};
 		command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 		                        vk::PipelineStageFlagBits::eComputeShader, {}, 1, &before, 0,
 		                        nullptr, 0, nullptr);
@@ -360,7 +361,8 @@ void RenderExecutor::BuildHtileFromDepth(CommandBuffer& buffer, const ShaderStag
 		                      sizeof(parameters), parameters.data());
 		command.dispatch((info.extent.width + 63u) / 64u, (info.extent.height + 63u) / 64u,
 		                 layers);
-		const vk::MemoryBarrier after {vk::AccessFlagBits::eShaderWrite, memory};
+		const vk::MemoryBarrier after {.srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+		                               .dstAccessMask = memory};
 		command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
 		                        vk::PipelineStageFlagBits::eAllCommands, {}, 1, &after, 0,
 		                        nullptr, 0, nullptr);
