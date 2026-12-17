@@ -2827,6 +2827,45 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 	return true;
 }
 
+static bool ImageReadbackLogEnabled();
+// With KYTY_IMAGE_READBACK_LOG=1, small write-backs (up to 64 KB) log their first 8 bytes when
+// they change, and whether the write-back overwrote bytes the guest changed after the snapshot.
+static void LogSmallWriteBack(uint64_t address, const uint8_t* before, const uint8_t* data,
+                              uint64_t size) {
+	static std::mutex                                mutex;
+	static std::unordered_map<uint64_t, uint64_t>    last;
+	static uint32_t                                  value_lines = 0, clobber_lines = 0;
+	std::vector<uint8_t> current(size);
+	if (!LibKernel::Memory::TryReadBacking(address, current.data(), size)) {
+		return;
+	}
+	uint64_t clobbered = 0, first = size;
+	for (uint64_t i = 0; i < size; i++) {
+		if (current[i] != before[i] && data[i] != current[i]) {
+			clobbered++;
+			first = std::min(first, i);
+		}
+	}
+	uint64_t head = 0;
+	std::memcpy(&head, data, std::min<uint64_t>(size, sizeof(head)));
+	std::scoped_lock lock {mutex};
+	if (auto [it, inserted] = last.try_emplace(address, head); (inserted || it->second != head) &&
+	                                                          value_lines < 400) {
+		it->second = head;
+		value_lines++;
+		float f[2] {};
+		std::memcpy(f, &head, sizeof(f));
+		LOGF("ImageWriteBack: value addr=0x%" PRIx64 " head=%016" PRIx64 " f=%g,%g\n", address, head,
+		     static_cast<double>(f[0]), static_cast<double>(f[1]));
+	}
+	if (clobbered != 0 && clobber_lines < 200) {
+		clobber_lines++;
+		LOGF("ImageWriteBack: overwrote %" PRIu64 " guest-changed bytes addr=0x%" PRIx64
+		     " size=0x%" PRIx64 " first=+0x%" PRIx64 "\n",
+		     clobbered, address, size, first);
+	}
+}
+
 bool TextureCache::DownloadImageMemory(ImageId id) {
 	auto& image = m_slot_images[id];
 	if (image.depth_id) {
@@ -2840,6 +2879,10 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	                    .MapDownload(range.size, std::max<uint64_t>(image.info.bytes_per_block, 4));
 	if (!LibKernel::Memory::TryReadBacking(range.address, download.mapped, range.size)) {
 		return false;
+	}
+	std::vector<uint8_t> before;
+	if (ImageReadbackLogEnabled() && range.size <= 0x10000) {
+		before.assign(download.mapped, download.mapped + range.size);
 	}
 	download.buffer->Flush(download.offset, range.size);
 
@@ -2868,8 +2911,12 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 		m_page_manager.UpdatePageWatchers<true, true>(range.address, range.size);
 	}
 	m_scheduler.DeferPriorityOperation([this, download = std::move(download), range,
-	                                    trapped = m_readback_storage_images] {
+	                                    trapped = m_readback_storage_images,
+	                                    before = std::move(before)] {
 		download.buffer->Invalidate(download.offset, range.size);
+		if (!before.empty()) {
+			LogSmallWriteBack(range.address, before.data(), download.mapped, range.size);
+		}
 		LibKernel::Memory::WriteBacking(range.address, download.mapped, range.size);
 		if (trapped) {
 			m_page_manager.UpdatePageWatchers<false, true>(range.address, range.size);
