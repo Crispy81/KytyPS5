@@ -2828,6 +2828,16 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 }
 
 static bool ImageReadbackLogEnabled();
+// KYTY_MERGE_SMALL_WRITEBACKS=1: a write-back of up to 64 KB writes only the bytes the GPU changed
+// since its snapshot, so bytes the guest wrote meanwhile on the same pages are kept (PPSA15508: the
+// whole-range write-back of an 80x45 tiled image overwrote ~140 guest bytes each frame).
+static bool MergeSmallWriteBacks() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_MERGE_SMALL_WRITEBACKS");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
 // With KYTY_IMAGE_READBACK_LOG=1, small write-backs (up to 64 KB) log their first 8 bytes when
 // they change, and whether the write-back overwrote bytes the guest changed after the snapshot.
 static void LogSmallWriteBack(uint64_t address, const uint8_t* before, const uint8_t* data,
@@ -2881,7 +2891,7 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 		return false;
 	}
 	std::vector<uint8_t> before;
-	if (ImageReadbackLogEnabled() && range.size <= 0x10000) {
+	if ((ImageReadbackLogEnabled() || MergeSmallWriteBacks()) && range.size <= 0x10000) {
 		before.assign(download.mapped, download.mapped + range.size);
 	}
 	download.buffer->Flush(download.offset, range.size);
@@ -2914,10 +2924,24 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	                                    trapped = m_readback_storage_images,
 	                                    before = std::move(before)] {
 		download.buffer->Invalidate(download.offset, range.size);
-		if (!before.empty()) {
+		if (!before.empty() && ImageReadbackLogEnabled()) {
 			LogSmallWriteBack(range.address, before.data(), download.mapped, range.size);
 		}
-		LibKernel::Memory::WriteBacking(range.address, download.mapped, range.size);
+		std::vector<uint8_t> merged;
+		if (!before.empty() && MergeSmallWriteBacks()) {
+			merged.resize(range.size);
+			if (LibKernel::Memory::TryReadBacking(range.address, merged.data(), range.size)) {
+				for (uint64_t i = 0; i < range.size; i++) {
+					if (download.mapped[i] != before[i]) {
+						merged[i] = download.mapped[i];
+					}
+				}
+			} else {
+				merged.clear();
+			}
+		}
+		LibKernel::Memory::WriteBacking(range.address, merged.empty() ? download.mapped : merged.data(),
+		                                range.size);
 		if (trapped) {
 			m_page_manager.UpdatePageWatchers<false, true>(range.address, range.size);
 			// Priority operations run in queue order, so this write-back is the oldest.

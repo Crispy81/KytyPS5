@@ -238,6 +238,16 @@ static void ApplyTitleDefaults() {
 #endif
 		Log::WriteToConsoleAndLog("Title defaults: HTile fills read their value from s4 for " + title_id + "\n");
 	}
+	// tlou2_10: with tiled readback the forest sun lighting showed for a second, then the write-back
+	// of an 80x45 image's whole 64 KB range kept overwriting ~140 bytes the game had just written.
+	if (title_id == "PPSA15508" && std::getenv("KYTY_MERGE_SMALL_WRITEBACKS") == nullptr) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		_putenv_s("KYTY_MERGE_SMALL_WRITEBACKS", "1");
+#else
+		setenv("KYTY_MERGE_SMALL_WRITEBACKS", "1", 0);
+#endif
+		Log::WriteToConsoleAndLog("Title defaults: small image write-backs keep guest-written bytes for " + title_id + "\n");
+	}
 }
 
 static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& param_json,
