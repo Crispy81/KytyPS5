@@ -107,6 +107,7 @@ struct ConfigOptions {
 	bool                   id_pass_empty_pixel_shader  = false;
 	bool                   htile_pending_fills         = false;
 	bool                   htile_clear_writes          = false;
+	bool                   htile_from_depth            = false;
 	uint32_t               unbounded_image_table_rows  = 0;
 	bool                   branch_phi_descriptors      = false;
 	bool                   invariant_vertex_position   = false;
@@ -226,6 +227,10 @@ void ForceHtilePendingFills();
 // guest HTile holds the cleared words for shaders that read it.
 bool HtileClearWritesEnabled();
 void ForceHtileClearWrites();
+// Before a compute shader reads the HTile of a live depth image, the HTile is built from the
+// depth image: each tile's nearest and farthest depth.
+bool HtileFromDepthEnabled();
+void ForceHtileFromDepth();
 // Per-title defaults: rows given to a shader's image table whose key nothing bounds (0 = off).
 uint32_t UnboundedImageTableRows();
 void     ForceUnboundedImageTableRows(uint32_t rows);

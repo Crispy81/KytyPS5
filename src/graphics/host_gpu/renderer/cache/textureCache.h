@@ -105,6 +105,8 @@ public:
 	[[nodiscard]] uint64_t MetaRangeSize(uint64_t address);
 	// Whether a live depth image uses exactly this HTile range; that image becomes its owner.
 	[[nodiscard]] bool ClaimMetaRange(uint64_t address, uint64_t size);
+	// The live depth image that uses exactly this HTile range, its owner first; null when none does.
+	[[nodiscard]] ImageId HtileDepthImage(uint64_t address, uint64_t size);
 	// Marks cleared the array slices of a depth HTile range that a write of [address, address +
 	// size) covers exactly; false when the write is not whole slices of a known HTile range.
 	[[nodiscard]] bool ClearMetaSlices(uint64_t address, uint64_t size);

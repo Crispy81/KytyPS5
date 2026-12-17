@@ -3067,6 +3067,30 @@ bool TextureCache::ClaimMetaRange(uint64_t address, uint64_t size) {
 	return false;
 }
 
+ImageId TextureCache::HtileDepthImage(uint64_t address, uint64_t size) {
+	std::scoped_lock lock {m_lock};
+	const auto       found = m_surface_metas.find(address);
+	if (found == m_surface_metas.end() || size == 0) {
+		return {};
+	}
+	const auto matches = [&](ImageId id) {
+		const auto* image = m_slot_images.try_get(id);
+		return image != nullptr && image->registered && image->info.IsDepth() &&
+		       image->info.metadata.kind == ImageMetadataKind::Htile &&
+		       image->info.metadata.range.address == address &&
+		       image->info.metadata.range.size == size;
+	};
+	if (found->second.owner && matches(found->second.owner)) {
+		return found->second.owner;
+	}
+	for (auto it = found->second.users.rbegin(); it != found->second.users.rend(); ++it) {
+		if (matches(*it)) {
+			return *it;
+		}
+	}
+	return {};
+}
+
 void TextureCache::ReleaseMeta(ImageId id, uint64_t address) {
 	const auto found = m_surface_metas.find(address);
 	if (found == m_surface_metas.end()) {

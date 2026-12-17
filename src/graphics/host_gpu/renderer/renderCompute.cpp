@@ -17,6 +17,8 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
+#include "graphics/guest_gpu/tile.h"
+#include "gpu_blit_shaders/gpu_htile_from_depth_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
@@ -258,6 +260,119 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		     descriptor.Base48(), size, packed_clear);
 	}
 	return true;
+}
+
+// The host depth image keeps no HTile, and nothing updates its guest range as depth is drawn.
+// Before a compute shader reads the HTile of a live depth image, build it from the depth image:
+// each 8x8 tile's nearest and farthest depth, with every tile expanded.
+void RenderExecutor::BuildHtileFromDepth(CommandBuffer& buffer, const ShaderStageRuntime& stage) {
+	if (!Config::HtileFromDepthEnabled()) return;
+	auto&       cache   = m_context.GetTextureCache();
+	const auto& buffers = stage.module->info.info.buffers;
+	for (size_t i = 0; i < buffers.size(); ++i) {
+		if (buffers[i].written) continue;
+		const auto descriptor =
+		    DecodeNativeDescriptor<ShaderBufferResource>(stage.resources->buffers[i]);
+		const uint64_t base = descriptor.Base48();
+		const uint64_t size = descriptor.GetSize();
+		const auto     id   = cache.HtileDepthImage(base, size);
+		if (!id) continue;
+		auto&          image  = cache.GetImage(id);
+		const auto&    info   = image.info;
+		const uint32_t layers = info.resources.layers;
+		uint32_t       slice  = 0;
+		auto&          graphics = m_context.GetGraphics();
+		const bool     sampled  = static_cast<bool>(
+		    graphics.GetFormatProperties(info.pixel_format).optimalTilingFeatures &
+		    vk::FormatFeatureFlagBits::eSampledImage);
+		if (!sampled || info.samples != 1 || layers == 0 ||
+		    !TileGetHtileSliceSize(info.extent.width, info.extent.height, slice) ||
+		    static_cast<uint64_t>(slice) * layers != size) {
+			continue;
+		}
+		ImageViewInfo view_info {};
+		view_info.format      = info.pixel_format;
+		view_info.type        = vk::ImageViewType::e2DArray;
+		view_info.aspect      = vk::ImageAspectFlagBits::eDepth;
+		view_info.layer_count = layers;
+		const auto view = image.FindView(view_info);
+		if (!view) continue;
+		if (m_htile_pipeline == nullptr) {
+			const std::array bindings {
+			    vk::DescriptorSetLayoutBinding {0, vk::DescriptorType::eSampledImage, 1,
+			                                    vk::ShaderStageFlagBits::eCompute},
+			    vk::DescriptorSetLayoutBinding {1, vk::DescriptorType::eStorageBuffer, 1,
+			                                    vk::ShaderStageFlagBits::eCompute}};
+			vk::DescriptorSetLayoutCreateInfo descriptor_info {};
+			descriptor_info.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+			descriptor_info.bindingCount = bindings.size();
+			descriptor_info.pBindings    = bindings.data();
+			RequireVulkanSuccess(graphics.device.createDescriptorSetLayout(
+			                         &descriptor_info, nullptr, &m_htile_descriptor_layout),
+			                     "create HTile build descriptor layout");
+			const vk::PushConstantRange push {vk::ShaderStageFlagBits::eCompute, 0,
+			                                  6 * sizeof(uint32_t)};
+			vk::PipelineLayoutCreateInfo layout_info {};
+			layout_info.setLayoutCount         = 1;
+			layout_info.pSetLayouts            = &m_htile_descriptor_layout;
+			layout_info.pushConstantRangeCount = 1;
+			layout_info.pPushConstantRanges    = &push;
+			RequireVulkanSuccess(graphics.device.createPipelineLayout(
+			                         &layout_info, nullptr, &m_htile_pipeline_layout),
+			                     "create HTile build pipeline layout");
+			m_htile_pipeline = CreateComputePipeline(graphics.device, GPU_HTILE_FROM_DEPTH_SPV,
+			                                         m_htile_pipeline_layout,
+			                                         "create HTile build pipeline");
+		}
+		cache.InvalidateMemoryFromGPU(base, size);
+		auto [htile, offset] = m_context.GetBufferCache().ObtainBuffer(base, size, true);
+		// 256 bytes is the largest storage buffer offset alignment Vulkan allows.
+		const uint64_t aligned = offset & ~uint64_t {255};
+		const std::array<uint32_t, 6> parameters {
+		    info.extent.width, info.extent.height, static_cast<uint32_t>((offset - aligned) / 4),
+		    (info.extent.width + 1023u) / 1024u, slice / 4u,
+		    info.HasSeparateStencil() ? 1u : 0u};
+		buffer.EndRendering();
+		const auto command = buffer.Handle();
+		image.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead, std::nullopt,
+		              command);
+		constexpr auto memory = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+		const vk::MemoryBarrier before {memory, vk::AccessFlagBits::eShaderWrite};
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+		                        vk::PipelineStageFlagBits::eComputeShader, {}, 1, &before, 0,
+		                        nullptr, 0, nullptr);
+		const vk::DescriptorImageInfo  image_info {nullptr, view, vk::ImageLayout::eGeneral};
+		const vk::DescriptorBufferInfo buffer_info {htile->Handle(), aligned,
+		                                            offset - aligned + size};
+		std::array<vk::WriteDescriptorSet, 2> writes {};
+		writes[0].dstBinding      = 0;
+		writes[0].descriptorCount = 1;
+		writes[0].descriptorType  = vk::DescriptorType::eSampledImage;
+		writes[0].pImageInfo      = &image_info;
+		writes[1].dstBinding      = 1;
+		writes[1].descriptorCount = 1;
+		writes[1].descriptorType  = vk::DescriptorType::eStorageBuffer;
+		writes[1].pBufferInfo     = &buffer_info;
+		command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_htile_pipeline_layout, 0,
+		                             writes.size(), writes.data());
+		command.bindPipeline(vk::PipelineBindPoint::eCompute, m_htile_pipeline);
+		command.pushConstants(m_htile_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
+		                      sizeof(parameters), parameters.data());
+		command.dispatch((info.extent.width + 63u) / 64u, (info.extent.height + 63u) / 64u,
+		                 layers);
+		const vk::MemoryBarrier after {vk::AccessFlagBits::eShaderWrite, memory};
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+		                        vk::PipelineStageFlagBits::eAllCommands, {}, 1, &after, 0,
+		                        nullptr, 0, nullptr);
+		static std::atomic_uint logged = 0;
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+			LOGF("HTile built from depth: shader=0x%016" PRIx64 " addr=0x%016" PRIx64
+			     " size=0x%" PRIx64 " image %u %ux%u x%u%s\n",
+			     stage.module->info.shader_hash, base, size, static_cast<uint32_t>(id.index),
+			     info.extent.width, info.extent.height, layers,
+			     info.HasSeparateStencil() ? " stencil" : "");
+		}
+	}
 }
 
 // Global loads read pages without a buffer as zero. Cache the 32 KiB after each base the shader
@@ -682,6 +797,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		thread_group_z = input_info.workgroup_counts[2];
 	}
 
+	BuildHtileFromDepth(buffer, input_info.stage);
 	buffer.EndRendering();
 	KYTY_HOST_SCOPE("dispatch.bind");
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
@@ -869,6 +985,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	if (TextureCacheTraceActive()) {
 		TraceCapture::SetWorkShaders(input_info.stage.module->info.shader_hash, 0);
 	}
+	BuildHtileFromDepth(buffer, input_info.stage);
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;

@@ -205,6 +205,7 @@ private:
 	[[nodiscard]] bool TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	                                        CommandBuffer& command, uint32_t group_x,
 	                                        uint32_t group_y, uint32_t group_z, uint32_t mode);
+	void                      BuildHtileFromDepth(CommandBuffer& buffer, const ShaderStageRuntime& stage);
 	[[nodiscard]] bool        Upscale(vk::CommandBuffer command, const Pssr::Request& request,
 	                                  Dlss::Inputs& inputs);
 
@@ -235,6 +236,9 @@ private:
 	vk::DescriptorSetLayout               m_pssr_descriptor_layout = nullptr;
 	vk::PipelineLayout                    m_pssr_pipeline_layout   = nullptr;
 	vk::Pipeline                          m_pssr_pipeline          = nullptr;
+	vk::DescriptorSetLayout               m_htile_descriptor_layout = nullptr;
+	vk::PipelineLayout                    m_htile_pipeline_layout   = nullptr;
+	vk::Pipeline                          m_htile_pipeline          = nullptr;
 	std::vector<UpscalerContext>          m_upscaler_contexts;
 	std::array<MipStatsCounter, 256>      m_mip_stats {};
 

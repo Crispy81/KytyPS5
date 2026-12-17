@@ -187,6 +187,11 @@ static void ApplyTitleDefaults() {
 		// every cell (2026-12-17). Running the clear gives the fog the game's own clear words.
 		Config::ForceHtileClearWrites();
 		Log::WriteToConsoleAndLog("Title defaults: HTile clears also write the HTile for " + title_id + "\n");
+		// Nothing here updates the HTile as depth is drawn, so the fog still saw the clear words,
+		// not the scene: black flashes, and wrong colors in some rooms (2026-12-17). Before a
+		// compute shader reads the HTile, it is built from the depth image.
+		Config::ForceHtileFromDepth();
+		Log::WriteToConsoleAndLog("Title defaults: HTile built from depth before compute reads for " + title_id + "\n");
 		// Its decal pixel shaders pick a texture from a table at a raw address by an index read
 		// from vertex data; nothing in the shader bounds it, so resource tracking stopped.
 		Config::ForceUnboundedImageTableRows(4096);
