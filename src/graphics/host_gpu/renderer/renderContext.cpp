@@ -409,8 +409,6 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr,
 	if (!IsMapped(fault_vaddr, fault_size)) {
 		return false;
 	}
-	LibKernel::Memory::NotePageHistory(access == PageFaultAccess::Write ? "cpu-write-fault" : "cpu-read-fault",
-	                                   fault_vaddr, fault_size);
 	// The access retries once the image write-backs over its page land.
 	if (WaitWriteBacks(fault_vaddr, fault_size)) {
 		return true;

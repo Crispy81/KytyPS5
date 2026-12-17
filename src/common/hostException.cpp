@@ -167,10 +167,51 @@ bool RequestSingleStep(void* native_context) {
 	return true;
 }
 
+bool ArmWriteWatch(void* native_context, const uint64_t (&words)[4]) {
+	if (native_context == nullptr) {
+		return false;
+	}
+	auto* context = static_cast<CONTEXT*>(native_context);
+	context->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
+	context->Dr0 = words[0];
+	context->Dr1 = words[1];
+	context->Dr2 = words[2];
+	context->Dr3 = words[3];
+	context->Dr6 = 0;
+	// Each slot: enabled for this thread, writes only, 8 bytes.
+	context->Dr7 = 0x55u | 0x99990000u;
+	return true;
+}
+
+uint32_t TakeWriteWatch(void* native_context, uint64_t (&words)[4]) {
+	if (native_context == nullptr) {
+		return 0;
+	}
+	auto*      context = static_cast<CONTEXT*>(native_context);
+	const auto hits    = static_cast<uint32_t>(context->Dr6 & 0xfu);
+	if (hits != 0) {
+		words[0] = context->Dr0;
+		words[1] = context->Dr1;
+		words[2] = context->Dr2;
+		words[3] = context->Dr3;
+		context->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
+		context->Dr6 = 0;
+	}
+	return hits;
+}
+
 #else
 
 bool RequestSingleStep(void* /*native_context*/) {
 	return false;
+}
+
+bool ArmWriteWatch(void* /*native_context*/, const uint64_t (&/*words*/)[4]) {
+	return false;
+}
+
+uint32_t TakeWriteWatch(void* /*native_context*/, uint64_t (&/*words*/)[4]) {
+	return 0;
 }
 
 // x86-64 page-fault error code: bit 4 = instruction fetch, bit 1 = write, otherwise a read.

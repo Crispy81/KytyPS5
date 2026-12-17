@@ -44,6 +44,13 @@ bool InstallHandler(Handler handler);
 // unsupported.
 bool RequestSingleStep(void* native_context);
 
+// Diagnostics: arms CPU debug registers on the handler's thread, so its next writes to these four
+// aligned 8-byte words raise SingleStep exceptions after they land. TakeWriteWatch returns which
+// words a SingleStep exception came from (bit per word, 0 when it has another origin) and their
+// addresses.
+bool     ArmWriteWatch(void* native_context, const uint64_t (&words)[4]);
+uint32_t TakeWriteWatch(void* native_context, uint64_t (&words)[4]);
+
 // The calling thread's faults skip the emulator's handler (a profiler thread that guards its own
 // reads must never trigger guest-memory handling).
 void BypassHandlerOnThisThread();

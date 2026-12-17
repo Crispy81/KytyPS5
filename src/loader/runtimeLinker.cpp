@@ -622,10 +622,35 @@ static bool IsReadableRange(uint64_t addr, uint64_t size) {
 	return true;
 }
 
+// The instruction and up to six return addresses from the guest's frame pointers.
+static Libs::LibKernel::Memory::HistoryCallers
+GuestCallers(const Common::HostException::ExceptionInfo& info) {
+	Libs::LibKernel::Memory::HistoryCallers callers {};
+	callers[0]  = info.exception_address;
+	auto frame = info.rbp;
+	for (size_t i = 1; i < callers.size(); i++) {
+		if ((frame & 7u) != 0 || frame < info.rsp || frame - info.rsp > 0x100000u ||
+		    !IsReadableRange(frame, 16)) {
+			break;
+		}
+		const auto* slots = reinterpret_cast<const uint64_t*>(frame);
+		callers[i]        = slots[1];
+		if (slots[0] <= frame) {
+			break;
+		}
+		frame = slots[0];
+	}
+	return callers;
+}
+
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 
 	if (info->type == Common::HostException::ExceptionType::SingleStep) {
+		if (Libs::LibKernel::Memory::PageHistoryEnabled() &&
+		    Libs::LibKernel::Memory::NoteGuestBlockWrite(info->native_context, GuestCallers(*info))) {
+			return true;
+		}
 		return Libs::LibKernel::Memory::HandleGpuStep();
 	}
 
@@ -658,6 +683,11 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			}
 			Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length, value);
 			return true;
+		}
+		if (Libs::LibKernel::Memory::PageHistoryCovers(info->access_violation_vaddr, 1)) {
+			Libs::LibKernel::Memory::NoteGuestFault(access == GpuAccess::Write,
+			                                        info->access_violation_vaddr,
+			                                        GuestCallers(*info), info->native_context);
 		}
 		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr,
 		                                            info->native_context)) {

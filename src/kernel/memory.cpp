@@ -3,6 +3,7 @@
 
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
+#include "common/hostException.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -28,6 +29,8 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <string>
+#include <thread>
 #include <vector>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -1104,6 +1107,8 @@ struct PageHistoryEvent {
 	uint32_t    thread    = 0;
 	uint32_t    nonzero   = UINT32_MAX; // Nonzero words before the event.
 	uint32_t    cleared   = 0;          // Words a write turned from nonzero to zero.
+	uint32_t    value     = 0;          // First word after a watched write.
+	HistoryCallers callers {};          // Guest code, for CPU events.
 };
 
 struct PageHistory {
@@ -1142,7 +1147,8 @@ uint64_t HistoryPhysicalBase() {
 }
 
 void AddPageHistory(const char* what, uint64_t vaddr, uint64_t physical, uint64_t size,
-                    const void* new_data) noexcept {
+                    const void* new_data, const HistoryCallers* callers = nullptr,
+                    uint32_t value = 0) noexcept {
 	const auto& range = HistoryRange();
 	const bool  by_address = vaddr < range.end && range.begin < vaddr + size;
 	const auto  base       = HistoryPhysicalBase();
@@ -1153,6 +1159,8 @@ void AddPageHistory(const char* what, uint64_t vaddr, uint64_t physical, uint64_
 	}
 	PageHistoryEvent event {.what = what, .vaddr = vaddr, .physical = physical, .size = size};
 	event.thread = static_cast<uint32_t>(Common::Thread::GetThreadIdUnique());
+	event.value  = value;
+	if (callers != nullptr) event.callers = *callers;
 	if (size <= 0x10000u && vaddr != 0) {
 		// A page fault and a page watch describe whole pages.
 		const bool pages = new_data == nullptr;
@@ -1187,6 +1195,94 @@ void AddPageHistory(const char* what, uint64_t vaddr, uint64_t physical, uint64_
 	history.events[history.count++ % PageHistory::Capacity] = event;
 }
 } // namespace
+
+namespace {
+constexpr uint64_t WatchedBlockBytes = 0x110;
+
+const std::vector<uint64_t>& WatchedBlocks() {
+	static const std::vector<uint64_t> blocks = [] {
+		std::vector<uint64_t> list;
+		const char*           text = std::getenv("KYTY_PAGE_HISTORY_BLOCKS");
+		while (text != nullptr && *text != '\0') {
+			char*      next  = nullptr;
+			const auto value = std::strtoull(text, &next, 16);
+			if (next == text) break;
+			list.push_back(value & ~uint64_t {7u});
+			text = *next == ',' ? next + 1 : next;
+		}
+		return list;
+	}();
+	return blocks;
+}
+
+// Never destroyed: the process can exit while it runs.
+std::thread&      g_block_poller = *new std::thread();
+std::atomic<bool> g_block_poller_stop {false};
+
+// Debug registers see only the thread that armed them, so a poller catches every other writer.
+void PollWatchedBlocks() {
+	const auto&           blocks = WatchedBlocks();
+	std::vector<uint32_t> filled(blocks.size(), UINT32_MAX);
+	while (!g_block_poller_stop.load(std::memory_order_relaxed)) {
+		for (size_t i = 0; i < blocks.size(); i++) {
+			std::array<uint32_t, WatchedBlockBytes / 4u> words {};
+			uint32_t                                     nonzero = UINT32_MAX;
+			if (g_guest_address_space->TryReadBacking(blocks[i], words.data(), sizeof(words))) {
+				nonzero = static_cast<uint32_t>(
+				    std::ranges::count_if(words, [](uint32_t word) { return word != 0; }));
+			}
+			if (nonzero == filled[i]) continue;
+			const char* what = nonzero == UINT32_MAX ? "block-unmapped"
+			                   : nonzero == 0       ? "block-empty"
+			                                        : "block-changed";
+			AddPageHistory(what, blocks[i], PhysicalOffset(blocks[i]), WatchedBlockBytes, nullptr,
+			               nullptr, nonzero);
+			filled[i] = nonzero;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+}
+
+void StopBlockPoller() {
+	if (g_block_poller.joinable()) {
+		g_block_poller_stop = true;
+		g_block_poller.join();
+	}
+}
+} // namespace
+
+bool PageHistoryEnabled() noexcept {
+	return HistoryRange().end != 0;
+}
+
+void NoteGuestFault(bool write, uint64_t vaddr, const HistoryCallers& callers,
+                    void* native_context) noexcept {
+	if (g_guest_address_space == nullptr) return;
+	AddPageHistory(write ? "cpu-write-fault" : "cpu-read-fault", vaddr, PhysicalOffset(vaddr), 1,
+	               nullptr, &callers);
+	if (!write) return;
+	for (const auto block: WatchedBlocks()) {
+		if ((block & ~uint64_t {0xfffu}) == (vaddr & ~uint64_t {0xfffu})) {
+			// First words, the base colour scale and the word the black skin multiplies by.
+			const uint64_t words[4] = {block, block + 0x10u, block + 0x78u, block + 0x108u};
+			(void)Common::HostException::ArmWriteWatch(native_context, words);
+			break;
+		}
+	}
+}
+
+bool NoteGuestBlockWrite(void* native_context, const HistoryCallers& callers) noexcept {
+	uint64_t   words[4] {};
+	const auto hits = Common::HostException::TakeWriteWatch(native_context, words);
+	if (hits == 0) return false;
+	for (uint32_t i = 0; i < 4u; i++) {
+		if ((hits & (1u << i)) == 0) continue;
+		uint32_t value = 0;
+		(void)g_guest_address_space->TryReadBacking(words[i], &value, sizeof(value));
+		AddPageHistory("block-write", words[i], PhysicalOffset(words[i]), 8, nullptr, &callers, value);
+	}
+	return true;
+}
 
 bool PageHistoryCovers(uint64_t vaddr, uint64_t size) noexcept {
 	const auto& range = HistoryRange();
@@ -1228,6 +1324,14 @@ void DumpPageHistory(uint64_t vaddr, uint64_t size) {
 		}
 		LOGF("PageHistory:   0x%" PRIx64 " phys=0x%" PRIx64 " %s\n", at, PhysicalOffset(at), map);
 	}
+	// The bytes before and after the block: its header and what follows.
+	for (auto at = (vaddr & ~uint64_t {31u}) - 0x80u; at < vaddr + size + 0x80u; at += 32u) {
+		std::array<uint32_t, 8> words {};
+		if (g_guest_address_space->TryReadBacking(at, words.data(), sizeof(words))) {
+			LOGF("PageHistory:   raw 0x%" PRIx64 " %08x %08x %08x %08x %08x %08x %08x %08x\n", at,
+			     words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]);
+		}
+	}
 	std::vector<PageHistoryEvent> found;
 	{
 		auto&            history = History();
@@ -1237,7 +1341,7 @@ void DumpPageHistory(uint64_t vaddr, uint64_t size) {
 		const auto first = page;
 		const auto last  = (vaddr + size + 0xfffu) & ~uint64_t {0xfffu};
 		const auto phys  = physical == UINT64_MAX ? UINT64_MAX : physical - (vaddr - page);
-		for (uint64_t i = 0; i < kept && found.size() < 80u; i++) {
+		for (uint64_t i = 0; i < kept; i++) {
 			const auto& event = history.events[(history.count - 1u - i) % PageHistory::Capacity];
 			const bool  at_address = event.vaddr != 0 && event.vaddr < last && first < event.vaddr + event.size;
 			const bool  at_physical = event.physical != UINT64_MAX && phys != UINT64_MAX &&
@@ -1245,14 +1349,48 @@ void DumpPageHistory(uint64_t vaddr, uint64_t size) {
 			                         phys < event.physical + event.size;
 			if (at_address || at_physical) found.push_back(event);
 		}
-		LOGF("PageHistory:   %" PRIu64 " events recorded, %zu shown, newest first\n", history.count,
-		     found.size());
+		LOGF("PageHistory:   %" PRIu64 " events recorded, %zu on this page, oldest first\n",
+		     history.count, found.size());
 	}
-	for (const auto& event: found) {
+	std::ranges::reverse(found);
+	const auto log_event = [](const PageHistoryEvent& event) {
+		std::string callers;
+		for (const auto caller: event.callers) {
+			if (caller != 0) callers += fmt::format(" {:x}", caller);
+		}
 		LOGF("PageHistory:   t=%u.%03u thread=%u %s addr=0x%" PRIx64 "+0x%" PRIx64 " phys=0x%" PRIx64
-		     " nonzero=%d cleared=%u\n",
+		     " nonzero=%d cleared=%u value=%08x code:%s\n",
 		     event.time_ms / 1000u, event.time_ms % 1000u, event.thread, event.what, event.vaddr,
-		     event.size, event.physical, static_cast<int>(event.nonzero), event.cleared);
+		     event.size, event.physical, static_cast<int>(event.nonzero), event.cleared, event.value,
+		     callers.c_str());
+	};
+	// Every kind of event with its first case and count, then the first and last events.
+	struct Kind {
+		PageHistoryEvent first;
+		uint32_t         count   = 0;
+		uint32_t         last_ms = 0;
+	};
+	std::vector<Kind> kinds;
+	for (const auto& event: found) {
+		auto kind = std::ranges::find_if(kinds, [&](const Kind& known) {
+			return std::strcmp(known.first.what, event.what) == 0 &&
+			       known.first.callers == event.callers && known.first.nonzero == event.nonzero;
+		});
+		if (kind == kinds.end()) {
+			if (kinds.size() >= 200u) continue;
+			kind = kinds.insert(kinds.end(), Kind {.first = event});
+		}
+		kind->count++;
+		kind->last_ms = event.time_ms;
+	}
+	for (const auto& kind: kinds) {
+		LOGF("PageHistory:   kind x%u until t=%u.%03u, first:\n", kind.count, kind.last_ms / 1000u,
+		     kind.last_ms % 1000u);
+		log_event(kind.first);
+	}
+	LOGF("PageHistory:   timeline\n");
+	for (size_t i = 0; i < found.size(); i++) {
+		if (i < 80u || i + 20u >= found.size()) log_event(found[i]);
 	}
 }
 
@@ -1272,6 +1410,13 @@ void InstallGpuResources(Graphics::RenderContext* resources) noexcept {
 		};
 		LOGF("PageHistory: recording 0x%" PRIx64 "-0x%" PRIx64 "\n", HistoryRange().begin,
 		     HistoryRange().end);
+		if (resources == nullptr) {
+			StopBlockPoller();
+		} else if (!WatchedBlocks().empty() && !g_block_poller.joinable()) {
+			(void)History();
+			g_block_poller_stop = false;
+			g_block_poller      = std::thread(PollWatchedBlocks);
+		}
 	}
 }
 

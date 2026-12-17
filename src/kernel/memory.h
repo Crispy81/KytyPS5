@@ -5,6 +5,8 @@
 #include "common/common.h"
 #include "common/virtualMemory.h"
 
+#include <array>
+
 namespace Libs::Graphics {
 class RenderContext;
 enum class PageFaultAccess;
@@ -167,10 +169,20 @@ void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 // guest range (and to other mappings of the same physical pages): maps, unmaps, protection
 // changes, host writes, CPU faults, GPU page watches, write-backs, zeroing. DumpPageHistory logs
 // it for one block, with the bytes around it. Off unless set.
+[[nodiscard]] bool PageHistoryEnabled() noexcept;
 [[nodiscard]] bool PageHistoryCovers(uint64_t vaddr, uint64_t size) noexcept;
 void               NotePageHistory(const char* what, uint64_t vaddr, uint64_t size,
                                    const void* new_data = nullptr) noexcept;
 void               DumpPageHistory(uint64_t vaddr, uint64_t size);
+// Records a guest CPU fault with the code that made it: callers[0] is the instruction, then the
+// return addresses. KYTY_PAGE_HISTORY_BLOCKS=<hex>,<hex>,... also watches 0x110-byte blocks: a
+// write fault on a block's page arms that thread's debug registers for the block, and a poller
+// notes when a block fills or empties.
+using HistoryCallers = std::array<uint64_t, 7>;
+void NoteGuestFault(bool write, uint64_t vaddr, const HistoryCallers& callers,
+                    void* native_context) noexcept;
+// True when the single step came from a watched block.
+bool NoteGuestBlockWrite(void* native_context, const HistoryCallers& callers) noexcept;
 void                   InstallGpuResources(Graphics::RenderContext* renderer) noexcept;
 [[nodiscard]] bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr,
                                   void* native_context = nullptr) noexcept;
