@@ -3522,6 +3522,42 @@ bool TextureCache::DownloadQueuedImages() {
 	return false;
 }
 
+// KYTY_CAPTURE_TEX=<hex address>[,...]: a trace also writes these block-compressed textures as the
+// host image holds them (every level), and logs how much of the guest's copy is zero, to tell a
+// texture uploaded before its data arrived from bad shader constants.
+[[nodiscard]] static bool CaptureTextureWanted(uint64_t address) {
+	static const std::vector<uint64_t> wanted = [] {
+		std::vector<uint64_t> list;
+		if (const char* text = std::getenv("KYTY_CAPTURE_TEX"); text != nullptr) {
+			for (const char* cursor = text; *cursor != '\0';) {
+				char*      end   = nullptr;
+				const auto value = std::strtoull(cursor, &end, 16);
+				if (end == cursor) {
+					break;
+				}
+				list.push_back(value);
+				cursor = *end == ',' ? end + 1 : end;
+			}
+		}
+		return list;
+	}();
+	return std::ranges::find(wanted, address) != wanted.end();
+}
+
+static void TraceGuestTexture(uint64_t frame, uint32_t id, const Image& image) {
+	const auto           address = image.info.data.address;
+	const auto           size    = image.info.data.size;
+	std::vector<uint8_t> bytes(static_cast<size_t>(size));
+	const bool read = Libs::LibKernel::Memory::CopySparseMemory(address, bytes.data(), size);
+	const auto zero = std::ranges::count(bytes, uint8_t {0});
+	LOGF("CaptureTex: frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " %s size=0x%" PRIx64
+	     " read=%d zero=%" PRIu64 "%% guest=%016" PRIx64 " cpu_dirty=%d buffer=%d gpu=%d\n",
+	     frame, id, address, vk::to_string(image.info.pixel_format).c_str(), size, read ? 1 : 0,
+	     size != 0 ? static_cast<uint64_t>(zero) * 100u / size : 0,
+	     static_cast<uint64_t>(XXH3_64bits(bytes.data(), bytes.size())), image.IsCpuDirty() ? 1 : 0,
+	     image.IsBufferModified() ? 1 : 0, image.IsGpuModified() ? 1 : 0);
+}
+
 bool TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::string& label,
                                       bool per_work) {
 	static const bool mips_dump = [] {
@@ -3548,6 +3584,12 @@ bool TextureCache::TraceSnapshotImage(ImageId id, uint64_t frame, const std::str
 			return TraceSnapshotBlockMips(id, frame, label);
 		}
 		return true;
+	}
+	if (capture && !per_work && image.info.IsBlock() && backing.image != nullptr &&
+	    backing.image_type == vk::ImageType::e2D && backing.samples == 1 &&
+	    CaptureTextureWanted(image.info.data.address)) {
+		TraceGuestTexture(frame, id.index, image);
+		return TraceSnapshotBlockMips(id, frame, label);
 	}
 	if (image.depth_id || (depth && !capture) || image.info.IsBlock() || backing.samples != 1 ||
 	    (backing.image_type != vk::ImageType::e2D &&
