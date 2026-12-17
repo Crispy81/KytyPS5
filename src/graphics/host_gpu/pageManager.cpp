@@ -280,6 +280,11 @@ PageManager::~PageManager() = default;
 
 template <bool track, bool is_read>
 void PageManager::UpdatePageWatchers(uint64_t vaddr, uint64_t size) {
+	if (g_page_watch_note != nullptr) {
+		g_page_watch_note(track ? (is_read ? "watch-reads" : "watch-writes")
+		                        : (is_read ? "unwatch-reads" : "unwatch-writes"),
+		                  vaddr, size);
+	}
 	m_impl->UpdatePageWatchers<track, is_read>(vaddr, size);
 }
 

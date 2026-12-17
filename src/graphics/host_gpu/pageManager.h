@@ -10,6 +10,9 @@ namespace Libs::Graphics {
 
 enum class PageFaultAccess { Read, Write, Execute };
 
+// KYTY_PAGE_HISTORY: told about every page watch change while set.
+inline void (*g_page_watch_note)(const char* what, uint64_t vaddr, uint64_t size) noexcept = nullptr;
+
 class PageManager final {
 public:
 	PageManager();

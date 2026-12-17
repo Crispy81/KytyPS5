@@ -550,6 +550,31 @@ void TraceSrtValues(uint64_t hash, const ShaderRecompiler::IR::ResourceSnapshot&
 	if (!reads.empty()) {
 		LOGF("TraceSrt shader=%016" PRIx64 " reads:%s\n", hash, reads.c_str());
 	}
+	// With KYTY_PAGE_HISTORY: the history of each constant block the shader points to in that
+	// range, for empty blocks (the bug) and a few filled ones (for comparison).
+	static std::vector<uint64_t> dumped;
+	static uint32_t              empty_dumps = 0, filled_dumps = 0;
+	const auto&                  flat = resources.flattened_srt;
+	for (size_t i = 0; i + 1u < flat.size(); i++) {
+		constexpr uint64_t BlockBytes = 0x110;
+		const auto address = (uint64_t {flat[i + 1u]} << 32u) | flat[i];
+		if ((address & 3u) != 0u || !Libs::LibKernel::Memory::PageHistoryCovers(address, BlockBytes) ||
+		    std::ranges::find(dumped, address) != dumped.end()) {
+			continue;
+		}
+		std::array<uint32_t, BlockBytes / 4u> block {};
+		const bool mapped = Libs::LibKernel::Memory::TryReadBacking(address, block.data(), BlockBytes);
+		const bool empty  = !mapped || std::ranges::all_of(block, [](uint32_t word) { return word == 0u; });
+		auto&      dumps  = empty ? empty_dumps : filled_dumps;
+		if (dumps >= (empty ? 24u : 6u)) {
+			continue;
+		}
+		dumps++;
+		dumped.push_back(address);
+		LOGF("PageHistory: shader=%016" PRIx64 " word=%zu block 0x%" PRIx64 " is %s\n", hash, i, address,
+		     empty ? "EMPTY" : "filled");
+		Libs::LibKernel::Memory::DumpPageHistory(address, BlockBytes);
+	}
 }
 
 } // namespace

@@ -8,6 +8,7 @@
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
@@ -18,6 +19,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -80,6 +82,8 @@ static Graphics::RenderContext* g_gpu_resources        = nullptr;
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 static void (*g_test_gpu_range)(bool, uint64_t, size_t) = nullptr;
 #endif
+
+static void NotePhysicalHistory(const char* what, uint64_t physical, uint64_t size) noexcept;
 
 static Graphics::RenderContext& GetGpuResources() {
 	EXIT_IF(g_gpu_resources == nullptr);
@@ -834,6 +838,7 @@ static uint64_t FindGuestFreeRange(uint64_t search_addr, uint64_t size, uint64_t
 }
 
 bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
+	NotePageHistory("write-back", vaddr, size, data);
 	return g_guest_address_space->TryWriteBacking(vaddr, data, size);
 }
 
@@ -1075,6 +1080,182 @@ void WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept {
 	}
 }
 
+namespace {
+struct PageHistoryRange {
+	uint64_t begin = 0;
+	uint64_t end   = 0;
+	PageHistoryRange() {
+		if (const char* text = std::getenv("KYTY_PAGE_HISTORY"); text != nullptr) {
+			char* next = nullptr;
+			begin      = std::strtoull(text, &next, 16);
+			end        = begin + (next != nullptr && *next == ','
+			                          ? std::strtoull(next + 1, nullptr, 16)
+			                          : uint64_t {0x1000});
+		}
+	}
+};
+
+struct PageHistoryEvent {
+	const char* what      = nullptr;
+	uint64_t    vaddr     = 0;
+	uint64_t    physical  = UINT64_MAX; // Backing offset of the first byte.
+	uint64_t    size      = 0;
+	uint32_t    time_ms   = 0;
+	uint32_t    thread    = 0;
+	uint32_t    nonzero   = UINT32_MAX; // Nonzero words before the event.
+	uint32_t    cleared   = 0;          // Words a write turned from nonzero to zero.
+};
+
+struct PageHistory {
+	static constexpr size_t       Capacity = size_t {1} << 20u;
+	std::mutex                    mutex;
+	std::vector<PageHistoryEvent> events = std::vector<PageHistoryEvent>(Capacity);
+	uint64_t                      count  = 0;
+	std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+};
+
+const PageHistoryRange& HistoryRange() {
+	static const PageHistoryRange range;
+	return range;
+}
+
+PageHistory& History() {
+	static PageHistory history;
+	return history;
+}
+
+uint64_t PhysicalOffset(uint64_t vaddr) {
+	const auto alias = g_guest_address_space->ContiguousAlias(vaddr, 1);
+	return alias == 0 ? UINT64_MAX : alias - g_guest_address_space->GetBackingBase();
+}
+
+// The watched range's first physical byte: the range is one direct-memory mapping when it is
+// first seen mapped, and games may then hand its pages to other addresses.
+uint64_t HistoryPhysicalBase() {
+	static std::atomic<uint64_t> base {UINT64_MAX};
+	auto                         value = base.load(std::memory_order_relaxed);
+	if (value == UINT64_MAX) {
+		value = PhysicalOffset(HistoryRange().begin);
+		if (value != UINT64_MAX) base.store(value, std::memory_order_relaxed);
+	}
+	return value;
+}
+
+void AddPageHistory(const char* what, uint64_t vaddr, uint64_t physical, uint64_t size,
+                    const void* new_data) noexcept {
+	const auto& range = HistoryRange();
+	const bool  by_address = vaddr < range.end && range.begin < vaddr + size;
+	const auto  base       = HistoryPhysicalBase();
+	const bool  by_physical = physical != UINT64_MAX && base != UINT64_MAX &&
+	                         physical < base + (range.end - range.begin) && base < physical + size;
+	if (!by_address && !by_physical) {
+		return;
+	}
+	PageHistoryEvent event {.what = what, .vaddr = vaddr, .physical = physical, .size = size};
+	event.thread = static_cast<uint32_t>(Common::Thread::GetThreadIdUnique());
+	if (size <= 0x10000u && vaddr != 0) {
+		// A page fault and a page watch describe whole pages.
+		const bool pages = new_data == nullptr;
+		const auto first = pages ? vaddr & ~uint64_t {0xfffu} : vaddr & ~uint64_t {3u};
+		const auto last  = pages ? (vaddr + size + 0xfffu) & ~uint64_t {0xfffu} : vaddr + size;
+		const auto* bytes = static_cast<const uint8_t*>(new_data);
+		event.nonzero = 0;
+		std::array<uint32_t, 256> words {};
+		for (auto at = first; at + 4u <= last; at += sizeof(words)) {
+			const auto part = std::min<uint64_t>(sizeof(words), last - at) & ~uint64_t {3u};
+			if (!g_guest_address_space->TryReadBacking(at, words.data(), part)) {
+				event.nonzero = UINT32_MAX;
+				break;
+			}
+			for (uint64_t i = 0; i < part / 4u; i++) {
+				if (words[i] == 0) continue;
+				event.nonzero++;
+				if (bytes != nullptr && at + i * 4u >= vaddr) {
+					uint32_t now = 0;
+					std::memcpy(&now, bytes + (at + i * 4u - vaddr),
+					            std::min<uint64_t>(4u, vaddr + size - (at + i * 4u)));
+					event.cleared += now == 0 ? 1u : 0u;
+				}
+			}
+		}
+	}
+	auto&            history = History();
+	std::scoped_lock lock(history.mutex);
+	event.time_ms = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+	                                          std::chrono::steady_clock::now() - history.start)
+	                                          .count());
+	history.events[history.count++ % PageHistory::Capacity] = event;
+}
+} // namespace
+
+bool PageHistoryCovers(uint64_t vaddr, uint64_t size) noexcept {
+	const auto& range = HistoryRange();
+	return range.end != 0 && vaddr < range.end && range.begin < vaddr + size;
+}
+
+void NotePageHistory(const char* what, uint64_t vaddr, uint64_t size, const void* new_data) noexcept {
+	if (HistoryRange().end == 0 || size == 0 || g_guest_address_space == nullptr) {
+		return;
+	}
+	AddPageHistory(what, vaddr, PhysicalOffset(vaddr), size, new_data);
+}
+
+static void NotePhysicalHistory(const char* what, uint64_t physical, uint64_t size) noexcept {
+	if (HistoryRange().end == 0 || size == 0 || g_guest_address_space == nullptr) {
+		return;
+	}
+	AddPageHistory(what, 0, physical, size, nullptr);
+}
+
+void DumpPageHistory(uint64_t vaddr, uint64_t size) {
+	const auto physical = PhysicalOffset(vaddr);
+	const bool gpu      = g_gpu_resources != nullptr;
+	LOGF("PageHistory: block=0x%" PRIx64 "+0x%" PRIx64 " physical=0x%" PRIx64 " gpu_modified=%d "
+	     "needs_sync=%d registered=%d\n",
+	     vaddr, size, physical,
+	     gpu && GetGpuResources().GetBufferCache().IsRegionGpuModified(vaddr, size) ? 1 : 0,
+	     gpu && GetGpuResources().GetBufferCache().NeedsGpuSync(vaddr, size) ? 1 : 0,
+	     gpu && GetGpuResources().GetBufferCache().IsRegionRegistered(vaddr, size) ? 1 : 0);
+	// One character per 64 bytes, one line per page: '.' all zero, '#' holds data.
+	const auto page = vaddr & ~uint64_t {0xfffu};
+	for (auto at = page - 0x8000u; at < page + 0x9000u; at += 0x1000u) {
+		std::array<uint64_t, 512> words {};
+		char                      map[65] {};
+		const bool mapped = g_guest_address_space->TryReadBacking(at, words.data(), sizeof(words));
+		for (size_t line = 0; line < 64u; line++) {
+			const auto first = words.begin() + static_cast<ptrdiff_t>(line * 8u);
+			map[line]        = !mapped ? '?' : std::all_of(first, first + 8, [](uint64_t w) { return w == 0; }) ? '.' : '#';
+		}
+		LOGF("PageHistory:   0x%" PRIx64 " phys=0x%" PRIx64 " %s\n", at, PhysicalOffset(at), map);
+	}
+	std::vector<PageHistoryEvent> found;
+	{
+		auto&            history = History();
+		std::scoped_lock lock(history.mutex);
+		const auto       kept = std::min<uint64_t>(history.count, PageHistory::Capacity);
+		// Whole pages: faults report one byte.
+		const auto first = page;
+		const auto last  = (vaddr + size + 0xfffu) & ~uint64_t {0xfffu};
+		const auto phys  = physical == UINT64_MAX ? UINT64_MAX : physical - (vaddr - page);
+		for (uint64_t i = 0; i < kept && found.size() < 80u; i++) {
+			const auto& event = history.events[(history.count - 1u - i) % PageHistory::Capacity];
+			const bool  at_address = event.vaddr != 0 && event.vaddr < last && first < event.vaddr + event.size;
+			const bool  at_physical = event.physical != UINT64_MAX && phys != UINT64_MAX &&
+			                         event.physical < phys + (last - first) &&
+			                         phys < event.physical + event.size;
+			if (at_address || at_physical) found.push_back(event);
+		}
+		LOGF("PageHistory:   %" PRIu64 " events recorded, %zu shown, newest first\n", history.count,
+		     found.size());
+	}
+	for (const auto& event: found) {
+		LOGF("PageHistory:   t=%u.%03u thread=%u %s addr=0x%" PRIx64 "+0x%" PRIx64 " phys=0x%" PRIx64
+		     " nonzero=%d cleared=%u\n",
+		     event.time_ms / 1000u, event.time_ms % 1000u, event.thread, event.what, event.vaddr,
+		     event.size, event.physical, static_cast<int>(event.nonzero), event.cleared);
+	}
+}
+
 void InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	if (size == 0) {
 		return;
@@ -1085,6 +1266,13 @@ void InvalidateMemory(uint64_t vaddr, uint64_t size) {
 void InstallGpuResources(Graphics::RenderContext* resources) noexcept {
 	EXIT_IF(resources != nullptr && g_gpu_resources != nullptr);
 	g_gpu_resources = resources;
+	if (HistoryRange().end != 0) {
+		Graphics::g_page_watch_note = [](const char* what, uint64_t vaddr, uint64_t size) noexcept {
+			NotePageHistory(what, vaddr, size);
+		};
+		LOGF("PageHistory: recording 0x%" PRIx64 "-0x%" PRIx64 "\n", HistoryRange().begin,
+		     HistoryRange().end);
+	}
 }
 
 bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr,
@@ -1395,6 +1583,7 @@ void PhysicalMemory::ZeroReused(uint64_t start, uint64_t size) {
 			const auto first = std::max(start, range->first);
 			const auto last  = std::min(end, range->first + range->second);
 			if (first < last) {
+				NotePhysicalHistory("zero-direct", first, last - first);
 				g_guest_address_space->ZeroBacking(first, last - first);
 			}
 		}
@@ -1590,6 +1779,7 @@ std::vector<FlexibleMemory::Mapping> FlexibleMemory::PrepareMap(uint64_t vaddr, 
 		                        ? std::min(chunk, m_backing_high_water - backing_offset)
 		                        : 0;
 		if (reused != 0) {
+			NotePhysicalHistory("zero-flexible", backing_offset, reused);
 			g_guest_address_space->ZeroBacking(backing_offset, reused);
 		}
 		m_backing_high_water = std::max(m_backing_high_water, backing_offset + chunk);

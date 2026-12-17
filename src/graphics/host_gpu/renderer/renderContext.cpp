@@ -409,6 +409,8 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr,
 	if (!IsMapped(fault_vaddr, fault_size)) {
 		return false;
 	}
+	LibKernel::Memory::NotePageHistory(access == PageFaultAccess::Write ? "cpu-write-fault" : "cpu-read-fault",
+	                                   fault_vaddr, fault_size);
 	// The access retries once the image write-backs over its page land.
 	if (WaitWriteBacks(fault_vaddr, fault_size)) {
 		return true;
@@ -490,6 +492,7 @@ bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 		return false;
 	}
 	WatchAddressLog("host-write", vaddr, size, 0);
+	LibKernel::Memory::NotePageHistory("host-write", vaddr, size);
 	if (BdaPrebackEnabled()) {
 		const auto begin = Common::AlignDown(vaddr, BufferCache::CACHING_PAGESIZE);
 		const auto end   = Common::AlignUp(vaddr + size, BufferCache::CACHING_PAGESIZE);
@@ -520,6 +523,7 @@ bool RenderContext::IsAnyMapped(uint64_t vaddr, uint64_t size) const noexcept {
 
 void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
 	WatchAddressLog("map", vaddr, size, 0);
+	LibKernel::Memory::NotePageHistory("map", vaddr, size);
 	{
 		std::lock_guard lock(m_mapped_ranges_mutex);
 		m_mapped_ranges.Add(vaddr, size);
@@ -535,6 +539,7 @@ void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
 }
 
 void RenderContext::RewatchMemory(uint64_t vaddr, uint64_t size) {
+	LibKernel::Memory::NotePageHistory("protect", vaddr, size);
 	const auto bytes = m_page_manager.Rewatch(vaddr, size);
 	static std::atomic<uint32_t> logged {0};
 	if (bytes != 0 && logged.fetch_add(1, std::memory_order_relaxed) < 16) {
@@ -551,6 +556,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		     vaddr, size);
 	}
 	WatchAddressLog("unmap", vaddr, size, 0);
+	LibKernel::Memory::NotePageHistory("unmap", vaddr, size);
 	const auto unmap = [this, vaddr, size] {
 		// Check cache ownership on the GPU thread. Guest-memory callbacks can still
 		// access a range with no cached data, so they must finish before it is unmapped.

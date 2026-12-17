@@ -163,6 +163,14 @@ bool                   CopySparseMemory(uint64_t vaddr, void* data, uint64_t siz
 [[nodiscard]] uint64_t MappingExtent(uint64_t vaddr);
 void                   WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept;
 void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
+// KYTY_PAGE_HISTORY=<hex address>,<hex size>: keeps what the emulator did to the pages of that
+// guest range (and to other mappings of the same physical pages): maps, unmaps, protection
+// changes, host writes, CPU faults, GPU page watches, write-backs, zeroing. DumpPageHistory logs
+// it for one block, with the bytes around it. Off unless set.
+[[nodiscard]] bool PageHistoryCovers(uint64_t vaddr, uint64_t size) noexcept;
+void               NotePageHistory(const char* what, uint64_t vaddr, uint64_t size,
+                                   const void* new_data = nullptr) noexcept;
+void               DumpPageHistory(uint64_t vaddr, uint64_t size);
 void                   InstallGpuResources(Graphics::RenderContext* renderer) noexcept;
 [[nodiscard]] bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr,
                                   void* native_context = nullptr) noexcept;
