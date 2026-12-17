@@ -155,6 +155,18 @@ static void ApplyTitleDefaults() {
 	if (title_id == "PPSA03396") {
 		Config::ForceRewatchAfterMprotect();
 		Log::WriteToConsoleAndLog("Title defaults: page watches restored after mprotect for " + title_id + "\n");
+		// It updates material constants and object tables with a compute shader that copies up to
+		// eight blocks per dispatch through addresses it reads at run time. A source page no
+		// buffer backed yet read as zeros, and the copy kept them: black characters and missing
+		// pieces, different on every run. Read the guest's bytes in place instead.
+		if (std::getenv("KYTY_BDA_FALLBACK") == nullptr) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+			_putenv_s("KYTY_BDA_FALLBACK", "1");
+#else
+			setenv("KYTY_BDA_FALLBACK", "1", 0);
+#endif
+			Log::WriteToConsoleAndLog("Title defaults: unbacked shader addresses read guest memory for " + title_id + "\n");
+		}
 		// It clears its stencil with a compute fill, draws into it, then copies it with a compute
 		// shader. The copy read the fill, so character pixels lost their surface type in the
 		// lighting passes: black skin and clothes (2026-12-17).
