@@ -39,10 +39,9 @@ void main() {
 	}
 	const uint min_z = uint(floor(lowest * 16383.0));
 	const uint max_z = min(uint(ceil(highest * 16383.0)), 16383u);
-	// ZMASK 15: the tile is expanded, its depth is in the image. With stencil, ZBASE holds the
-	// farthest depth, which with reverse Z (TLOU) is the lowest: compute that reads it (the fog's
-	// slice mask) then never stops before the far end of the tile. Widest ZDELTA, stencil unknown.
-	const uint word = parameters.stencil != 0u ? (min_z << 18) | 0x3f3ffu
+	// ZMASK 15: the tile is expanded, its depth is in the image. With stencil, the widest ZDELTA
+	// below ZBASE and stencil state unknown.
+	const uint word = parameters.stencil != 0u ? (max_z << 18) | 0x3f3ffu
 	                                           : (max_z << 18) | (min_z << 4) | 0xfu;
 	const uint block = (origin.x >> 10) + parameters.pitch_blocks * (origin.y >> 9);
 	htile.words[parameters.base_word + layer * parameters.slice_words + block * 8192u +
