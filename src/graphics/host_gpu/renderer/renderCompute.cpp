@@ -122,6 +122,12 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 				           fill.resource == i) {
 					// Perhaps the HTile of a depth image that does not exist yet.
 					cache.NoteMetaFill(base, meta_size, fill.value);
+				} else if (!resource.read && Config::HtilePendingFillsEnabled() &&
+				           program.info.buffers.size() == 1 && program.info.images.empty()) {
+					// A write-only fill whose pattern is not recognised (TLOU's HTile clear stores
+					// two words a thread). It counts only if a depth image then appears with its
+					// HTile at exactly this range, which a clear of a new frame's target does.
+					cache.NoteMetaFill(base, meta_size, 0);
 				}
 			}
 		}
