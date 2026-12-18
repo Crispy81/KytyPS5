@@ -635,6 +635,25 @@ ImageId TextureCache::InsertImage(const ImageInfo& info) {
 	KYTY_HOST_SCOPE("tex.create-image");
 	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info);
 	RegisterImage(id);
+	if (auto& backing = m_slot_images[id].backing; std::exchange(backing.recycled, false)) {
+		// A pooled image starts from zeros, like the new allocation it replaces.
+		auto&       image   = m_slot_images[id];
+		auto&       command = m_scheduler.Current();
+		const auto  aspects = ImageAspectMask(backing.format);
+		const vk::ImageSubresourceRange range {aspects, 0, backing.mip_levels, 0, backing.layers};
+		command.EndRendering();
+		image.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {},
+		              command.Handle());
+		if (aspects == vk::ImageAspectFlagBits::eColor) {
+			const vk::ClearColorValue zero {std::array<uint32_t, 4> {}};
+			command.Handle().clearColorImage(backing.image, vk::ImageLayout::eTransferDstOptimal,
+			                                 &zero, 1, &range);
+		} else {
+			const vk::ClearDepthStencilValue zero {0.0f, 0u};
+			command.Handle().clearDepthStencilImage(
+			    backing.image, vk::ImageLayout::eTransferDstOptimal, &zero, 1, &range);
+		}
+	}
 	// KYTY_WATCH_IMAGE=<w>x<h>x<layers>: point the address watch (KYTY_WATCH_ADDR) at each new
 	// image of that size, for images whose address changes from run to run.
 	static const std::array<uint32_t, 3> watch_image = [] {
@@ -1794,7 +1813,20 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	constexpr uint64_t MetadataBlockSize = 0x1000;
 	if (!range.Valid() || range.address % MetadataBlockSize != 0 || layers == 0 ||
 	    range.size % layers != 0 || (range.size / layers) % MetadataBlockSize != 0) {
-		EXIT("TextureCache: color metadata slices must contain aligned 4 KiB blocks\n");
+		// The Last of Us Part II ended here after a while at its menu (tlou2_30, 2026-12-19). Draw
+		// without the fast clear rather than stop, and describe the image.
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 32u) {
+			LOGF("Warning: color metadata without aligned 4 KiB slices, clear skipped: id=%u "
+			     "addr=0x%016" PRIx64 " %s %ux%ux%u layers=%u levels=%u samples=%u tile=%u "
+			     "binding=%u kind=%u meta=0x%016" PRIx64 " size=0x%" PRIx64 "\n",
+			     id.index, desc.info.data.address, vk::to_string(desc.info.pixel_format).c_str(),
+			     desc.info.extent.width, desc.info.extent.height, desc.info.extent.depth, layers,
+			     desc.info.resources.levels, desc.info.samples,
+			     static_cast<uint32_t>(desc.info.tile_mode), static_cast<uint32_t>(desc.type),
+			     static_cast<uint32_t>(desc.info.metadata.kind), range.address, range.size);
+		}
+		return;
 	}
 	const bool volume_texture = desc.info.IsVolume() && view.type == vk::ImageViewType::e3D;
 	const auto first          = volume_texture ? 0u : metadata_base_layer;
@@ -3462,7 +3494,8 @@ void TextureCache::RunGarbageCollector() {
 		LOGF("TextureTrace ===== start of frame %" PRIu64 " =====\n", tick + 1);
 	}
 	if (m_graphics.CanReportMemoryUsage()) {
-		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
+		const auto used     = m_graphics.GetDeviceMemoryUsage();
+		m_total_used_memory = used - std::min<uint64_t>(used, m_graphics.GetPooledImageBytes());
 	}
 	// KYTY_MEM_LOG=1: every 120 collections, device memory use, the GC thresholds, and the cached
 	// images (all, and those pinned by resident image heaps, which the collector never frees).

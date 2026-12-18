@@ -800,7 +800,7 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 	// from guest memory before their first use, and no draw writes them. Any other format is a
 	// render target, depth or storage candidate; the GPU may write part of it and drop the upload,
 	// and the rest then showed a deleted image's texels (objects vanishing in the street).
-	if (!graphics.CreateImage(create, backing, m_cpu_dirty && info.IsBlock())) {
+	if (!graphics.CreateImage(create, backing, m_cpu_dirty && info.IsBlock(), !info.IsBlock())) {
 		EXIT("failed to create image: extent=%ux%ux%u format=%d layers=%u levels=%u\n",
 		     create.extent.width, create.extent.height, create.extent.depth,
 		     static_cast<int>(create.format), create.arrayLayers, create.mipLevels);

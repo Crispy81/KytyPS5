@@ -127,9 +127,12 @@ struct GraphicContext {
 	};
 	[[nodiscard]] uint32_t GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS> heaps) const;
 	// `reusable`: the caller overwrites every texel before reading any (KYTY_IMAGE_POOL may then hand
-	// it an image that still holds another image's contents).
+	// it an image that still holds another image's contents). `clears_recycled`: the caller clears
+	// the image when it comes back with `recycled` set (KYTY_TARGET_POOL).
 	[[nodiscard]] bool     CreateImage(const vk::ImageCreateInfo& info, VulkanImage& image,
-	                                   bool reusable = false);
+	                                   bool reusable = false, bool clears_recycled = false);
+	// Device memory of deleted images kept for reuse.
+	[[nodiscard]] uint64_t GetPooledImageBytes() const;
 	void                   DeleteImage(VulkanImage& image);
 
 	uint32_t screen_width  = 0;
@@ -161,6 +164,7 @@ struct VulkanImage {
 	uint32_t                      layers      = 1;
 	uint32_t                      mip_levels  = 1;
 	uint32_t                      samples     = 1;
+	bool                          recycled    = false; // Holds a deleted image's texels.
 	vk::ImageUsageFlags           usage       = {};
 	vk::ImageCreateFlags          flags       = {};
 	vk::Image                     image       = nullptr;

@@ -166,6 +166,25 @@ bool ImagePoolEnabled() {
 	return enabled;
 }
 
+// KYTY_TARGET_POOL=1: the same for large render targets, depth and storage images. A game that
+// moves its targets through new memory every frame otherwise allocates and frees device memory for
+// each of them, each a driver call of hundreds of microseconds. The caller clears a recycled one,
+// so it starts from zeros like a new allocation.
+bool TargetPoolEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_TARGET_POOL");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+
+// Smaller images come out of shared blocks, which costs no driver call.
+bool IsLargeImage(const vk::ImageCreateInfo& info) {
+	return uint64_t {info.extent.width} * info.extent.height * info.extent.depth *
+	           info.arrayLayers >=
+	       uint64_t {512} * 512;
+}
+
 struct PooledImage {
 	vk::Image                             image;
 	VmaAllocation                         allocation = nullptr;
@@ -187,7 +206,14 @@ ImagePool& GetImagePool() {
 	return pool;
 }
 
-constexpr uint64_t ImagePoolLimit = uint64_t {1024} * 1024 * 1024;
+// 1 GiB, or with the target pool 2 GiB but at most an eighth of the device's budget.
+uint64_t ImagePoolLimit(const GraphicContext& graphics) {
+	static const uint64_t limit = [&] {
+		constexpr uint64_t gib = uint64_t {1024} * 1024 * 1024;
+		return TargetPoolEnabled() ? std::min(2 * gib, graphics.GetTotalMemoryBudget() / 8u) : gib;
+	}();
+	return limit;
+}
 
 // The creation parameters an image can be reused for, or empty when they can't be compared.
 std::string ImagePoolKey(const vk::ImageCreateInfo& info) {
@@ -239,7 +265,7 @@ void TrimImagePool(VmaAllocator allocator, ImagePool& pool, std::chrono::seconds
 } // namespace
 
 bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image,
-                                 bool reusable) {
+                                 bool reusable, bool clears_recycled) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
 
@@ -255,13 +281,17 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		// A reused image keeps its old texels: UNDEFINED drops only the layout, not the bytes.
 		image.state      = {.layout = image_info.initialLayout};
 		image.subresource_states.clear();
+		image.recycled = false;
 	};
 
 	// Only images whose every texel is written first are pooled (both ways): a new allocation
 	// reads as zeros, a reused one as another image's leftovers. Render targets and depth that
 	// started from that memory showed the old image's pixels, and the culling built on them made
 	// objects vanish for a frame.
-	const auto key = ImagePoolEnabled() && reusable ? ImagePoolKey(image_info) : std::string {};
+	// The exception is a caller that clears what it recycles (KYTY_TARGET_POOL).
+	const bool poolable = (ImagePoolEnabled() && reusable) ||
+	                      (TargetPoolEnabled() && clears_recycled && IsLargeImage(image_info));
+	const auto key = poolable ? ImagePoolKey(image_info) : std::string {};
 	if (!key.empty()) {
 		auto&            pool = GetImagePool();
 		std::scoped_lock lock(pool.mutex);
@@ -276,6 +306,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			image.image      = entry.image;
 			image.allocation = entry.allocation;
 			fill();
+			image.recycled = !reusable;
 			return true;
 		}
 		pool.misses++;
@@ -309,7 +340,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	auto              result       = static_cast<vk::Result>(
 	    vmaCreateImage(allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
 	                   &alloc_info, &native_image, &image.allocation, nullptr));
-	if (result != vk::Result::eSuccess && ImagePoolEnabled()) {
+	if (result != vk::Result::eSuccess && (ImagePoolEnabled() || TargetPoolEnabled())) {
 		// Pooled images hold memory the budget may need.
 		auto&            pool = GetImagePool();
 		std::scoped_lock lock(pool.mutex);
@@ -367,12 +398,22 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	return true;
 }
 
+uint64_t GraphicContext::GetPooledImageBytes() const {
+	if (!ImagePoolEnabled() && !TargetPoolEnabled()) {
+		return 0;
+	}
+	auto&            pool = GetImagePool();
+	std::scoped_lock lock(pool.mutex);
+	return pool.bytes;
+}
+
 void GraphicContext::DeleteImage(VulkanImage& image) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image == nullptr || image.allocation == nullptr);
 
-	if (ImagePoolEnabled()) {
+	if (ImagePoolEnabled() || TargetPoolEnabled()) {
 		auto&            pool = GetImagePool();
+		const auto       limit = ImagePoolLimit(*this);
 		std::scoped_lock lock(pool.mutex);
 		const auto       key_it = m_pool_keys.find(image.allocation);
 		if (key_it != m_pool_keys.end()) {
@@ -383,7 +424,7 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 			pool.bytes += info.size;
 			m_pool_keys.erase(key_it);
 			TrimImagePool(allocator, pool, std::chrono::seconds(10), false);
-			while (pool.bytes > ImagePoolLimit && !pool.images.empty()) {
+			while (pool.bytes > limit && !pool.images.empty()) {
 				// Over the limit: free the oldest entry.
 				auto oldest = pool.images.begin();
 				for (auto it = pool.images.begin(); it != pool.images.end(); ++it) {
