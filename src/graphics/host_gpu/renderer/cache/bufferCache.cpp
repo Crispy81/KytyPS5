@@ -2012,7 +2012,15 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 	    vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eStorageBuffer,
 	    [&](uint8_t* mapped, uint64_t) {
 		if (!Libs::LibKernel::Memory::TryReadSparseBacking(vaddr, mapped, size)) {
-			EXIT("BufferCache: failed to read mapped guest image backing\n");
+			// An image whose guest range is not (fully) mapped is uploaded as zeros instead of
+			// stopping the emulator (Uncharted PPSA05389 binds such images).
+			std::memset(mapped, 0, size);
+			static std::atomic<uint32_t> warned {0};
+			if (warned.fetch_add(1, std::memory_order_relaxed) < 32u) {
+				LOGF("Warning: image backing not mapped, uploaded as zeros: addr=0x%016" PRIx64
+				     " size=0x%" PRIx64 "\n",
+				     vaddr, size);
+			}
 		}
 	});
 }
