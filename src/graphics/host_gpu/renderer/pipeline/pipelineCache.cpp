@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 
+#include "common/liveSwitches.h"
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
@@ -511,25 +512,10 @@ namespace {
 // KYTY_TRACE_SRT_ALWAYS=1: log those values on every dispatch and draw, not only during a trace
 // (follows a value over time, e.g. a light direction that drifts).
 bool TraceSrtWanted(uint64_t hash, bool any_time = false) {
-	static const std::vector<uint64_t> hashes = [] {
-		std::vector<uint64_t> list;
-		if (const char* text = std::getenv("KYTY_TRACE_SRT"); text != nullptr) {
-			for (const char* cursor = text; *cursor != '\0';) {
-				char*      end   = nullptr;
-				const auto value = std::strtoull(cursor, &end, 16);
-				if (end == cursor) break;
-				list.push_back(value);
-				cursor = *end == ',' ? end + 1 : end;
-			}
-		}
-		return list;
-	}();
-	static const bool always = [] {
-		const char* text = std::getenv("KYTY_TRACE_SRT_ALWAYS");
-		return text != nullptr && *text != '\0' && *text != '0';
-	}();
-	return !hashes.empty() && (TextureCacheTraceActive() || (any_time && always)) &&
-	       std::ranges::find(hashes, hash) != hashes.end();
+	static thread_local LiveSwitches::HashList hashes("KYTY_TRACE_SRT");
+	static thread_local LiveSwitches::Flag     always("KYTY_TRACE_SRT_ALWAYS");
+	return !hashes.Empty() && (TextureCacheTraceActive() || (any_time && always.Value())) &&
+	       hashes.Contains(hash);
 }
 
 // While set, the walker logs which path serves each word it reads (TraceWalk lines).

@@ -1058,6 +1058,13 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		program_found = m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info);
 	}
 	if (!program_found) return;
+	if (SkippingWork(input_info.stage.module->info.shader_hash)) return;
+	if (InspectingShader(input_info.stage.module->info.shader_hash)) {
+		LOGF("Inspect: dispatch shader=%016" PRIx64 " groups=%ux%ux%u indirect=0x%012" PRIx64 "\n",
+		     input_info.stage.module->info.shader_hash, input_info.workgroup_counts[0],
+		     input_info.workgroup_counts[1], input_info.workgroup_counts[2],
+		     static_cast<uint64_t>(input_info.indirect_args_address));
+	}
 	ProbeComputeData(m_context, cs_regs.cs_regs, cs_regs.cs_user_sgpr,
 	                 input_info.stage.module->info.shader_hash);
 	if (TextureCacheTraceActive()) {
@@ -1269,6 +1276,13 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		program_found = m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info);
 	}
 	if (!program_found) return;
+	if (SkippingWork(input_info.stage.module->info.shader_hash)) return;
+	if (InspectingShader(input_info.stage.module->info.shader_hash)) {
+		LOGF("Inspect: dispatch shader=%016" PRIx64 " groups=%ux%ux%u indirect=0x%012" PRIx64 "\n",
+		     input_info.stage.module->info.shader_hash, input_info.workgroup_counts[0],
+		     input_info.workgroup_counts[1], input_info.workgroup_counts[2],
+		     static_cast<uint64_t>(input_info.indirect_args_address));
+	}
 	ProbeComputeData(m_context, cs_regs.cs_regs, cs_regs.cs_user_sgpr,
 	                 input_info.stage.module->info.shader_hash);
 	if (TextureCacheTraceActive()) {

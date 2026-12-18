@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/cache/traceCapture.h"
 
+#include "common/liveSwitches.h"
 #include "common/logging/log.h"
 
 #include <algorithm>
@@ -307,7 +308,7 @@ void WriteImage(uint32_t trace, const std::string& label, uint64_t frame, uint32
 		g_state.trace = trace;
 		g_state.files = 0;
 	}
-	static const uint64_t max_files = EnvNumber("KYTY_CAPTURE_MAX", 600);
+	const uint64_t max_files = LiveSwitches::Number("KYTY_CAPTURE_MAX", 600);
 	if (g_state.files >= max_files) {
 		IndexLine(base + " over-cap");
 		if (g_state.cap_logged != trace) {
@@ -441,7 +442,7 @@ void WriteImage(uint32_t trace, const std::string& label, uint64_t frame, uint32
 		g_state.files++;
 	}
 	// KYTY_CAPTURE_RAW=1 also keeps the texels as they are (linear, width*height*texel bytes).
-	static const bool raw = EnvNumber("KYTY_CAPTURE_RAW", 0) != 0;
+	const bool raw = LiveSwitches::Enabled("KYTY_CAPTURE_RAW");
 	if (raw) {
 		WriteFile(dir / (name + ".raw"), data.data(), static_cast<size_t>(texels * stride));
 		g_state.files++;
@@ -487,29 +488,16 @@ bool EveryWork(uint32_t seq) noexcept {
 }
 
 bool ShaderWanted(uint64_t shader, uint64_t secondary) noexcept {
-	static const std::vector<uint64_t> hashes = [] {
-		std::vector<uint64_t> list;
-		if (const char* text = Env("KYTY_CAPTURE_SHADERS"); text != nullptr) {
-			for (const char* cursor = text; *cursor != '\0';) {
-				char*      end   = nullptr;
-				const auto value = std::strtoull(cursor, &end, 16);
-				if (end == cursor) break;
-				list.push_back(value);
-				cursor = *end == ',' ? end + 1 : end;
-			}
-		}
-		return list;
-	}();
-	return !hashes.empty() && (std::find(hashes.begin(), hashes.end(), shader) != hashes.end() ||
-	                           std::find(hashes.begin(), hashes.end(), secondary) != hashes.end());
+	static thread_local LiveSwitches::HashList hashes("KYTY_CAPTURE_SHADERS");
+	return hashes.Contains(shader) || hashes.Contains(secondary);
 }
 
 bool OnlyChosenShaders() noexcept {
-	static const bool only = [] {
-		const char* text = Env("KYTY_CAPTURE_ONLY");
-		return text != nullptr && text[0] == '1' && Env("KYTY_CAPTURE_SHADERS") != nullptr;
-	}();
-	return only;
+	static thread_local LiveSwitches::Cached<bool> only([] {
+		return LiveSwitches::Enabled("KYTY_CAPTURE_ONLY") &&
+		       !LiveSwitches::Get("KYTY_CAPTURE_SHADERS").empty();
+	});
+	return only.Value();
 }
 
 bool FormatSupported(vk::Format format, bool depth) noexcept {
@@ -524,7 +512,10 @@ bool FormatSupported(vk::Format format, bool depth) noexcept {
 }
 
 bool Reserve(uint64_t bytes) noexcept {
-	static const uint64_t budget = EnvNumber("KYTY_CAPTURE_BUDGET_MB", 768) << 20u;
+	static thread_local LiveSwitches::Cached<uint64_t> live_budget([] {
+		return LiveSwitches::Number("KYTY_CAPTURE_BUDGET_MB", 768) << 20u;
+	});
+	const uint64_t budget = live_budget.Value();
 	auto current = g_inflight.load(std::memory_order_relaxed);
 	do {
 		if (current + bytes > budget) {
@@ -565,9 +556,12 @@ bool WorkChosen() noexcept {
 }
 
 uint64_t BufferDumpLimit() noexcept {
-	static const uint64_t limit =
-	    Env("KYTY_CAPTURE_SHADERS") != nullptr ? EnvNumber("KYTY_CAPTURE_BUFFERS", 0) : 0;
-	return limit;
+	static thread_local LiveSwitches::Cached<uint64_t> limit([] {
+		return LiveSwitches::Get("KYTY_CAPTURE_SHADERS").empty()
+		           ? uint64_t {0}
+		           : LiveSwitches::Number("KYTY_CAPTURE_BUFFERS", 0);
+	});
+	return limit.Value();
 }
 
 std::pair<uint64_t, uint64_t> WorkShaders() noexcept {

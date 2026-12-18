@@ -1,6 +1,7 @@
 #include "common/archive.h"
 #include "common/common.h"
 #include "common/file.h"
+#include "common/liveSwitches.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "emulator.h"
@@ -72,30 +73,9 @@ struct DefaultSwitches {
 			}
 		}
 #endif
-		std::FILE* input = std::fopen(file.c_str(), "r");
-		if (input == nullptr) {
-			return;
-		}
-		char line[512];
-		while (std::fgets(line, sizeof(line), input) != nullptr) {
-			std::string text(line);
-			if (text.rfind("\xEF\xBB\xBF", 0) == 0) {
-				text.erase(0, 3);
-			}
-			while (!text.empty() && (text.back() == '\n' || text.back() == '\r' ||
-			                         text.back() == ' ' || text.back() == '\t')) {
-				text.pop_back();
-			}
-			const auto start = text.find_first_not_of(" \t");
-			if (start == std::string::npos || text[start] == '#') {
-				continue;
-			}
-			const auto equals = text.find('=', start);
-			if (equals == std::string::npos || equals == start) {
-				continue;
-			}
-			const auto name  = text.substr(start, equals - start);
-			const auto value = text.substr(equals + 1);
+		LiveSwitches::Entries entries;
+		const bool            found = LiveSwitches::ReadFile(file, entries);
+		for (const auto& [name, value]: entries) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 			_putenv_s(name.c_str(), value.c_str());
 #else
@@ -103,7 +83,10 @@ struct DefaultSwitches {
 #endif
 			std::printf("kyty_switches.txt: %s=%s\n", name.c_str(), value.c_str());
 		}
-		std::fclose(input);
+		// Diagnostic switches follow later edits of the file (liveSwitches.h).
+		if (found) {
+			LiveSwitches::Watch(file, std::move(entries));
+		}
 	}
 	// kyty_skip_shaders.txt beside the emulator: compute shaders the recompiler cannot translate,
 	// one hex hash per line. Resource tracking adds a shader there (KYTY_SKIP_FILE) when it stops

@@ -4,6 +4,7 @@
 #include <unordered_set>
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 
+#include "common/liveSwitches.h"
 #include "common/hostProfile.h"
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -2290,11 +2291,8 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	    !m_buffer_cache.HasOnlyGpuDirtyBytes(image.info.data.address, image.info.data.size);
 	// KYTY_REUPLOAD_TEXTURES=1 (test only, slow): upload every sampled guest texture from guest
 	// memory once per frame, to tell a missed guest write from bad guest data.
-	static const bool reupload_textures = [] {
-		const char* text = std::getenv("KYTY_REUPLOAD_TEXTURES");
-		return text != nullptr && *text != '0';
-	}();
-	if (reupload_textures && desc.type == BindingType::Texture && !image.IsGpuModified() &&
+	static thread_local LiveSwitches::Flag reupload_textures("KYTY_REUPLOAD_TEXTURES");
+	if (reupload_textures.Value() && desc.type == BindingType::Texture && !image.IsGpuModified() &&
 	    !image.IsBufferModified() && image.forced_upload_tick != m_gc_tick) {
 		image.forced_upload_tick = m_gc_tick;
 		image.MarkCpuDirty();

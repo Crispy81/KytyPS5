@@ -6,6 +6,7 @@
 #include "common/common.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/liveSwitches.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
@@ -45,6 +46,7 @@
 #include <fmt/format.h>
 #include <limits>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -876,6 +878,161 @@ void RenderExecutor::ResetBindings() {
 	m_bound_images.clear();
 }
 
+// KYTY_INSPECT_SHADERS=<hex hash>[,...]: log everything those shaders are given: user SGPRs, the
+// words the CPU walker read, buffers and raw pointers with their first dwords, textures, samplers,
+// and the state of their draws. Only during an F9 trace, unless KYTY_INSPECT_ALWAYS=1 logs every
+// use, up to KYTY_INSPECT_MAX stages (default 500) per save of the switch file.
+bool InspectingShader(uint64_t hash) {
+	static thread_local LiveSwitches::HashList hashes("KYTY_INSPECT_SHADERS");
+	static thread_local LiveSwitches::Flag     always("KYTY_INSPECT_ALWAYS");
+	return hash != 0 && hashes.Contains(hash) && (always.Value() || TextureCacheTraceActive());
+}
+
+bool SkippingWork(uint64_t hash) {
+	static thread_local LiveSwitches::HashList hashes("KYTY_SKIP_WORK");
+	return hash != 0 && hashes.Contains(hash);
+}
+
+void RenderExecutor::InspectBindings(const ShaderStageRuntime& runtime,
+                                     const PreparedBindings&   prepared) {
+	const auto& program  = runtime.module->info;
+	const auto& snapshot = *runtime.resources;
+	if (!TextureCacheTraceActive()) {
+		static thread_local LiveSwitches::Cached<uint64_t> limit([] {
+			return LiveSwitches::Number("KYTY_INSPECT_MAX", 500);
+		});
+		static uint64_t logged     = 0;
+		static uint32_t generation = UINT32_MAX;
+		if (const auto current = LiveSwitches::Generation(); current != generation) {
+			generation = current;
+			logged     = 0;
+		}
+		if (logged >= limit.Value()) return;
+		logged++;
+	}
+	const auto words = [](std::span<const uint32_t> values, size_t limit) {
+		std::string text;
+		for (const auto value: values.first(std::min(values.size(), limit))) {
+			text += fmt::format(" {:08x}", value);
+		}
+		if (values.size() > limit) text += " ...";
+		return text;
+	};
+	auto&      cache  = m_context.GetBufferCache();
+	const auto memory = [&](uint64_t address, uint64_t size) -> std::string {
+		std::array<uint32_t, 16> data {};
+		const auto bytes = std::min<uint64_t>(size & ~uint64_t {3}, sizeof(data));
+		if (bytes == 0) return " empty";
+		if (!m_context.IsMapped(address, bytes) ||
+		    !Libs::LibKernel::Memory::TryReadBacking(address, data.data(), bytes)) {
+			return " unmapped";
+		}
+		// The words are the CPU's view; what the GPU wrote may be newer.
+		std::string text = cache.IsRegionGpuModified(address, bytes) ? " gpu" : " cpu";
+		if (!cache.IsRegionRegistered(address, bytes)) text += " unbacked";
+		return text + ":" + words(std::span<const uint32_t>(data).first(bytes / 4), data.size());
+	};
+	LOGF("Inspect: shader=%016" PRIx64 " stage=%u frame=%u user:%s\n", program.shader_hash,
+	     static_cast<uint32_t>(program.stage),
+	     static_cast<uint32_t>(m_context.GetGpu().GetFrameNum()),
+	     words(snapshot.user_data, 32).c_str());
+	if (!snapshot.flattened_srt.empty()) {
+		LOGF("Inspect:   srt n=%zu:%s\n", snapshot.flattened_srt.size(),
+		     words(snapshot.flattened_srt, 512).c_str());
+	}
+	const auto pointer = [&](const char* kind, std::span<const uint32_t> source, uint32_t low,
+	                         uint32_t high) {
+		if (low >= source.size() || high >= source.size()) return;
+		const auto address = source[low] | (uint64_t {source[high] & 0xffffu} << 32u);
+		LOGF("Inspect:   pointer %s[%u] addr=0x%012" PRIx64 "%s\n", kind, low, address,
+		     memory(address, 64).c_str());
+	};
+	for (const auto [low, high]: program.info.address_bases) {
+		pointer("srt", snapshot.flattened_srt, low, high);
+	}
+	for (const auto [low, high]: program.info.user_address_bases) {
+		pointer("user", snapshot.user_data, low, high);
+	}
+	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+		const auto& resource   = program.info.buffers[i];
+		const auto  descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[i]);
+		const uint64_t size    = BufferBindingSize(resource, descriptor);
+		LOGF("Inspect:   buffer[%u] %s addr=0x%012" PRIx64 " size=0x%" PRIx64
+		     " stride=%u records=%u%s\n",
+		     i, resource.written ? "rw" : "ro", static_cast<uint64_t>(descriptor.Base48()), size,
+		     static_cast<uint32_t>(descriptor.Stride()),
+		     static_cast<uint32_t>(descriptor.NumRecords()),
+		     memory(descriptor.Base48(), size).c_str());
+	}
+	for (uint32_t i = 0; i < program.info.images.size(); i++) {
+		const auto& resource = program.info.images[i];
+		const auto  raw      = words(snapshot.images[i].dwords, 8);
+		const auto  id       = prepared.images[i].image_id;
+		if (resource.heap || !id) {
+			LOGF("Inspect:   image[%u] %s dwords:%s\n", i, resource.heap ? "table" : "null",
+			     raw.c_str());
+			continue;
+		}
+		const auto& image = m_context.GetTextureCache().GetImage(id);
+		LOGF("Inspect:   image[%u] %s id=%u addr=0x%010" PRIx64 " size=0x%" PRIx64
+		     " %s %ux%ux%u levels=%u layers=%u%s%s dwords:%s\n",
+		     i, resource.written ? "rw" : "ro", static_cast<uint32_t>(id.index),
+		     image.info.data.address, image.info.data.size,
+		     vk::to_string(image.info.pixel_format).c_str(), image.info.extent.width,
+		     image.info.extent.height, image.info.extent.depth, image.info.resources.levels,
+		     image.info.resources.layers, image.IsGpuModified() ? " gpu" : "",
+		     image.IsCpuDirty() ? " cpu-dirty" : "", raw.c_str());
+	}
+	for (uint32_t i = 0; i < program.info.samplers.size(); i++) {
+		const auto& value = snapshot.samplers[program.info.samplers[i].snapshot_index];
+		LOGF("Inspect:   sampler[%u] dwords:%s\n", i,
+		     words(std::span<const uint32_t>(value.dwords).first(4), 4).c_str());
+	}
+}
+
+// KYTY_FRESH_SHADERS=<hex hash>[,...]: before each use, upload again what those shaders read and
+// the CPU owns (buffers, raw pointers, textures). If that changes the picture, a CPU write was
+// missed and the GPU copy is stale. Memory the GPU wrote and texture tables are left alone.
+void RenderExecutor::RefreshBindings(const ShaderStageRuntime& runtime,
+                                     const PreparedBindings&   prepared) {
+	const auto& program  = runtime.module->info;
+	const auto& snapshot = *runtime.resources;
+	auto&       cache    = m_context.GetBufferCache();
+	const auto  refresh  = [&](uint64_t address, uint64_t size) {
+		if (size != 0 && m_context.IsMapped(address, size)) cache.ForceCpuResync(address, size);
+	};
+	const auto pointer = [&](std::span<const uint32_t> source, uint32_t low, uint32_t high) {
+		if (low >= source.size() || high >= source.size()) return;
+		const auto address = source[low] | (uint64_t {source[high] & 0xffffu} << 32u);
+		// Page by page, so that one the GPU wrote does not keep the others stale.
+		const auto first = address & ~uint64_t {0xfff};
+		for (uint64_t page = 0; page < 4; page++) {
+			refresh(first + page * 0x1000, 0x1000);
+		}
+	};
+	for (const auto [low, high]: program.info.address_bases) {
+		pointer(snapshot.flattened_srt, low, high);
+	}
+	for (const auto [low, high]: program.info.user_address_bases) {
+		pointer(snapshot.user_data, low, high);
+	}
+	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+		if (program.info.buffers[i].written) continue;
+		const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[i]);
+		const uint64_t size   = BufferBindingSize(program.info.buffers[i], descriptor);
+		if (size <= (uint64_t {64} << 20u)) refresh(descriptor.Base48(), size);
+	}
+	auto& textures = m_context.GetTextureCache();
+	for (const auto& binding: prepared.images) {
+		if (!binding.image_id || binding.desc.type != TextureCache::BindingType::Texture) continue;
+		auto& image = textures.GetImage(binding.image_id);
+		if (image.IsGpuModified() || image.IsBufferModified()) continue;
+		std::scoped_lock lock {textures.m_lock};
+		image.MarkCpuDirty();
+		textures.UntrackImage(binding.image_id);
+	}
+}
+
 void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
                                      PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
@@ -923,6 +1080,13 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	prepared.shader_data.resize(program.bindings.ShaderDataDwords());
 	if (program.bindings.descriptor_counts[static_cast<size_t>(BindingKind::Gds)] != 0) {
 		prepared.gds.buffer = m_context.GetBufferCache().GetGdsBuffer()->Handle();
+	}
+	if (InspectingShader(program.shader_hash)) {
+		InspectBindings(runtime, prepared);
+	}
+	static thread_local LiveSwitches::HashList fresh("KYTY_FRESH_SHADERS");
+	if (fresh.Contains(program.shader_hash)) {
+		RefreshBindings(runtime, prepared);
 	}
 }
 

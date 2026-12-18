@@ -90,6 +90,8 @@ Off by default unless listed under "Default configuration".
 
 Switches set in PowerShell before starting `kyty_launcher.exe` do not reliably reach the emulator. Put them in `kyty_switches.txt` next to `kyty_emulator.exe` instead, one `NAME=VALUE` per line (`#` starts a comment). The autotest ignores the file (`KYTY_NO_SWITCH_FILE=1`).
 
+The diagnostic switches listed in `src/common/liveSwitches.cpp` follow the file while the game runs: save it and they apply within about a second (the log prints `kyty_switches.txt changed`). `KYTY_INSPECT_SHADERS=<hash>` logs everything a shader is given during an F9 trace (`KYTY_INSPECT_ALWAYS=1`: on every use), `KYTY_SKIP_WORK=<hash>` drops its draws and dispatches, `KYTY_FRESH_SHADERS=<hash>` uploads its CPU-owned inputs again before each use, and `KYTY_DEPTH_FUNC=<hash>:<0-7>` and `KYTY_DEPTH_BIAS_SHADERS=<hash>` change the depth state of its draws.
+
 | Variable | What it does | Status |
 |---|---|---|
 | `KYTY_PRECISE_FAULTS=1` | When a CPU access faults on bytes the GPU did not write, in a page it did write, the faulting instruction runs single-stepped with the page open. The CPU bytes are diffed and uploaded as patches (`ApplyCpuPatches`) instead of a full GPU drain. Windows only (trap flag in `hostException.cpp`, `PageManager::OpenPage/ClosePage`). | Works, small gain. About 35–50k faults/s still go through two exceptions each. |

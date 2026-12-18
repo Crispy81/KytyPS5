@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/liveSwitches.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -231,7 +232,9 @@ void ForceReadbackLinearImages() {
 }
 
 bool TrackArrayLayerWritesEnabled() {
-	return g_config->track_array_layer_writes;
+	// KYTY_TRACK_LAYER_WRITES=1 turns it on for any title, =0 off. Read once, at start-up.
+	const int env = LiveSwitches::Tristate("KYTY_TRACK_LAYER_WRITES");
+	return env >= 0 ? env == 1 : g_config->track_array_layer_writes;
 }
 
 void ForceTrackArrayLayerWrites() {
@@ -255,7 +258,11 @@ void ForceReadbackStorageImages() {
 }
 
 bool StencilFromR8WritesEnabled() {
-	return g_config->stencil_from_r8_writes;
+	// KYTY_STENCIL_FROM_R8=1 turns it on for any title, =0 off.
+	static thread_local LiveSwitches::Cached<int> env([] {
+		return LiveSwitches::Tristate("KYTY_STENCIL_FROM_R8");
+	});
+	return env.Value() >= 0 ? env.Value() == 1 : g_config->stencil_from_r8_writes;
 }
 
 void ForceStencilFromR8Writes() {
@@ -264,11 +271,10 @@ void ForceStencilFromR8Writes() {
 
 bool RewatchAfterMprotectEnabled() {
 	// KYTY_REWATCH_MPROTECT=1 turns it on for any title, =0 off.
-	static const int env = [] {
-		const char* text = std::getenv("KYTY_REWATCH_MPROTECT");
-		return text == nullptr || *text == '\0' ? -1 : (*text != '0' ? 1 : 0);
-	}();
-	return env >= 0 ? env == 1 : g_config->rewatch_after_mprotect;
+	static thread_local LiveSwitches::Cached<int> env([] {
+		return LiveSwitches::Tristate("KYTY_REWATCH_MPROTECT");
+	});
+	return env.Value() >= 0 ? env.Value() == 1 : g_config->rewatch_after_mprotect;
 }
 
 void ForceRewatchAfterMprotect() {
@@ -277,20 +283,18 @@ void ForceRewatchAfterMprotect() {
 
 bool StencilRawReadsEnabled() {
 	// KYTY_STENCIL_RAW_READ=1 turns it on for any title, =0 off.
-	static const int env = [] {
-		const char* text = std::getenv("KYTY_STENCIL_RAW_READ");
-		return text == nullptr || *text == '\0' ? -1 : (*text != '0' ? 1 : 0);
-	}();
-	return env >= 0 ? env == 1 : g_config->stencil_raw_reads;
+	static thread_local LiveSwitches::Cached<int> env([] {
+		return LiveSwitches::Tristate("KYTY_STENCIL_RAW_READ");
+	});
+	return env.Value() >= 0 ? env.Value() == 1 : g_config->stencil_raw_reads;
 }
 
 bool IdPassEmptyPixelShaderEnabled() {
 	// KYTY_ID_PASS_EMPTY_PS=1 turns it on for any title, =0 off.
-	static const int env = [] {
-		const char* text = std::getenv("KYTY_ID_PASS_EMPTY_PS");
-		return text == nullptr || *text == '\0' ? -1 : (*text != '0' ? 1 : 0);
-	}();
-	return env >= 0 ? env == 1 : g_config->id_pass_empty_pixel_shader;
+	static thread_local LiveSwitches::Cached<int> env([] {
+		return LiveSwitches::Tristate("KYTY_ID_PASS_EMPTY_PS");
+	});
+	return env.Value() >= 0 ? env.Value() == 1 : g_config->id_pass_empty_pixel_shader;
 }
 
 void ForceIdPassEmptyPixelShader() {
@@ -299,11 +303,10 @@ void ForceIdPassEmptyPixelShader() {
 
 bool HtilePendingFillsEnabled() {
 	// KYTY_HTILE_PENDING_CLEAR=1 turns it on for any title, =0 off.
-	static const int env = [] {
-		const char* text = std::getenv("KYTY_HTILE_PENDING_CLEAR");
-		return text == nullptr || *text == '\0' ? -1 : (*text != '0' ? 1 : 0);
-	}();
-	return env >= 0 ? env == 1 : g_config->htile_pending_fills;
+	static thread_local LiveSwitches::Cached<int> env([] {
+		return LiveSwitches::Tristate("KYTY_HTILE_PENDING_CLEAR");
+	});
+	return env.Value() >= 0 ? env.Value() == 1 : g_config->htile_pending_fills;
 }
 
 void ForceHtilePendingFills() {
@@ -312,11 +315,10 @@ void ForceHtilePendingFills() {
 
 bool HtileClearWritesEnabled() {
 	// KYTY_HTILE_CLEAR_WRITES=1 turns it on for any title, =0 off.
-	static const int env = [] {
-		const char* text = std::getenv("KYTY_HTILE_CLEAR_WRITES");
-		return text == nullptr || *text == '\0' ? -1 : (*text != '0' ? 1 : 0);
-	}();
-	return env >= 0 ? env == 1 : g_config->htile_clear_writes;
+	static thread_local LiveSwitches::Cached<int> env([] {
+		return LiveSwitches::Tristate("KYTY_HTILE_CLEAR_WRITES");
+	});
+	return env.Value() >= 0 ? env.Value() == 1 : g_config->htile_clear_writes;
 }
 
 void ForceHtileClearWrites() {
@@ -325,11 +327,10 @@ void ForceHtileClearWrites() {
 
 bool HtileFromDepthEnabled() {
 	// KYTY_HTILE_FROM_DEPTH=1 turns it on for any title, =0 off.
-	static const int env = [] {
-		const char* text = std::getenv("KYTY_HTILE_FROM_DEPTH");
-		return text == nullptr || *text == '\0' ? -1 : (*text != '0' ? 1 : 0);
-	}();
-	return env >= 0 ? env == 1 : g_config->htile_from_depth;
+	static thread_local LiveSwitches::Cached<int> env([] {
+		return LiveSwitches::Tristate("KYTY_HTILE_FROM_DEPTH");
+	});
+	return env.Value() >= 0 ? env.Value() == 1 : g_config->htile_from_depth;
 }
 
 void ForceHtileFromDepth() {
@@ -338,11 +339,10 @@ void ForceHtileFromDepth() {
 
 bool HtileTileClearsEnabled() {
 	// KYTY_HTILE_TILE_CLEARS=1 turns it on for any title, =0 off.
-	static const int env = [] {
-		const char* text = std::getenv("KYTY_HTILE_TILE_CLEARS");
-		return text == nullptr || *text == '\0' ? -1 : (*text != '0' ? 1 : 0);
-	}();
-	return env >= 0 ? env == 1 : g_config->htile_tile_clears;
+	static thread_local LiveSwitches::Cached<int> env([] {
+		return LiveSwitches::Tristate("KYTY_HTILE_TILE_CLEARS");
+	});
+	return env.Value() >= 0 ? env.Value() == 1 : g_config->htile_tile_clears;
 }
 
 void ForceHtileTileClears() {

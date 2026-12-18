@@ -7,6 +7,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/liveSwitches.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
@@ -848,23 +849,31 @@ static void NoteFrameDrop(const char* reason, const DrawCallInfo& draw, uint64_t
 // hashes use depth compare ALWAYS (depth write and stencil unchanged), to see what a draw that
 // fails its depth test would contribute.
 static bool ForceDepthAlways(uint64_t ps) {
-	static const auto hashes = [] {
-		std::vector<uint64_t> list;
-		if (const char* text = std::getenv("KYTY_FORCE_DEPTH_ALWAYS"); text != nullptr) {
-			for (const char* cursor = text; *cursor != '\0';) {
-				char*          end  = nullptr;
-				const uint64_t hash = std::strtoull(cursor, &end, 16);
-				if (end == cursor || end == nullptr) {
-					break;
-				}
-				list.push_back(hash);
-				Log::WriteToConsoleAndLog(fmt::format("ForceDepthAlways: 0x{:016x}\n", hash));
-				cursor = *end == ',' ? end + 1 : end;
-			}
+	static thread_local LiveSwitches::HashList hashes("KYTY_FORCE_DEPTH_ALWAYS");
+	return ps != 0 && hashes.Contains(ps);
+}
+
+// KYTY_DEPTH_FUNC=<hex hash>:<0-7>[,...]: diagnostic, draws whose vertex/mesh or pixel shader has
+// that hash use that depth compare (0 never, 1 less, 2 equal, 3 less-equal, 4 greater,
+// 5 not-equal, 6 greater-equal, 7 always).
+static std::optional<vk::CompareOp> DiagnosticDepthFunc(uint64_t shader, uint64_t ps) {
+	using Entry = std::pair<uint64_t, vk::CompareOp>;
+	static thread_local LiveSwitches::Cached<std::vector<Entry>> entries([] {
+		std::vector<Entry> list;
+		const auto         text = LiveSwitches::Get("KYTY_DEPTH_FUNC");
+		for (const char* cursor = text.c_str(); *cursor != '\0';) {
+			char*          end  = nullptr;
+			const uint64_t hash = std::strtoull(cursor, &end, 16);
+			if (end == cursor || *end != ':' || end[1] < '0' || end[1] > '7') break;
+			list.emplace_back(hash, static_cast<vk::CompareOp>(end[1] - '0'));
+			cursor = end[2] == ',' ? end + 3 : end + 2;
 		}
 		return list;
-	}();
-	return ps != 0 && std::ranges::find(hashes, ps) != hashes.end();
+	});
+	for (const auto& [hash, func]: entries.Value()) {
+		if (hash != 0 && (hash == shader || hash == ps)) return func;
+	}
+	return std::nullopt;
 }
 
 // KYTY_DEPTH_BIAS_SHADERS=<hex hash>[,...]: diagnostic, draws whose vertex/mesh or pixel shader
@@ -878,32 +887,18 @@ struct DiagnosticDepthBias {
 };
 
 static const DiagnosticDepthBias& GetDiagnosticDepthBias() {
-	static const DiagnosticDepthBias bias = [] {
+	static thread_local LiveSwitches::Cached<DiagnosticDepthBias> bias([] {
 		DiagnosticDepthBias result;
-		if (const char* text = std::getenv("KYTY_DEPTH_BIAS_SHADERS"); text != nullptr) {
-			for (const char* cursor = text; *cursor != '\0';) {
-				char*          end  = nullptr;
-				const uint64_t hash = std::strtoull(cursor, &end, 16);
-				if (end == cursor || end == nullptr) {
-					break;
-				}
-				result.hashes.push_back(hash);
-				cursor = *end == ',' ? end + 1 : end;
-			}
+		result.hashes = LiveSwitches::Hashes("KYTY_DEPTH_BIAS_SHADERS");
+		if (const auto text = LiveSwitches::Get("KYTY_DEPTH_BIAS_CONSTANT"); !text.empty()) {
+			result.constant = std::strtof(text.c_str(), nullptr);
 		}
-		if (const char* text = std::getenv("KYTY_DEPTH_BIAS_CONSTANT"); text != nullptr) {
-			result.constant = std::strtof(text, nullptr);
-		}
-		if (const char* text = std::getenv("KYTY_DEPTH_BIAS_SLOPE"); text != nullptr) {
-			result.slope = std::strtof(text, nullptr);
-		}
-		for (const auto hash: result.hashes) {
-			Log::WriteToConsoleAndLog(fmt::format("DepthBias: 0x{:016x} constant={} slope={}\n", hash,
-			                                      result.constant, result.slope));
+		if (const auto text = LiveSwitches::Get("KYTY_DEPTH_BIAS_SLOPE"); !text.empty()) {
+			result.slope = std::strtof(text.c_str(), nullptr);
 		}
 		return result;
-	}();
-	return bias;
+	});
+	return bias.Value();
 }
 
 // See KYTY_SKIP_DEPTH_RANGE in PrepareDrawRenderState.
@@ -943,28 +938,16 @@ static bool SkipDepthRange(uint64_t address) {
 // KYTY_SKIP_DEPTH_SHADERS=<hex hash>[,...]: narrows KYTY_SKIP_DEPTH_RANGE to draws whose vertex,
 // mesh or pixel shader has one of these hashes. Unset, every depth-only draw in the range drops.
 static bool SkipDepthShader(uint64_t shader, uint64_t ps) {
-	static const auto hashes = [] {
-		std::vector<uint64_t> list;
-		if (const char* text = std::getenv("KYTY_SKIP_DEPTH_SHADERS"); text != nullptr) {
-			const char* cursor = text;
-			while (*cursor != '\0') {
-				char*          end  = nullptr;
-				const uint64_t hash = std::strtoull(cursor, &end, 16);
-				if (end == cursor || end == nullptr) {
-					break;
-				}
-				list.push_back(hash);
-				Log::WriteToConsoleAndLog(fmt::format("SkipDepthShader: 0x{:016x}\n", hash));
-				if (*end != ',') {
-					break;
-				}
-				cursor = end + 1;
-			}
-		}
-		return list;
-	}();
-	return hashes.empty() || std::ranges::find(hashes, shader) != hashes.end() ||
-	       std::ranges::find(hashes, ps) != hashes.end();
+	static thread_local LiveSwitches::HashList hashes("KYTY_SKIP_DEPTH_SHADERS");
+	return hashes.Empty() || hashes.Contains(shader) || hashes.Contains(ps);
+}
+
+static uint64_t StageHash(const ShaderStageRuntime& stage) {
+	return stage.module != nullptr ? stage.module->info.shader_hash : 0;
+}
+
+static uint64_t PixelHash(const DrawRenderState& state) {
+	return state.ps_active ? StageHash(state.ps_input_info.stage) : 0;
 }
 
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
@@ -997,6 +980,9 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	// Vertex programs the host cannot run are not compiled.
 	if (state.vertex_info[0].stage.module == nullptr) {
 		NoteFrameDrop("program", draw, 0, 0);
+		return false;
+	}
+	if (SkippingWork(StageHash(state.vertex_info[0].stage)) || SkippingWork(PixelHash(state))) {
 		return false;
 	}
 	// An empty screen scissor rasterizes nothing in any viewport, so only vertex-stage buffer
@@ -1104,17 +1090,16 @@ static void CommitIndexBuffer(vk::CommandBuffer vk_buffer, const PreparedIndexBu
 
 // KYTY_TRACE_DRAWS=1: log every draw's state while an F9 / KYTY_TRACE_AT trace runs.
 static bool TraceDrawsActive() {
-	static const bool enabled = [] {
-		const char* text = std::getenv("KYTY_TRACE_DRAWS");
-		return text != nullptr && *text != '\0' && *text != '0';
-	}();
-	return enabled && TextureCacheTraceActive();
+	static thread_local LiveSwitches::Flag enabled("KYTY_TRACE_DRAWS");
+	return enabled.Value() && TextureCacheTraceActive();
 }
 
 static void LogDrawStateIfNeeded(const CommandBuffer& buffer, const DrawCallInfo& draw,
                                  const DrawRenderState& state, const DrawTargets& targets,
                                  uint32_t index_type_and_size, const void* index_addr) {
-	const bool tracing = TraceDrawsActive();
+	const bool tracing = TraceDrawsActive() ||
+	                     InspectingShader(StageHash(state.vertex_info[0].stage)) ||
+	                     InspectingShader(PixelHash(state));
 	if (!graphics_debug_dump_enabled() && !tracing) {
 		return;
 	}
@@ -1518,6 +1503,11 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	    state.ps_input_info.stage.module != nullptr &&
 	    ForceDepthAlways(state.ps_input_info.stage.module->info.shader_hash)) {
 		dynamic_state.SetDepthCompareOp(vk::CompareOp::eAlways);
+	}
+	if (m_targets.depth.depth_test_enable) {
+		const auto func =
+		    DiagnosticDepthFunc(StageHash(state.vertex_info[0].stage), PixelHash(state));
+		if (func) dynamic_state.SetDepthCompareOp(*func);
 	}
 	if (const auto& bias = GetDiagnosticDepthBias();
 	    !bias.hashes.empty() && m_targets.depth.depth_test_enable) {
