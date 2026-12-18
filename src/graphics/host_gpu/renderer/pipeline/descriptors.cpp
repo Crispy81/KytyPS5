@@ -738,10 +738,11 @@ TextureBinding RenderExecutor::ResolveTextureUncached(
 		}
 	}
 	const auto alignment = desc.info.DataAlignment();
-	if (desc.info.data.size == 0 || alignment == 0 ||
+	if (desc.info.data.size == 0 || alignment == 0 || !desc.info.data.Valid() ||
 	    (address & (static_cast<uint64_t>(alignment) - 1u)) != 0) {
 		// The texture cache cannot place a layout of no size or off its tiling alignment
-		// (Uncharted: Legacy of Thieves). Bind nothing, as for a null descriptor, and report the
+		// (Uncharted: Legacy of Thieves), nor one whose address is not guest memory (a stray T#
+		// in the same game). Bind nothing, as for a null descriptor, and report the
 		// descriptor once so the layout can be supported.
 		static std::mutex                   logged_mutex;
 		static std::unordered_set<uint64_t> logged;
@@ -751,11 +752,14 @@ TextureBinding RenderExecutor::ResolveTextureUncached(
 		if (logged.size() < 256 && logged.insert(key).second) {
 			LOGF("Warning: unsupported texture layout skipped: addr=0x%010" PRIx64 " size=0x%" PRIx64
 			     " alignment=0x%x %ux%ux%u layers=%u levels=%u base=%u tile=%u format=%s "
-			     "storage=%d heap=%d\n",
+			     "storage=%d heap=%d dwords=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",
 			     address, desc.info.data.size, alignment, width, height, desc.info.extent.depth,
 			     desc.info.resources.layers, desc.info.resources.levels, base_level,
 			     static_cast<uint32_t>(tile), vk::to_string(desc.info.pixel_format).c_str(),
-			     storage ? 1 : 0, resource.heap ? 1 : 0);
+			     storage ? 1 : 0, resource.heap ? 1 : 0, descriptor.fields[0],
+			     descriptor.fields[1], descriptor.fields[2], descriptor.fields[3],
+			     descriptor.fields[4], descriptor.fields[5], descriptor.fields[6],
+			     descriptor.fields[7]);
 		}
 		return {.layout = vk::ImageLayout::eGeneral};
 	}
