@@ -148,6 +148,17 @@ static void ApplyTitleDefaults() {
 		Config::ForceSharedMemoryFences();
 		Log::WriteToConsoleAndLog("Title defaults: groupshared memory fences for " + title_id + "\n");
 	}
+	// Uncharted: Legacy of Thieves Collection (PPSA05389): shader b48b2f95 samples a bindless
+	// table that holds cube probes beside 2D textures. The 2D entries failed specialization and
+	// the draw was skipped every frame (ull_11, 2026-12-18). Bind them as null instead.
+	if (title_id == "PPSA05389" && std::getenv("KYTY_NULL_MISMATCHED_IMAGES") == nullptr) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		_putenv_s("KYTY_NULL_MISMATCHED_IMAGES", "1");
+#else
+		setenv("KYTY_NULL_MISMATCHED_IMAGES", "1", 0);
+#endif
+		Log::WriteToConsoleAndLog("Title defaults: mismatched indirect image entries bound as null for " + title_id + "\n");
+	}
 	// The Last of Us Part I (PPSA03396) changes the protection of memory holding indirect
 	// dispatch arguments (sceKernelMtypeprotect) after the GPU caches started watching it. The
 	// host protection change dropped their write watches, so the CPU's later writes of the group
