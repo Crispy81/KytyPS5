@@ -1393,15 +1393,24 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 			            ? result_id
 			            : ImageId {}};
 		}
-		EXIT("TextureCache: unresolvable equal-address image overlap, address=0x%016" PRIx64
-		     " requested=%ux%u "
-		     "cached=%ux%u requested_size=0x%016" PRIx64 " cached_size=0x%016" PRIx64
-		     " type=%u/%u tile=%u/%u\n",
-		     requested.data.address, requested.resources.levels, requested.resources.layers,
-		     cached.info.resources.levels, cached.info.resources.layers, requested.data.size,
-		     cached.info.data.size, static_cast<uint32_t>(requested.type),
-		     static_cast<uint32_t>(cached.info.type), static_cast<uint32_t>(requested.tile_mode),
-		     static_cast<uint32_t>(cached.info.tile_mode));
+		// A recycled address: the new layout neither fits in nor contains the cached one (Uncharted
+		// PPSA05389 reuses a 9-mip texture's address for a 2-layer image). Start a new image,
+		// as for a mip layout mismatch above.
+		static std::atomic<uint32_t> warned {0};
+		if (warned.fetch_add(1, std::memory_order_relaxed) < 32u) {
+			LOGF("Warning: equal-address image overlap, new image: address=0x%016" PRIx64
+			     " requested=%ux%u cached=%ux%u requested_size=0x%016" PRIx64
+			     " cached_size=0x%016" PRIx64 " type=%u/%u tile=%u/%u\n",
+			     requested.data.address, requested.resources.levels, requested.resources.layers,
+			     cached.info.resources.levels, cached.info.resources.layers, requested.data.size,
+			     cached.info.data.size, static_cast<uint32_t>(requested.type),
+			     static_cast<uint32_t>(cached.info.type), static_cast<uint32_t>(requested.tile_mode),
+			     static_cast<uint32_t>(cached.info.tile_mode));
+		}
+		if (safe_to_delete) {
+			FreeImage(cached_id);
+		}
+		return {merged_id};
 	}
 
 	if (const auto view = requested.SubresourceOf(cached.info); view.mip >= 0) {
