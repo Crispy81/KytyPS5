@@ -1013,6 +1013,22 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			return SpecializationFail(fmt::format("image resource {} has an invalid class", i));
 		}
 		image.mip_count = ImageMipCount(base, descriptor);
+		// The same table runs past its last texture into other memory (Uncharted: Legacy of Thieves,
+		// format 52 in ull_12). Such a slot is no texture, so it must not skip the draw either.
+		if (image.indirect_root != ImageResource::NoIndirectImage && !NullImageDescriptor(descriptor) &&
+		    base.resource_class != ImageResourceClass::Storage && NullMismatchedIndirectImages()) {
+			const auto format =
+			    static_cast<Prospero::BufferFormat>((descriptor.dwords[1] >> 20u) & 0x1ffu);
+			if (DescriptorDimension(descriptor, base.dimension) == Decoder::ImageDimension::Unknown ||
+			    Prospero::SampledTextureNumericClass(Prospero::RemapTextureFormat(format)) ==
+			        Prospero::TextureNumericClass::Unsupported) {
+				SpecializationNote(
+				    fmt::format("indirect image table at pc 0x{:08x} has entries that are no textures "
+				                "(bound as null)", base.first_use_pc));
+				snapshot.images[i].dwords.fill(0u);
+				image.mip_count = ImageMipCount(base, descriptor);
+			}
+		}
 		// A null T# reads zero; it keeps the dimension and cube its instructions declare.
 		if (NullImageDescriptor(descriptor)) {
 			image.numeric_class = base.atomic ? Prospero::TextureNumericClass::Uint

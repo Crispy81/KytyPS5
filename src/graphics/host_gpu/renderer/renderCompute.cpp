@@ -460,6 +460,8 @@ static void CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stag
 // KYTY_PROBE_PATHS=<hex hash>|<A>+<B>:<N>[,...]: before each dispatch of that shader, read the
 // 64-bit pointer at (user SGPR pair s0:s1) + A, then N dwords at pointer + B, and log them with
 // their GPU-written state (first 16 dispatches, then those holding NaN or infinity).
+// KYTY_PROBE_PATHS_ALWAYS=1 logs every dispatch. KYTY_PROBE_PATHS_SYNC=1 uploads those dwords again
+// before each dispatch: if that changes the picture, the GPU copy of CPU-written memory is stale.
 static void ProbePaths(RenderContext& context, const HW::UserSgprInfo& sgpr, uint64_t hash) {
 	struct Path {
 		uint64_t table_offset = 0;
@@ -492,6 +494,12 @@ static void ProbePaths(RenderContext& context, const HW::UserSgprInfo& sgpr, uin
 	}();
 	(void)parsed;
 	if (target == 0 || hash != target) return;
+	const auto enabled = [](const char* name) {
+		const char* text = std::getenv(name);
+		return text != nullptr && *text != '\0' && *text != '0';
+	};
+	static const bool always   = enabled("KYTY_PROBE_PATHS_ALWAYS");
+	static const bool resync   = enabled("KYTY_PROBE_PATHS_SYNC");
 	static uint32_t dispatches = 0;
 	static uint32_t logged     = 0;
 	dispatches++;
@@ -511,16 +519,19 @@ static void ProbePaths(RenderContext& context, const HW::UserSgprInfo& sgpr, uin
 			text += fmt::format(" [{:#x}]+{:#x}=@{:#x}:unreadable", path.table_offset, path.offset, address);
 			continue;
 		}
-		const bool gpu = context.GetBufferCache().IsRegionGpuModified(address, path.count * 4u);
-		text += fmt::format(" [{:#x}]+{:#x}=@{:#x}{}:", path.table_offset, path.offset, address,
-		                    gpu ? "(gpu)" : "");
+		auto&      buffers = context.GetBufferCache();
+		const bool gpu     = buffers.IsRegionGpuModified(address, path.count * 4u);
+		const bool backed  = buffers.IsRegionRegistered(address, path.count * 4u);
+		if (resync) buffers.ForceCpuResync(address, path.count * 4u);
+		text += fmt::format(" [{:#x}]+{:#x}=@{:#x}{}{}:", path.table_offset, path.offset, address,
+		                    gpu ? "(gpu)" : "", backed ? "" : "(unregistered)");
 		for (uint32_t i = 0; i < path.count; i++) {
 			const float value = std::bit_cast<float>(words[i]);
 			special = special || std::isnan(value) || std::isinf(value);
 			text += fmt::format(" {:08x}({:g})", words[i], value);
 		}
 	}
-	if (dispatches <= 16 || (special && logged++ < 400)) {
+	if (always || dispatches <= 16 || (special && logged++ < 400)) {
 		LOGF("ProbePaths: shader %016" PRIx64 " dispatch=%u frame=%u special=%d%s\n", hash, dispatches,
 		     static_cast<uint32_t>(context.GetGpu().GetFrameNum()), special ? 1 : 0, text.c_str());
 	}
