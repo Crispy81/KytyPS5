@@ -44,6 +44,11 @@ RenderExecutor::~RenderExecutor() {
 	device.destroyPipeline(m_htile_pipeline, nullptr);
 	device.destroyPipelineLayout(m_htile_pipeline_layout, nullptr);
 	device.destroyDescriptorSetLayout(m_htile_descriptor_layout, nullptr);
+	for (const auto& entry: m_tile_clear_pipelines) {
+		device.destroyPipeline(entry.second, nullptr);
+	}
+	device.destroyPipelineLayout(m_tile_clear_pipeline_layout, nullptr);
+	device.destroyDescriptorSetLayout(m_tile_clear_descriptor_layout, nullptr);
 }
 
 bool RenderExecutor::Upscale(vk::CommandBuffer command, const Pssr::Request& request,

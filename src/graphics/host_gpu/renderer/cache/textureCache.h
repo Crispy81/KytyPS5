@@ -115,6 +115,12 @@ public:
 	// Remembers a uniform fill of memory no depth image uses as HTile. A depth target that takes
 	// exactly this range as its HTile in this frame or the next starts cleared.
 	void NoteMetaFill(uint64_t address, uint64_t size, uint32_t value);
+	// Remembers that a compute shader wrote the whole HTile of one depth slice, tile by tile. The
+	// first draw to that slice in this frame or the next takes it and applies the cleared tiles.
+	void               NoteTileClears(uint64_t address, uint64_t size);
+	[[nodiscard]] bool TakeTileClears(uint64_t address, uint64_t size);
+	// The up-to-date live depth image, and its layer, whose HTile slice is exactly this range.
+	[[nodiscard]] std::pair<ImageId, uint32_t> HtileSliceImage(uint64_t address, uint64_t size);
 
 	// Returns true when GPU-written image data was queued for write-back: the caller must finish
 	// the GPU work and its priority operations before the range is unmapped.
@@ -346,6 +352,7 @@ private:
 		uint64_t tick = 0;
 	};
 	std::map<uint64_t, MetaFill>                      m_meta_fills;
+	std::map<uint64_t, MetaFill>                      m_tile_clears;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t                                          m_trigger_gc_memory  = 0;
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;

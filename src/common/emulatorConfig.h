@@ -108,6 +108,7 @@ struct ConfigOptions {
 	bool                   htile_pending_fills         = false;
 	bool                   htile_clear_writes          = false;
 	bool                   htile_from_depth            = false;
+	bool                   htile_tile_clears           = false;
 	uint32_t               unbounded_image_table_rows  = 0;
 	bool                   branch_phi_descriptors      = false;
 	bool                   invariant_vertex_position   = false;
@@ -231,6 +232,10 @@ void ForceHtileClearWrites();
 // depth image: each tile's nearest and farthest depth.
 bool HtileFromDepthEnabled();
 void ForceHtileFromDepth();
+// A compute shader that clears the HTile of a depth slice tile by tile (from a mask of the tiles
+// in use) also clears those tiles of the depth image.
+bool HtileTileClearsEnabled();
+void ForceHtileTileClears();
 // Per-title defaults: rows given to a shader's image table whose key nothing bounds (0 = off).
 uint32_t UnboundedImageTableRows();
 void     ForceUnboundedImageTableRows(uint32_t rows);

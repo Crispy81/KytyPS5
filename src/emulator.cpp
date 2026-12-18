@@ -208,6 +208,12 @@ static void ApplyTitleDefaults() {
 		// compute shader reads the HTile, it is built from the depth image.
 		Config::ForceHtileFromDepth();
 		Log::WriteToConsoleAndLog("Title defaults: HTile built from depth before compute reads for " + title_id + "\n");
+		// Every frame it clears its sun shadow map tile by tile: a compute shader writes the HTile
+		// from a mask of the tiles in use. That clear never reached the depth image, so the map
+		// kept the nearest depth of every earlier frame: sunlight switching off and on as the
+		// camera sways (ull_14, 2026-12-18).
+		Config::ForceHtileTileClears();
+		Log::WriteToConsoleAndLog("Title defaults: per-tile HTile clears reach the depth for " + title_id + "\n");
 		// Its decal pixel shaders pick a texture from a table at a raw address by an index read
 		// from vertex data; nothing in the shader bounds it, so resource tracking stopped.
 		Config::ForceUnboundedImageTableRows(4096);

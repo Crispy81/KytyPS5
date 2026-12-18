@@ -20,6 +20,8 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/guest_gpu/tile.h"
+#include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
+#include "gpu_blit_shaders/gpu_depth_from_htile_spv.h"
 #include "gpu_blit_shaders/gpu_htile_from_depth_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
@@ -435,6 +437,219 @@ void RenderExecutor::BuildHtileFromDepth(CommandBuffer& buffer, const ShaderStag
 			     info.HasSeparateStencil() ? " stencil" : "");
 		}
 	}
+}
+
+// A compute shader with one write-only buffer and one image (the mask) that covers exactly one
+// depth slice's HTile clears that slice tile by tile. The host depth image keeps no HTile, so the
+// cleared tiles are drawn into it, or depth of earlier frames stays (Naughty Dog's shadow maps).
+void RenderExecutor::NoteHtileTileClears(CommandBuffer& buffer, const ShaderStageRuntime& stage) {
+	if (!Config::HtileTileClearsEnabled()) return;
+	const auto& info = stage.module->info.info;
+	if (info.buffers.size() != 1 || info.images.size() != 1 || !info.has_bitwise_xor ||
+	    !info.buffers[0].written || info.buffers[0].read || info.images[0].written ||
+	    stage.resources->buffers.size() != 1) {
+		return;
+	}
+	const auto descriptor =
+	    DecodeNativeDescriptor<ShaderBufferResource>(stage.resources->buffers[0]);
+	const uint64_t base  = descriptor.Base48();
+	const uint64_t size  = descriptor.GetSize();
+	auto&          cache = m_context.GetTextureCache();
+	if (base == 0 || size == 0) return;
+	// These words replace a whole-slice clear still pending. The depth image may appear only with
+	// the first draw, so that draw applies them too.
+	(void)cache.ClearMetaSlices(base, size, false);
+	cache.NoteTileClears(base, size);
+	const auto [id, layer] = cache.HtileSliceImage(base, size);
+	if (id) {
+		DrawTileClears(buffer, id, layer, base, size);
+		cache.MarkGpuWritten(id);
+	}
+	static std::atomic_uint logged = 0;
+	if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+		LOGF("HTile cleared by tile: shader=0x%016" PRIx64 " addr=0x%016" PRIx64 " size=0x%" PRIx64
+		     " image %d layer %u\n",
+		     stage.module->info.shader_hash, base, size, id ? static_cast<int>(id.index) : -1,
+		     layer);
+	}
+}
+
+void RenderExecutor::ApplyPendingTileClears(CommandBuffer& buffer, const RenderDepthInfo& depth) {
+	if (!Config::HtileTileClearsEnabled() || !depth.image_id) return;
+	const auto& info  = depth.desc.info;
+	const auto& view  = depth.desc.view_info;
+	uint32_t    slice = 0;
+	if (info.metadata.kind != ImageMetadataKind::Htile || info.samples != 1 ||
+	    !TileGetHtileSliceSize(info.extent.width, info.extent.height, slice) || slice == 0) {
+		return;
+	}
+	auto& cache = m_context.GetTextureCache();
+	for (uint32_t layer = view.base_layer; layer < view.base_layer + view.layer_count; ++layer) {
+		const uint64_t address = info.metadata.range.address + uint64_t {slice} * layer;
+		if (!cache.TakeTileClears(address, slice)) continue;
+		// Uploads what the guest wrote to the image first.
+		(void)cache.FindDepthTarget(depth.image_id, depth.desc);
+		DrawTileClears(buffer, depth.image_id, layer, address, slice);
+		static std::atomic_uint logged = 0;
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+			LOGF("HTile tile clear applied: addr=0x%016" PRIx64 " image %u %ux%u layer %u\n",
+			     address, static_cast<uint32_t>(depth.image_id.index), info.extent.width,
+			     info.extent.height, layer);
+		}
+	}
+}
+
+void RenderExecutor::DrawTileClears(CommandBuffer& buffer, ImageId id, uint32_t layer,
+                                    uint64_t address, uint64_t size) {
+	auto& graphics = m_context.GetGraphics();
+	auto [htile, offset] = m_context.GetBufferCache().ObtainBuffer(address, size, false);
+	auto&       image = m_context.GetTextureCache().GetImage(id);
+	const auto& info  = image.info;
+	if (m_tile_clear_pipeline_layout == nullptr) {
+		const vk::DescriptorSetLayoutBinding binding {0, vk::DescriptorType::eStorageBuffer, 1,
+		                                              vk::ShaderStageFlagBits::eFragment};
+		vk::DescriptorSetLayoutCreateInfo descriptor_info {};
+		descriptor_info.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+		descriptor_info.bindingCount = 1;
+		descriptor_info.pBindings    = &binding;
+		RequireVulkanSuccess(graphics.device.createDescriptorSetLayout(
+		                         &descriptor_info, nullptr, &m_tile_clear_descriptor_layout),
+		                     "create HTile tile clear descriptor layout");
+		const vk::PushConstantRange push {vk::ShaderStageFlagBits::eFragment, 0,
+		                                  3 * sizeof(uint32_t)};
+		vk::PipelineLayoutCreateInfo layout_info {};
+		layout_info.setLayoutCount         = 1;
+		layout_info.pSetLayouts            = &m_tile_clear_descriptor_layout;
+		layout_info.pushConstantRangeCount = 1;
+		layout_info.pPushConstantRanges    = &push;
+		RequireVulkanSuccess(graphics.device.createPipelineLayout(&layout_info, nullptr,
+		                                                          &m_tile_clear_pipeline_layout),
+		                     "create HTile tile clear pipeline layout");
+	}
+	const auto format   = info.pixel_format;
+	const auto cached   = std::ranges::find(m_tile_clear_pipelines, format,
+	                                        &std::pair<vk::Format, vk::Pipeline>::first);
+	vk::Pipeline pipeline = nullptr;
+	if (cached != m_tile_clear_pipelines.end()) {
+		pipeline = cached->second;
+	} else {
+		const auto vertex   = CompileSPV(GPU_BLIT_FS_TRIANGLE_SPV, graphics.device);
+		const auto fragment = CompileSPV(GPU_DEPTH_FROM_HTILE_SPV, graphics.device);
+		std::array<vk::PipelineShaderStageCreateInfo, 2> stages {};
+		stages[0].stage  = vk::ShaderStageFlagBits::eVertex;
+		stages[0].module = vertex;
+		stages[0].pName  = "main";
+		stages[1].stage  = vk::ShaderStageFlagBits::eFragment;
+		stages[1].module = fragment;
+		stages[1].pName  = "main";
+		vk::PipelineVertexInputStateCreateInfo   vertex_input {};
+		vk::PipelineInputAssemblyStateCreateInfo input_assembly {};
+		input_assembly.topology = vk::PrimitiveTopology::eTriangleList;
+		vk::PipelineViewportStateCreateInfo viewport_state {};
+		viewport_state.viewportCount = 1;
+		viewport_state.scissorCount  = 1;
+		vk::PipelineRasterizationStateCreateInfo rasterization {};
+		rasterization.lineWidth = 1.0f;
+		vk::PipelineMultisampleStateCreateInfo multisample {};
+		multisample.rasterizationSamples = vk::SampleCountFlagBits::e1;
+		vk::PipelineDepthStencilStateCreateInfo depth_state {};
+		depth_state.depthTestEnable  = VK_TRUE;
+		depth_state.depthWriteEnable = VK_TRUE;
+		depth_state.depthCompareOp   = vk::CompareOp::eAlways;
+		vk::PipelineColorBlendStateCreateInfo color_blend {};
+		const std::array dynamic_states {vk::DynamicState::eViewport, vk::DynamicState::eScissor};
+		vk::PipelineDynamicStateCreateInfo dynamic {};
+		dynamic.dynamicStateCount = static_cast<uint32_t>(dynamic_states.size());
+		dynamic.pDynamicStates    = dynamic_states.data();
+		vk::PipelineRenderingCreateInfo rendering_info {};
+		rendering_info.depthAttachmentFormat = format;
+		vk::GraphicsPipelineCreateInfo create {};
+		create.pNext               = &rendering_info;
+		create.stageCount          = static_cast<uint32_t>(stages.size());
+		create.pStages             = stages.data();
+		create.pVertexInputState   = &vertex_input;
+		create.pInputAssemblyState = &input_assembly;
+		create.pViewportState      = &viewport_state;
+		create.pRasterizationState = &rasterization;
+		create.pMultisampleState   = &multisample;
+		create.pDepthStencilState  = &depth_state;
+		create.pColorBlendState    = &color_blend;
+		create.pDynamicState       = &dynamic;
+		create.layout              = m_tile_clear_pipeline_layout;
+		RequireVulkanSuccess(
+		    graphics.device.createGraphicsPipelines(nullptr, 1, &create, nullptr, &pipeline),
+		    "create HTile tile clear pipeline");
+		graphics.device.destroyShaderModule(vertex, nullptr);
+		graphics.device.destroyShaderModule(fragment, nullptr);
+		m_tile_clear_pipelines.emplace_back(format, pipeline);
+	}
+	ImageViewInfo view_info {};
+	view_info.format      = format;
+	view_info.type        = vk::ImageViewType::e2D;
+	view_info.aspect      = vk::ImageAspectFlagBits::eDepth;
+	view_info.base_layer  = layer;
+	view_info.layer_count = 1;
+	view_info.usage       = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+	const auto view = image.FindView(view_info);
+	if (!view) return;
+
+	buffer.EndRendering();
+	const auto     command = buffer.Handle();
+	constexpr auto layout  = vk::ImageLayout::eDepthStencilAttachmentOptimal;
+	constexpr auto access  = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+	                        vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+	image.Transit(layout, access, ImageSubresourceRange {0, 1, layer, 1}, command);
+	constexpr auto memory = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	const vk::MemoryBarrier before {.srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+	                                .dstAccessMask = memory};
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                        vk::PipelineStageFlagBits::eAllGraphics, {}, 1, &before, 0, nullptr, 0,
+	                        nullptr);
+	vk::RenderingAttachmentInfo depth_attachment {};
+	depth_attachment.imageView   = view;
+	depth_attachment.imageLayout = layout;
+	depth_attachment.loadOp      = vk::AttachmentLoadOp::eLoad;
+	depth_attachment.storeOp     = vk::AttachmentStoreOp::eStore;
+	vk::RenderingInfo rendering {};
+	rendering.renderArea.extent.width  = info.extent.width;
+	rendering.renderArea.extent.height = info.extent.height;
+	rendering.layerCount               = 1;
+	rendering.pDepthAttachment         = &depth_attachment;
+	command.beginRendering(&rendering);
+	// 256 bytes is the largest storage buffer offset alignment Vulkan allows.
+	const uint64_t                 aligned = offset & ~uint64_t {255};
+	const vk::DescriptorBufferInfo buffer_info {htile->Handle(), aligned, offset - aligned + size};
+	vk::WriteDescriptorSet         write {};
+	write.dstBinding      = 0;
+	write.descriptorCount = 1;
+	write.descriptorType  = vk::DescriptorType::eStorageBuffer;
+	write.pBufferInfo     = &buffer_info;
+	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, m_tile_clear_pipeline_layout, 0,
+	                             1, &write);
+	const std::array<uint32_t, 3> parameters {static_cast<uint32_t>((offset - aligned) / 4),
+	                                          (info.extent.width + 1023u) / 1024u, layer};
+	command.pushConstants(m_tile_clear_pipeline_layout, vk::ShaderStageFlagBits::eFragment, 0,
+	                      sizeof(parameters), parameters.data());
+	command.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+	const vk::Viewport viewport {0.0f,
+	                             0.0f,
+	                             static_cast<float>(info.extent.width),
+	                             static_cast<float>(info.extent.height),
+	                             0.0f,
+	                             1.0f};
+	const vk::Rect2D   scissor {{0, 0}, {info.extent.width, info.extent.height}};
+	command.setViewport(0, 1, &viewport);
+	command.setScissor(0, 1, &scissor);
+	command.draw(3, 1, 0, 0);
+	command.endRendering();
+	const vk::MemoryBarrier after {.srcAccessMask =
+	                                   vk::AccessFlagBits::eDepthStencilAttachmentWrite,
+	                               .dstAccessMask = memory};
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eAllGraphics,
+	                        vk::PipelineStageFlagBits::eAllCommands, {}, 1, &after, 0, nullptr, 0,
+	                        nullptr);
+	// This pipeline's static state invalidates the guest draws' dynamic state.
+	m_context.GetCommandScheduler().GetDynamicState().Invalidate();
 }
 
 // Global loads read pages without a buffer as zero. Cache the 32 KiB after each base the shader
@@ -1014,6 +1229,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	ResetBindings();
+	NoteHtileTileClears(buffer, input_info.stage);
 	if (m_context.GetBufferCache().TakeEagerFlush()) {
 		m_context.GetCommandScheduler().Flush();
 	}

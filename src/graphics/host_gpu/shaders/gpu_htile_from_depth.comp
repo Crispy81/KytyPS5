@@ -23,6 +23,12 @@ uint TileOffset(uint x, uint y) {
 	return offset ^ ((x << 5) & 0x4300u) ^ ((x << 4) & 0x1400u) ^ ((x << 6) & 0x800u);
 }
 
+// The slice's low bits swizzle the address too.
+uint LayerSwizzle(uint layer) {
+	return ((layer << 5) & 0x100u) | ((layer << 7) & 0x200u) | ((layer << 9) & 0x400u) |
+	       ((layer << 11) & 0x800u);
+}
+
 void main() {
 	const uvec2 origin = gl_GlobalInvocationID.xy * 8u;
 	const uint  layer  = gl_GlobalInvocationID.z;
@@ -45,5 +51,5 @@ void main() {
 	                                           : (max_z << 18) | (min_z << 4) | 0xfu;
 	const uint block = (origin.x >> 10) + parameters.pitch_blocks * (origin.y >> 9);
 	htile.words[parameters.base_word + layer * parameters.slice_words + block * 8192u +
-	            (TileOffset(origin.x, origin.y) >> 2)] = word;
+	            ((TileOffset(origin.x, origin.y) ^ LayerSwizzle(layer)) >> 2)] = word;
 }

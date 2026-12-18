@@ -1019,6 +1019,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		}
 	}
 	ResolveRenderDepthTarget(buffer, targets.depth);
+	ApplyPendingTileClears(buffer, targets.depth);
 	// KYTY_SKIP_DEPTH_RANGE=<hex addr>+<hex size>[,...]: diagnostic, drops depth-only draws whose
 	// depth target lies in a range (for example a shadow atlas) to see what they contribute.
 	if (targets.color_count == 0 && targets.depth.image_id &&

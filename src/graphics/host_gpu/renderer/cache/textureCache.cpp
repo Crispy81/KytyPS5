@@ -3261,6 +3261,47 @@ void TextureCache::NoteMetaFill(uint64_t address, uint64_t size, uint32_t value)
 	m_meta_fills[address] = {size, m_gc_tick};
 }
 
+void TextureCache::NoteTileClears(uint64_t address, uint64_t size) {
+	std::scoped_lock lock {m_lock};
+	if (m_tile_clears.size() >= 256) {
+		std::erase_if(m_tile_clears,
+		              [&](const auto& entry) { return m_gc_tick - entry.second.tick > 1; });
+	}
+	m_tile_clears[address] = {size, m_gc_tick};
+}
+
+bool TextureCache::TakeTileClears(uint64_t address, uint64_t size) {
+	std::scoped_lock lock {m_lock};
+	const auto       found = m_tile_clears.find(address);
+	if (found == m_tile_clears.end()) {
+		return false;
+	}
+	const auto clear = found->second;
+	m_tile_clears.erase(found);
+	return clear.size == size && m_gc_tick - clear.tick <= 1;
+}
+
+std::pair<ImageId, uint32_t> TextureCache::HtileSliceImage(uint64_t address, uint64_t size) {
+	std::scoped_lock lock {m_lock};
+	auto             meta = m_surface_metas.upper_bound(address);
+	if (meta == m_surface_metas.begin() || size == 0) {
+		return {};
+	}
+	--meta;
+	const uint64_t offset = address - meta->first;
+	const auto*    image  = m_slot_images.try_get(meta->second.owner);
+	uint32_t       slice  = 0;
+	if (image == nullptr || !image->registered || image->depth_id || !image->info.IsDepth() ||
+	    image->info.samples != 1 || image->info.metadata.kind != ImageMetadataKind::Htile ||
+	    image->info.metadata.range.address != meta->first || !image->IsGpuModified() ||
+	    image->IsCpuDirty() || image->IsBufferModified() || image->backing.image == nullptr ||
+	    !TileGetHtileSliceSize(image->info.extent.width, image->info.extent.height, slice) ||
+	    slice != size || offset % size != 0 || offset / size >= image->info.resources.layers) {
+		return {};
+	}
+	return {meta->second.owner, static_cast<uint32_t>(offset / size)};
+}
+
 bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
 	std::scoped_lock lock {m_lock};
 	const auto       found = m_surface_metas.find(address);

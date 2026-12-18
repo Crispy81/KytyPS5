@@ -336,6 +336,19 @@ void ForceHtileFromDepth() {
 	g_config->htile_from_depth = true;
 }
 
+bool HtileTileClearsEnabled() {
+	// KYTY_HTILE_TILE_CLEARS=1 turns it on for any title, =0 off.
+	static const int env = [] {
+		const char* text = std::getenv("KYTY_HTILE_TILE_CLEARS");
+		return text == nullptr || *text == '\0' ? -1 : (*text != '0' ? 1 : 0);
+	}();
+	return env >= 0 ? env == 1 : g_config->htile_tile_clears;
+}
+
+void ForceHtileTileClears() {
+	g_config->htile_tile_clears = true;
+}
+
 void ForceStencilRawReads() {
 	g_config->stencil_raw_reads = true;
 }
