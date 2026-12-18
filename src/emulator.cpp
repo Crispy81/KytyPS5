@@ -161,6 +161,17 @@ static void ApplyTitleDefaults() {
 #endif
 		Log::WriteToConsoleAndLog("Title defaults: mismatched indirect image entries bound as null for " + title_id + "\n");
 	}
+	// The Last of Us Part I (PPSA03396) draws the truck's rear-view mirror, a whole scene, into a
+	// small target. The GPU thread compiled its materials one by one: 40 s freezes (tlou56,
+	// 2026-12-19). Let them pop in from the background like the main view.
+	if (title_id == "PPSA03396" && std::getenv("KYTY_ASYNC_SMALL_SCENES") == nullptr) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		_putenv_s("KYTY_ASYNC_SMALL_SCENES", "1");
+#else
+		setenv("KYTY_ASYNC_SMALL_SCENES", "1", 0);
+#endif
+		Log::WriteToConsoleAndLog("Title defaults: small scene views compile in the background for " + title_id + "\n");
+	}
 	// The Last of Us Part I (PPSA03396) changes the protection of memory holding indirect
 	// dispatch arguments (sceKernelMtypeprotect) after the GPU caches started watching it. The
 	// host protection change dropped their write watches, so the CPU's later writes of the group

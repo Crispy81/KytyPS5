@@ -950,6 +950,16 @@ static uint64_t PixelHash(const DrawRenderState& state) {
 	return state.ps_active ? StageHash(state.ps_input_info.stage) : 0;
 }
 
+// KYTY_ASYNC_SMALL_SCENES=1: depth-tested geometry in small colour targets compiles in the
+// background like the main scene (title default for PPSA03396, see ApplyTitleDefaults).
+static bool AsyncSmallScenes() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_ASYNC_SMALL_SCENES");
+		return text != nullptr && text[0] == '1';
+	}();
+	return enabled;
+}
+
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
                                             DrawRenderState& state) {
 	m_context.GetImageHeap().BeginDraw();
@@ -966,7 +976,11 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		const bool  full_screen  = draw.index_count != 0 && draw.index_count <= 6u &&
 		                         draw.instance_count <= 1u;
 		auto&       cache = m_context.GetPipelineCache();
-		cache.SetSyncCompile(small_target || full_screen);
+		// A mirror or another small view draws whole scenes into a small target. Its geometry is
+		// depth tested, which the feedback passes above never are.
+		const bool  small_scene = small_target && !full_screen && AsyncSmallScenes() &&
+		                         buffer.GetRegisters().GetDepthControl().z_enable;
+		cache.SetSyncCompile(full_screen || (small_target && !small_scene));
 		cache.GetGraphicsPrograms(buffer, state);
 	}
 	if (TextureCacheTraceActive()) {

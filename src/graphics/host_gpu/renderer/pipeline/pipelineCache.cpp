@@ -312,22 +312,28 @@ struct PipelineCache::PendingModule {
 	PipelineWorkers::Handle task;
 };
 
-template <typename InputInfo>
-ShaderModule* PipelineCache::CompileModuleAsync(Program& program, const ProgramKey& key,
-                                                ShaderRecompiler::CompileOptions       options,
-                                                ShaderRecompiler::TranslateResult      translated,
-                                                ShaderRecompiler::IR::PushData::Window push_data,
-                                                const InputInfo&                       input_info) {
-	// One job per program, specialization, push-data window and callee code.
+// Names one compile job: a program, its specialization, push-data window and callee code.
+static uint64_t ModuleJob(const auto& program, const auto& key,
+                          const ShaderRecompiler::IR::PushData::Window& push_data) {
 	ShaderRecompiler::IR::Writer inputs;
 	ShaderRecompiler::IR::IoAll(inputs, key.stage, key.hash, key.user_data_count, key.static_state,
 	                            0u, program.specialization);
 	inputs.Raw(&push_data, sizeof(push_data));
 	const auto function_code = program.FunctionCode();
 	inputs.Raw(function_code.data(), function_code.size_bytes());
-	const Program* const program_address = &program;
+	const auto* const program_address = &program;
 	inputs.Raw(&program_address, sizeof(program_address));
-	const auto job = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
+	return XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
+}
+
+template <typename InputInfo>
+ShaderModule* PipelineCache::CompileModuleAsync(Program& program, const ProgramKey& key,
+                                                ShaderRecompiler::CompileOptions       options,
+                                                ShaderRecompiler::TranslateResult      translated,
+                                                ShaderRecompiler::IR::PushData::Window push_data,
+                                                const InputInfo&                       input_info) {
+	const auto function_code = program.FunctionCode();
+	const auto job           = ModuleJob(program, key, push_data);
 	if (const auto found = m_pending_modules.find(job); found != m_pending_modules.end()) {
 		// A draw that must not be dropped compiles a still-queued job itself.
 		if (m_sync_compile) {
@@ -746,6 +752,13 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		}
 		if (module != nullptr) return bind(*module);
 		if (cached.materialize_failed) return nullptr;
+		// A worker is compiling this very module: skip the draw without translating again.
+		if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+			if (!m_sync_compile && !source_changed && !m_pending_modules.empty() &&
+			    m_pending_modules.contains(ModuleJob(cached, entry->first, push_data))) {
+				return nullptr;
+			}
+		}
 	}
 
 	options.shader_hash     = params.hash;
@@ -1637,7 +1650,21 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
+		const auto begin = std::chrono::steady_clock::now();
 		CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+		// The GPU thread waited for this one: say what was drawn, to tell which passes stall.
+		const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+		                    std::chrono::steady_clock::now() - begin).count();
+		static uint32_t logged = 0;
+		if (ms >= 50 && logged < 300) {
+			logged++;
+			const auto& rt = ctx.GetRenderTarget(0);
+			LOGF("SyncPipeline: %u ms, target=0x%016" PRIx64 " %ux%u z_test=%d ps=0x%016" PRIx64 "\n",
+			     static_cast<uint32_t>(ms), static_cast<uint64_t>(rt.base.addr),
+			     static_cast<uint32_t>(rt.attrib2.width) + 1u,
+			     static_cast<uint32_t>(rt.attrib2.height) + 1u, ctx.GetDepthControl().z_enable ? 1 : 0,
+			     ps_active ? ps_input_info.stage.module->info.shader_hash : uint64_t {0});
+		}
 	}
 	StorePipeline(key);
 	CheckpointDriverCache();
