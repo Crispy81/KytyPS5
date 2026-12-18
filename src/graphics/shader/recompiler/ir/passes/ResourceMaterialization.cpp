@@ -15,6 +15,7 @@
 #include <array>
 #include <bit>
 #include <cstdio>
+#include <cstdlib>
 #include <fmt/format.h>
 #include <functional>
 #include <numeric>
@@ -43,6 +44,21 @@ bool SpecializationFail(std::string_view message) {
 		sink(message);
 	}
 	return false;
+}
+
+// A recovered problem: logged (capped per message by the sink) but not printed on every call.
+void SpecializationNote(std::string_view message) {
+	if (const auto sink = g_specialization_failure_sink.load(std::memory_order_relaxed)) {
+		sink(message);
+	}
+}
+
+bool StrictIndirectImages() {
+	static const bool strict = [] {
+		const char* text = std::getenv("KYTY_STRICT_INDIRECT_IMAGES");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return strict;
 }
 
 Decoder::ImageDimension DescriptorDimension(const DescriptorValue&  descriptor,
@@ -1208,7 +1224,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			    (!storage_swizzle && image.shader_swizzle != image_class.shader_swizzle)) {
 				const auto& got  = snapshot.images[candidate].dwords;
 				const auto& want = snapshot.images[exemplar].dwords;
-				return SpecializationFail(fmt::format(
+				auto message = fmt::format(
 				    "indirect image table at pc 0x{:08x} has incompatible candidates: base dim={} "
 				    "exemplar {} dim={} cube={} fmt={} swz={:#x} dw1={:08x} dw3={:08x}; "
 				    "candidate {} dim={} cube={} fmt={} swz={:#x} dw1={:08x} dw3={:08x}",
@@ -1216,7 +1232,19 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 				    exemplar, static_cast<int>(image_class.dimension), image_class.cube,
 				    static_cast<int>(image_class.conversion_format), image_class.shader_swizzle,
 				    want[1], want[3], candidate, static_cast<int>(image.dimension), image.cube,
-				    static_cast<int>(image.conversion_format), image.shader_swizzle, got[1], got[3]));
+				    static_cast<int>(image.conversion_format), image.shader_swizzle, got[1], got[3]);
+				if (StrictIndirectImages()) return SpecializationFail(message);
+				// A bindless table can mix types (Uncharted: Legacy of Thieves keeps cube probes beside
+				// 2D textures). The shader samples one type, so a candidate of another type is bound as
+				// null instead of skipping the whole draw. KYTY_STRICT_INDIRECT_IMAGES=1 skips it again.
+				SpecializationNote(message + " (bound as null)");
+				snapshot.images[candidate].dwords.fill(0u);
+				image.numeric_class     = image_class.numeric_class;
+				image.dimension         = image_class.dimension;
+				image.mip_count         = image_class.mip_count;
+				image.conversion_format = image_class.conversion_format;
+				image.shader_swizzle    = image_class.shader_swizzle;
+				image.cube              = image_class.cube;
 			}
 		}
 	}
