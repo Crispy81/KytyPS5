@@ -405,6 +405,37 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
             graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
             &allocation_info, &native_buffer, &m_allocation, &allocation_result));
 	}
+	const auto retry = [&] {
+		native_buffer = VK_NULL_HANDLE;
+		result        = static_cast<vk::Result>(vmaCreateBuffer(
+            graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
+            &allocation_info, &native_buffer, &m_allocation, &allocation_result));
+	};
+	// Joining guest buffers needs the old and the new copy at once, which may pass the budget for a
+	// moment (The Last of Us Part II: a 2 GiB buffer, tlou2_31).
+	if (result != vk::Result::eSuccess && graphics.FreePooledImages()) {
+		retry();
+	}
+	if (result != vk::Result::eSuccess) {
+		static std::atomic<uint32_t> logged {0};
+		const bool                   log = logged.fetch_add(1, std::memory_order_relaxed) < 8;
+		if (log) {
+			LOGF("Buffer allocation past the memory budget: guest 0x%016" PRIx64 " size=0x%" PRIx64
+			     " usage=%d\n",
+			     cpu_address, size, static_cast<int>(usage));
+			graphics.LogMemoryBudget();
+		}
+		allocation_info.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+		retry();
+		if (result != vk::Result::eSuccess && usage == MemoryUsage::DeviceLocal) {
+			allocation_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+			retry();
+			if (log) {
+				LOGF("Buffer allocation in system memory: %s\n",
+				     result == vk::Result::eSuccess ? "done" : "failed");
+			}
+		}
+	}
 	if (result != vk::Result::eSuccess) {
 		graphics.LogMemoryBudget();
 	}

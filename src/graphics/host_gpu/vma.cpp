@@ -407,6 +407,19 @@ uint64_t GraphicContext::GetPooledImageBytes() const {
 	return pool.bytes;
 }
 
+bool GraphicContext::FreePooledImages() const {
+	if (!ImagePoolEnabled() && !TargetPoolEnabled()) {
+		return false;
+	}
+	auto&            pool = GetImagePool();
+	std::scoped_lock lock(pool.mutex);
+	if (pool.bytes == 0) {
+		return false;
+	}
+	TrimImagePool(allocator, pool, std::chrono::seconds(0), true);
+	return true;
+}
+
 void GraphicContext::DeleteImage(VulkanImage& image) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image == nullptr || image.allocation == nullptr);

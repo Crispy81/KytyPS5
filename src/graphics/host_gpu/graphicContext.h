@@ -133,6 +133,8 @@ struct GraphicContext {
 	                                   bool reusable = false, bool clears_recycled = false);
 	// Device memory of deleted images kept for reuse.
 	[[nodiscard]] uint64_t GetPooledImageBytes() const;
+	// Frees them; false when there were none.
+	bool                   FreePooledImages() const;
 	void                   DeleteImage(VulkanImage& image);
 
 	uint32_t screen_width  = 0;

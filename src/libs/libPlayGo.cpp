@@ -10,6 +10,7 @@
 #include "loader/systemContent.h"
 
 #include <algorithm>
+#include <atomic>
 
 namespace Libs {
 
@@ -140,7 +141,13 @@ int KYTY_SYSV_ABI PlayGoGetLocus(int handle, const uint16_t* chunk_ids, uint32_t
                                  int8_t* out_loci) {
 	PRINT_NAME();
 
-	LOGF("\t handle = %d\n", handle);
+	// Some games ask about every chunk in a loop, tens of thousands of lines a second.
+	static std::atomic<uint32_t> calls {0};
+	const bool log = calls.load(std::memory_order_relaxed) < 2048 &&
+	                 calls.fetch_add(1, std::memory_order_relaxed) < 2048;
+	if (log) {
+		LOGF("\t handle = %d\n", handle);
+	}
 
 	if (auto ret = validate_handle(handle); ret != OK) {
 		return ret;
@@ -153,7 +160,9 @@ int KYTY_SYSV_ABI PlayGoGetLocus(int handle, const uint16_t* chunk_ids, uint32_t
 	}
 
 	for (uint32_t i = 0; i < number_of_entries; i++) {
-		LOGF("\t chunk_ids[%u] = %" PRIu16 "\n", i, chunk_ids[i]);
+		if (log) {
+			LOGF("\t chunk_ids[%u] = %" PRIu16 "\n", i, chunk_ids[i]);
+		}
 
 		if (is_valid_chunk(chunk_ids[i])) {
 			out_loci[i] = PLAYGO_LOCUS_LOCAL_FAST;
