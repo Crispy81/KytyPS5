@@ -26,6 +26,7 @@
 #include "kernel/memory.h"
 #include "loader/systemContent.h"
 
+#include <chrono>
 #include <cinttypes>
 #include <mutex>
 #include <string>
@@ -503,7 +504,9 @@ namespace {
 
 // KYTY_TRACE_SRT=<hex hash>[,...]: during a trace, log the values the CPU walker read from guest
 // memory for those shaders' dispatches and draws (TraceSrt), which the shader sees as constants.
-bool TraceSrtWanted(uint64_t hash) {
+// KYTY_TRACE_SRT_ALWAYS=1: log those values on every dispatch and draw, not only during a trace
+// (follows a value over time, e.g. a light direction that drifts).
+bool TraceSrtWanted(uint64_t hash, bool any_time = false) {
 	static const std::vector<uint64_t> hashes = [] {
 		std::vector<uint64_t> list;
 		if (const char* text = std::getenv("KYTY_TRACE_SRT"); text != nullptr) {
@@ -517,7 +520,11 @@ bool TraceSrtWanted(uint64_t hash) {
 		}
 		return list;
 	}();
-	return !hashes.empty() && TextureCacheTraceActive() &&
+	static const bool always = [] {
+		const char* text = std::getenv("KYTY_TRACE_SRT_ALWAYS");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return !hashes.empty() && (TextureCacheTraceActive() || (any_time && always)) &&
 	       std::ranges::find(hashes, hash) != hashes.end();
 }
 
@@ -533,16 +540,20 @@ struct WalkerTraceScope {
 };
 
 void TraceSrtValues(uint64_t hash, const ShaderRecompiler::IR::ResourceSnapshot& resources) {
-	if (!TraceSrtWanted(hash)) {
+	if (!TraceSrtWanted(hash, true)) {
 		return;
 	}
+	static const auto start = std::chrono::steady_clock::now();
+	const auto        ms    = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - start)
+	                    .count();
 	std::string words;
 	words.reserve(resources.flattened_srt.size() * 9u);
 	for (const auto word: resources.flattened_srt) {
 		words += fmt::format(" {:08x}", word);
 	}
-	LOGF("TraceSrt shader=%016" PRIx64 " n=%zu:%s\n", hash, resources.flattened_srt.size(),
-	     words.c_str());
+	LOGF("TraceSrt shader=%016" PRIx64 " n=%zu t=%lld:%s\n", hash, resources.flattened_srt.size(),
+	     static_cast<long long>(ms), words.c_str());
 	std::string reads;
 	for (const auto& [address, size]: resources.specialization_reads) {
 		reads += fmt::format(" {:x}+{:x}", address, size);
