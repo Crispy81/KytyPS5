@@ -213,13 +213,17 @@ void ValidateShaderSpirv(const char* stage, uint64_t shader_hash,
 // KYTY_ASYNC_PIPELINES (on; =0 turns it off): new graphics pipelines are created on worker threads, and draws that
 // need one skip until it is ready, instead of the GPU thread stalling on the driver compile.
 // Resource specialization failures skip work; the first few of each go to the log users send.
+// The shader whose resources are being materialized on this thread, for the failure log.
+thread_local uint64_t t_materialize_hash = 0;
+
 void LogSpecializationFailure(std::string_view message) {
 	static std::mutex                               mutex;
 	static std::unordered_map<std::string, uint32_t> counts;
 	std::scoped_lock                                lock {mutex};
-	if (counts.size() < 512 && ++counts[std::string(message)] <= 3u) {
-		LOGF("Warning: shader resource specialization failed: %.*s\n",
-		     static_cast<int>(message.size()), message.data());
+	const auto key = fmt::format("{:016x} {}", t_materialize_hash, message);
+	if (counts.size() < 512 && ++counts[key] <= 3u) {
+		LOGF("Warning: shader resource specialization failed: shader=%016" PRIx64 " %.*s\n",
+		     t_materialize_hash, static_cast<int>(message.size()), message.data());
 	}
 }
 
@@ -710,6 +714,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	}
 	m_lookup_key.stage           = options.stage;
 	m_lookup_key.hash            = params.hash;
+	t_materialize_hash           = params.hash;
 	m_lookup_key.user_data_count = params.user_data_count;
 	// Trace capture: the decoded code of every shader the traced frames use.
 	if (TextureCacheTraceActive() && TraceCapture::Enabled() && !params.code.empty() &&

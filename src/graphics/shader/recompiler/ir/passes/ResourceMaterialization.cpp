@@ -1206,9 +1206,17 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			     !unfiltered_coordinates && !prefix_coordinates) ||
 			    image.conversion_format != image_class.conversion_format ||
 			    (!storage_swizzle && image.shader_swizzle != image_class.shader_swizzle)) {
-				return SpecializationFail(
-				    fmt::format("indirect image table at pc 0x{:08x} has incompatible candidates",
-				                program.info.images[root_index].first_use_pc));
+				const auto& got  = snapshot.images[candidate].dwords;
+				const auto& want = snapshot.images[exemplar].dwords;
+				return SpecializationFail(fmt::format(
+				    "indirect image table at pc 0x{:08x} has incompatible candidates: base dim={} "
+				    "exemplar {} dim={} cube={} fmt={} swz={:#x} dw1={:08x} dw3={:08x}; "
+				    "candidate {} dim={} cube={} fmt={} swz={:#x} dw1={:08x} dw3={:08x}",
+				    program.info.images[root_index].first_use_pc, static_cast<int>(base.dimension),
+				    exemplar, static_cast<int>(image_class.dimension), image_class.cube,
+				    static_cast<int>(image_class.conversion_format), image_class.shader_swizzle,
+				    want[1], want[3], candidate, static_cast<int>(image.dimension), image.cube,
+				    static_cast<int>(image.conversion_format), image.shader_swizzle, got[1], got[3]));
 			}
 		}
 	}
