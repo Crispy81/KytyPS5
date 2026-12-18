@@ -55,7 +55,8 @@ void SpecializationNote(std::string_view message) {
 
 // KYTY_NULL_MISMATCHED_IMAGES=1 (a title default for Uncharted: Legacy of Thieves): an indirect
 // image table entry of another type than the one the shader samples is bound as null instead of
-// skipping the draw.
+// skipping the draw. So is the entry of key -1 ("no texture" in The Last of Us Part II), whose
+// address lies past the 4 GiB a table can span.
 bool NullMismatchedIndirectImages() {
 	const char* text = std::getenv("KYTY_NULL_MISMATCHED_IMAGES");
 	return text != nullptr && *text != '\0' && *text != '0';
@@ -919,7 +920,12 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			if (!(absolute_offsets && key == UINT32_MAX) &&
 			    !ReadScalarTable(table_base, table_size, table_offset, runtime,
 			                     std::span(candidate.dwords).first(read_dwords))) {
-				return read_failed("table descriptor read", key, 0u, table_base, table_offset, descriptor_bytes);
+				if (!std::is_same_v<Specialization, ResourceSpecialization::Image> || key != UINT32_MAX ||
+				    !NullMismatchedIndirectImages()) {
+					return read_failed("table descriptor read", key, 0u, table_base, table_offset, descriptor_bytes);
+				}
+				SpecializationNote("indirect image table key -1 bound as null");
+				candidate.dwords.fill(0u);
 			}
 		} else if (!WalkedDescriptor(program, sources[entry], candidate)) {
 			return false;

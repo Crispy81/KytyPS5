@@ -151,7 +151,9 @@ static void ApplyTitleDefaults() {
 	// Uncharted: Legacy of Thieves Collection (PPSA05389): shader b48b2f95 samples a bindless
 	// table that holds cube probes beside 2D textures. The 2D entries failed specialization and
 	// the draw was skipped every frame (ull_11, 2026-12-18). Bind them as null instead.
-	if (title_id == "PPSA05389" && std::getenv("KYTY_NULL_MISMATCHED_IMAGES") == nullptr) {
+	// The Last of Us Part II Remastered (PPSA15508): materials without a texture use key -1, which
+	// skipped the draws of 14 shaders after the first cutscene (tlou2_28, 2026-12-18).
+	if ((title_id == "PPSA05389" || title_id == "PPSA15508") && std::getenv("KYTY_NULL_MISMATCHED_IMAGES") == nullptr) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		_putenv_s("KYTY_NULL_MISMATCHED_IMAGES", "1");
 #else
