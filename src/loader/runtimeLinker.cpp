@@ -32,8 +32,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
+#include <fmt/printf.h>
 #include <magic_enum.hpp>
 #include <memory>
+#include <string>
 #include <vector>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -643,6 +645,40 @@ GuestCallers(const Common::HostException::ExceptionInfo& info) {
 	return callers;
 }
 
+// Host modules at the faulting instruction and at the return addresses left on the stack, as
+// module+offset, so a crash inside a driver or system DLL names it. Stale slots may appear too.
+static std::string HostModuleTrace(const Common::HostException::ExceptionInfo& info) {
+	std::string text;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	const auto add = [&](const char* label, uint64_t address) {
+		HMODULE module = nullptr;
+		if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+		                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		                       reinterpret_cast<LPCSTR>(address), &module) == 0) {
+			return false;
+		}
+		char path[MAX_PATH] {};
+		GetModuleFileNameA(module, path, MAX_PATH - 1);
+		const char* slash = std::strrchr(path, '\\');
+		text += fmt::sprintf("%s %s+0x%x\n", label, slash != nullptr ? slash + 1 : path,
+		                     address - reinterpret_cast<uint64_t>(module));
+		return true;
+	};
+	add("host pc:", info.exception_address);
+	int found = 0;
+	for (uint64_t slot = info.rsp & ~uint64_t {7}; slot < info.rsp + 0x2000 && found < 40;
+	     slot += sizeof(uint64_t)) {
+		if (!IsReadableRange(slot, sizeof(uint64_t))) {
+			break;
+		}
+		found += add("host stack:", *reinterpret_cast<const uint64_t*>(slot)) ? 1 : 0;
+	}
+#else
+	(void)info;
+#endif
+	return text;
+}
+
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 
@@ -704,9 +740,10 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 				std::snprintf(thread_name, sizeof(thread_name), "(unnamed guest thread)");
 			}
 		}
-		std::printf("--- Guest fault context ---\n");
-		std::printf("thread: %s\n", thread_name);
-		std::printf("rax=%016" PRIx64 " rbx=%016" PRIx64 " rcx=%016" PRIx64 " rdx=%016" PRIx64 "\n"
+		std::string text;
+		text += fmt::sprintf("--- Guest fault context ---\n");
+		text += fmt::sprintf("thread: %s\n", thread_name);
+		text += fmt::sprintf("rax=%016" PRIx64 " rbx=%016" PRIx64 " rcx=%016" PRIx64 " rdx=%016" PRIx64 "\n"
 		            "rsi=%016" PRIx64 " rdi=%016" PRIx64 " rbp=%016" PRIx64 " rsp=%016" PRIx64 "\n"
 		            "r8 =%016" PRIx64 " r9 =%016" PRIx64 " r10=%016" PRIx64 " r11=%016" PRIx64 "\n"
 		            "r12=%016" PRIx64 " r13=%016" PRIx64 " r14=%016" PRIx64 " r15=%016" PRIx64 "\n",
@@ -715,20 +752,24 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		            info->r14, info->r15);
 		if (IsReadableRange(info->exception_address - 48, 96)) {
 			const auto* code = reinterpret_cast<const uint8_t*>(info->exception_address - 48);
-			std::printf("code (pc-48 .. pc+48, fault at byte 48):");
+			text += fmt::sprintf("code (pc-48 .. pc+48, fault at byte 48):");
 			for (int i = 0; i < 96; i++) {
-				std::printf("%s%02x", (i % 16 == 0) ? "\n " : " ", code[i]);
+				text += fmt::sprintf("%s%02x", (i % 16 == 0) ? "\n " : " ", static_cast<unsigned>(code[i]));
 			}
-			std::printf("\n");
+			text += fmt::sprintf("\n");
 		}
 		if (IsReadableRange(info->rsp, 32 * sizeof(uint64_t))) {
 			const auto* stack = reinterpret_cast<const uint64_t*>(info->rsp);
-			std::printf("stack:");
+			text += fmt::sprintf("stack:");
 			for (int i = 0; i < 32; i++) {
-				std::printf("%s %016" PRIx64, (i % 4 == 0) ? "\n " : "", stack[i]);
+				text += fmt::sprintf("%s %016" PRIx64, (i % 4 == 0) ? "\n " : "", stack[i]);
 			}
-			std::printf("\n");
+			text += fmt::sprintf("\n");
 		}
+		text += HostModuleTrace(*info);
+		// The log file too: a game started from the launcher has no console to read.
+		LOGF("%s", text.c_str());
+		std::fputs(text.c_str(), stdout);
 		std::fflush(stdout);
 	}
 	EXIT("Unhandled host exception: type=%u code=%u pc=0x%016" PRIx64
