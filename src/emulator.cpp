@@ -284,6 +284,12 @@ static void ApplyTitleDefaults() {
 		Config::ForceAlphaViewReadsRed();
 		Log::WriteToConsoleAndLog("Title defaults: alpha-only views read one-channel textures for " + title_id + "\n");
 	}
+	// Copies its scene depth, stencil and HTile by compute, then draws water into the copy. When the
+	// copy's HTile moved to a new address the copied depth was cleared: unlit tiles (tlou2_23).
+	if (title_id == "PPSA15508") {
+		Config::ForceHtileCopyKeepsDepth();
+		Log::WriteToConsoleAndLog("Title defaults: copied HTile keeps depth for " + title_id + "\n");
+	}
 }
 
 static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& param_json,

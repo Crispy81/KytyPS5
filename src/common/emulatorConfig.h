@@ -111,6 +111,7 @@ struct ConfigOptions {
 	bool                   htile_tile_clears           = false;
 	bool                   same_base_image_first       = false;
 	bool                   alpha_view_reads_red        = false;
+	bool                   htile_copy_keeps_depth      = false;
 	uint32_t               unbounded_image_table_rows  = 0;
 	bool                   branch_phi_descriptors      = false;
 	bool                   invariant_vertex_position   = false;
@@ -246,6 +247,10 @@ void ForceSameBaseImageFirst();
 // channel, not the constant 1 of a missing alpha.
 bool AlphaViewReadsRedEnabled();
 void ForceAlphaViewReadsRed();
+// A depth target whose HTile was just copied from another depth image's keeps the depth copied
+// with it, also when that HTile range is new to the cache.
+bool HtileCopyKeepsDepthEnabled();
+void ForceHtileCopyKeepsDepth();
 // Per-title defaults: rows given to a shader's image table whose key nothing bounds (0 = off).
 uint32_t UnboundedImageTableRows();
 void     ForceUnboundedImageTableRows(uint32_t rows);

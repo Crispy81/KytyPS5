@@ -104,6 +104,24 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 		EXIT("compute runtime buffer count does not match shader metadata\n");
 	}
 	auto& cache = buffer.GetContext().GetTextureCache();
+	// One read-only and one write-only buffer of the same size: a copy. When it copies the HTile of a
+	// depth image, the depth target that takes the copy holds real depth, not a clear.
+	if (Config::HtileCopyKeepsDepthEnabled() && program.info.buffers.size() == 2 &&
+	    program.info.images.empty() && !program.info.has_bitwise_xor) {
+		const uint32_t target      = program.info.buffers[0].written ? 0 : 1;
+		const auto&    source_info = program.info.buffers[1 - target];
+		const auto&    target_info = program.info.buffers[target];
+		if (target_info.written && !target_info.read && !source_info.written) {
+			const auto source =
+			    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[1 - target]);
+			const auto destination =
+			    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[target]);
+			if (source.GetSize() == destination.GetSize()) {
+				(void)cache.NoteMetaCopy(source.Base48(), destination.Base48(),
+				                         destination.GetSize());
+			}
+		}
+	}
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 		const auto& resource   = program.info.buffers[i];
 		const auto  descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);

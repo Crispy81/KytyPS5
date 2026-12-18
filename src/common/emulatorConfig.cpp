@@ -373,6 +373,18 @@ void ForceAlphaViewReadsRed() {
 	g_config->alpha_view_reads_red = true;
 }
 
+bool HtileCopyKeepsDepthEnabled() {
+	// KYTY_HTILE_COPY_KEEPS_DEPTH=1 turns it on for any title, =0 off.
+	static thread_local LiveSwitches::Cached<int> env([] {
+		return LiveSwitches::Tristate("KYTY_HTILE_COPY_KEEPS_DEPTH");
+	});
+	return env.Value() >= 0 ? env.Value() == 1 : g_config->htile_copy_keeps_depth;
+}
+
+void ForceHtileCopyKeepsDepth() {
+	g_config->htile_copy_keeps_depth = true;
+}
+
 void ForceStencilRawReads() {
 	g_config->stencil_raw_reads = true;
 }

@@ -2444,6 +2444,22 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 			}
 			m_meta_fills.erase(fill);
 		}
+		if (const auto copy = m_meta_copies.find(desc.info.metadata.range.address);
+		    copy != m_meta_copies.end()) {
+			// The game copied real depth here: a range new to the cache must not start cleared.
+			if (desc.info.metadata.kind == ImageMetadataKind::Htile &&
+			    copy->second.size == desc.info.metadata.range.size &&
+			    m_gc_tick - copy->second.tick <= 1 && metadata->second.clear_mask.any()) {
+				metadata->second.clear_mask.reset();
+				static std::atomic_uint logged = 0;
+				if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+					LOGF("TextureCache: HTile 0x%010" PRIx64 " was copied from another depth image; "
+					     "image %u keeps its depth\n",
+					     desc.info.metadata.range.address, static_cast<uint32_t>(id.index));
+				}
+			}
+			m_meta_copies.erase(copy);
+		}
 	}
 	RefreshImage(id);
 	CommitGpuWrite(image);
@@ -3244,6 +3260,7 @@ void TextureCache::ReleaseMeta(ImageId id, uint64_t address) {
 
 bool TextureCache::ClearMeta(uint64_t address) {
 	std::scoped_lock lock {m_lock};
+	m_meta_copies.erase(address);
 	const auto       found = m_surface_metas.find(address);
 	if (found == m_surface_metas.end()) {
 		return false;
@@ -3256,6 +3273,9 @@ bool TextureCache::ClearMetaSlices(uint64_t address, uint64_t size, bool is_clea
 	std::scoped_lock lock {m_lock};
 	if (size == 0) {
 		return false;
+	}
+	if (is_clear) {
+		m_meta_copies.erase(address);
 	}
 	// The HTile range that starts at or before the address.
 	auto layout = m_htile_layouts.upper_bound(address);
@@ -3287,8 +3307,31 @@ bool TextureCache::ClearMetaSlices(uint64_t address, uint64_t size, bool is_clea
 	return true;
 }
 
+bool TextureCache::NoteMetaCopy(uint64_t source, uint64_t address, uint64_t size) {
+	std::scoped_lock lock {m_lock};
+	const auto       found = m_surface_metas.find(source);
+	if (found == m_surface_metas.end() || size == 0 || source == address ||
+	    found->second.clear_mask.any()) {
+		return false;
+	}
+	const auto* image = m_slot_images.try_get(found->second.owner);
+	if (image == nullptr || !image->registered || !image->info.IsDepth() ||
+	    image->info.metadata.kind != ImageMetadataKind::Htile ||
+	    image->info.metadata.range.address != source || image->info.metadata.range.size != size) {
+		return false;
+	}
+	if (m_meta_copies.size() >= 256) {
+		std::erase_if(m_meta_copies,
+		              [&](const auto& entry) { return m_gc_tick - entry.second.tick > 1; });
+	}
+	m_meta_fills.erase(address);
+	m_meta_copies[address] = {size, m_gc_tick};
+	return true;
+}
+
 void TextureCache::NoteMetaFill(uint64_t address, uint64_t size, uint32_t value) {
 	std::scoped_lock lock {m_lock};
+	m_meta_copies.erase(address);
 	// ZMASK, the low four bits of an HTile word, is 0 for a cleared tile.
 	if ((value & 0xfu) != 0 || size == 0) {
 		m_meta_fills.erase(address);
@@ -3371,6 +3414,8 @@ bool TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	                      m_htile_layouts.lower_bound(address + size));
 	m_meta_fills.erase(m_meta_fills.lower_bound(address),
 	                   m_meta_fills.lower_bound(address + size));
+	m_meta_copies.erase(m_meta_copies.lower_bound(address),
+	                    m_meta_copies.lower_bound(address + size));
 	Common::SmallVector<ImageId, 16> deleted_images;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image&) { deleted_images.push_back(id); });
 	for (const auto id: deleted_images) {

@@ -115,6 +115,10 @@ public:
 	// Remembers a uniform fill of memory no depth image uses as HTile. A depth target that takes
 	// exactly this range as its HTile in this frame or the next starts cleared.
 	void NoteMetaFill(uint64_t address, uint64_t size, uint32_t value);
+	// Remembers a copy of a live depth image's whole HTile, none of it pending clear, to another
+	// range. A depth target that takes exactly this range in this frame or the next keeps the depth
+	// in memory. Returns false when the source is no such HTile.
+	bool NoteMetaCopy(uint64_t source, uint64_t address, uint64_t size);
 	// Remembers that a compute shader wrote the whole HTile of one depth slice, tile by tile. The
 	// first draw to that slice in this frame or the next takes it and applies the cleared tiles.
 	void               NoteTileClears(uint64_t address, uint64_t size);
@@ -352,6 +356,7 @@ private:
 		uint64_t tick = 0;
 	};
 	std::map<uint64_t, MetaFill>                      m_meta_fills;
+	std::map<uint64_t, MetaFill>                      m_meta_copies;
 	std::map<uint64_t, MetaFill>                      m_tile_clears;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t                                          m_trigger_gc_memory  = 0;
