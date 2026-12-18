@@ -154,7 +154,10 @@ static void ApplyTitleDefaults() {
 	// counts never reached the GPU copy: stale counts, a runaway dispatch, device lost.
 	// The Last of Us Part II Remastered (PPSA15508) runs on the same engine, so it starts with
 	// the same set (2026-12-17); split it if a fix turns out to hurt Part II.
-	if (title_id == "PPSA03396" || title_id == "PPSA15508") {
+	// Uncharted: Legacy of Thieves Collection (PPSA05389) is the same engine too: dark characters
+	// and a device lost after a burst of dispatches at the end of the first cutscene (ull_3,
+	// 2026-12-18), as in Part I before this set.
+	if (title_id == "PPSA03396" || title_id == "PPSA15508" || title_id == "PPSA05389") {
 		Config::ForceRewatchAfterMprotect();
 		Log::WriteToConsoleAndLog("Title defaults: page watches restored after mprotect for " + title_id + "\n");
 		// It updates material constants and object tables with a compute shader that copies up to
