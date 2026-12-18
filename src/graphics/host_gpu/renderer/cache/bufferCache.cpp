@@ -187,6 +187,8 @@ uint32_t ReadbackLogBudget() {
 	return budget;
 }
 
+std::atomic<uint32_t> g_readbacks_logged {0};
+
 void LogReadback(const char* reason, uint64_t vaddr, const uint8_t* old_bytes,
                  const uint8_t* new_bytes, uint64_t size) {
 	uint64_t changed = 0, first = size;
@@ -197,7 +199,6 @@ void LogReadback(const char* reason, uint64_t vaddr, const uint8_t* old_bytes,
 		}
 	}
 	if (changed == 0) return;
-	static std::atomic<uint32_t>                                   logged {0};
 	static std::mutex                                              mutex;
 	static std::unordered_map<uint64_t, std::pair<int64_t, uint32_t>> per_page;
 	const auto at  = Common::AlignDown(vaddr + first, uint64_t {16});
@@ -213,7 +214,7 @@ void LogReadback(const char* reason, uint64_t vaddr, const uint8_t* old_bytes,
 		}
 		if (++count > 16u) return;
 	}
-	if (logged.fetch_add(1) >= ReadbackLogBudget()) return;
+	if (g_readbacks_logged.fetch_add(1) >= ReadbackLogBudget()) return;
 	float    before[4] {}, after[4] {};
 	uint32_t before_u[4] {}, after_u[4] {};
 	const auto offset = at - vaddr;
@@ -233,7 +234,8 @@ void LogReadback(const char* reason, uint64_t vaddr, const uint8_t* old_bytes,
 void PublishBacking(uint64_t vaddr, const void* data, uint64_t size) {
 	// Readbacks for a guest CPU access run on the GPU thread too (SendCommandSync); their reason
 	// says who asked. GPU-thread reasons are the GPU's own reads.
-	if (ReadbackLogBudget() != 0 &&
+	// Once the budget is used up, the bytes are no longer compared.
+	if (g_readbacks_logged.load(std::memory_order_relaxed) < ReadbackLogBudget() &&
 	    std::string_view {t_readback_reason}.substr(0, 10) != "gpu-thread") {
 		std::vector<uint8_t> old_bytes(size);
 		if (Libs::LibKernel::Memory::TryReadBacking(vaddr, old_bytes.data(), size)) {
@@ -2169,22 +2171,27 @@ void BufferCache::SupersedeGpuWrites(uint64_t vaddr, uint64_t size) {
 	// image there, and a compute copy then reads the memory raw. The copy must take the image's
 	// texels (Requiem copies its depth pyramid into last frame's this way), and a raw read only
 	// takes them while no GPU buffer write is recorded over the range.
-	std::vector<uint64_t> emptied;
 	WatchAddressLog("gpu-supersede", vaddr, size, 0);
+	const auto end   = vaddr + size;
+	auto       first = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	auto       last  = Common::AlignUp(end, TRACKER_PAGE_SIZE);
 	{
 		std::unique_lock lock(m_gpu_modified_mutex);
 		m_gpu_modified_ranges.Subtract(vaddr, size);
-		for (auto page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE); page < vaddr + size;
-		     page += TRACKER_PAGE_SIZE) {
-			if (!m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE)) {
-				emptied.push_back(page);
-			}
+		// Only the first and last page can keep GPU bytes, where the image covers them in part.
+		// Asking for every page of a layered image of hundreds of MiB, once per draw, took a
+		// quarter of the frame in The Last of Us Part II's menu (tlou2_32).
+		if (first != vaddr && m_gpu_modified_ranges.Intersects(first, TRACKER_PAGE_SIZE)) {
+			first += TRACKER_PAGE_SIZE;
+		}
+		if (last != end && first < last &&
+		    m_gpu_modified_ranges.Intersects(last - TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE)) {
+			last -= TRACKER_PAGE_SIZE;
 		}
 	}
-	for (const auto page: emptied) {
-		if (m_memory_tracker.IsRegionGpuModified(page, TRACKER_PAGE_SIZE)) {
-			m_memory_tracker.UnmarkRegionAsGpuModified(page, TRACKER_PAGE_SIZE);
-		}
+	// One call for the whole run, so neighbouring pages change protection together.
+	if (first < last) {
+		m_memory_tracker.UnmarkRegionAsGpuModified(first, last - first);
 	}
 }
 

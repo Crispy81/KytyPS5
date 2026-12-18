@@ -3564,6 +3564,13 @@ void TextureCache::RunGarbageCollector() {
 			LOGF("MemLog:   guest coverage %" PRIu64 " MiB; %" PRIu64
 			     " images share a start address (up to %" PRIu64 " at one)\n",
 			     unique >> 20u, shared, max_run);
+			const auto largest = std::ranges::max_element(
+			    ranges, {}, [](const auto& range) { return range.second - range.first; });
+			if (largest != ranges.end()) {
+				LOGF("MemLog:   largest image 0x%010" PRIx64 " %" PRIu64 " MiB guest\n",
+				     static_cast<uint64_t>(largest->first),
+				     static_cast<uint64_t>(largest->second - largest->first) >> 20u);
+			}
 		}
 		if (tick > 160u) {
 			m_lru_cache.ForEachItemBelow(tick - 160u, [&](ImageId id) {

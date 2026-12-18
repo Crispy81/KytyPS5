@@ -41,16 +41,20 @@ struct DefaultSwitches {
 		if (const char* forced = std::getenv("KYTY_REQUIEM_DEFAULTS"); forced != nullptr) {
 			return *forced != '\0' && *forced != '0';
 		}
+		return RunsTitle("PPSA31246");
+	}
+	// The title ID is part of the game's path on the command line.
+	static bool RunsTitle(std::string_view title) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		const char* command_line = GetCommandLineA();
-		return command_line != nullptr && std::strstr(command_line, "PPSA31246") != nullptr;
+		return command_line != nullptr && std::string_view {command_line}.find(title) != std::string_view::npos;
 #else
 		std::FILE* file = std::fopen("/proc/self/cmdline", "rb");
 		if (file == nullptr) return false;
 		char buffer[8192] {};
 		const auto size = std::fread(buffer, 1, sizeof(buffer) - 1, file);
 		std::fclose(file);
-		return std::search(buffer, buffer + size, "PPSA31246", "PPSA31246" + 9) != buffer + size;
+		return std::string_view {buffer, size}.find(title) != std::string_view::npos;
 #endif
 	}
 	// kyty_switches.txt beside the emulator: NAME=VALUE lines (# comments) set before anything
@@ -137,6 +141,17 @@ struct DefaultSwitches {
 	DefaultSwitches() {
 		LoadSwitchFile();
 		LoadSkipFile();
+		// The Last of Us Part II waits for shader tables the GPU is still writing: guessing them
+		// as for Requiem took its menu from 21 to 27 fps (tlou2_32).
+		const char* no_defaults = std::getenv("KYTY_NO_TITLE_DEFAULTS");
+		const bool  defaults_on = no_defaults == nullptr || *no_defaults == '\0' || *no_defaults == '0';
+		if (defaults_on && std::getenv("KYTY_SPEC_SRT") == nullptr && RunsTitle("PPSA15508")) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+			_putenv_s("KYTY_SPEC_SRT", "3");
+#else
+			setenv("KYTY_SPEC_SRT", "3", 0);
+#endif
+		}
 		if (!ForRequiem()) {
 			return;
 		}

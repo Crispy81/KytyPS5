@@ -106,6 +106,9 @@ void MemoryTracker::ReleaseGpuWritten(uint64_t vaddr, uint64_t size) {
 void MemoryTracker::UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size) {
 	Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 		std::scoped_lock lock(manager->lock);
+		if (!manager->IsModified<DirtySource::Gpu>(offset, bytes)) {
+			return;
+		}
 		manager->ChangeState<DirtySource::Gpu, false>(offset, bytes);
 	});
 }
