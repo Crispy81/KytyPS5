@@ -645,7 +645,7 @@ ImageId TextureCache::InsertImage(const ImageInfo& info) {
 		image.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {},
 		              command.Handle());
 		if (aspects == vk::ImageAspectFlagBits::eColor) {
-			const vk::ClearColorValue zero {std::array<uint32_t, 4> {}};
+			const vk::ClearColorValue zero {};
 			command.Handle().clearColorImage(backing.image, vk::ImageLayout::eTransferDstOptimal,
 			                                 &zero, 1, &range);
 		} else {
