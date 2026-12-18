@@ -3310,8 +3310,7 @@ bool TextureCache::ClearMetaSlices(uint64_t address, uint64_t size, bool is_clea
 bool TextureCache::NoteMetaCopy(uint64_t source, uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	const auto       found = m_surface_metas.find(source);
-	if (found == m_surface_metas.end() || size == 0 || source == address ||
-	    found->second.clear_mask.any()) {
+	if (found == m_surface_metas.end() || size == 0 || source == address) {
 		return false;
 	}
 	const auto* image = m_slot_images.try_get(found->second.owner);
@@ -3319,6 +3318,12 @@ bool TextureCache::NoteMetaCopy(uint64_t source, uint64_t address, uint64_t size
 	    image->info.metadata.kind != ImageMetadataKind::Htile ||
 	    image->info.metadata.range.address != source || image->info.metadata.range.size != size) {
 		return false;
+	}
+	// A clear sets the flags of every possible slice, and draws only reset those of real layers.
+	for (uint32_t slice = 0; slice < image->info.resources.layers; slice++) {
+		if (slice >= found->second.clear_mask.size() || found->second.clear_mask.test(slice)) {
+			return false;
+		}
 	}
 	if (m_meta_copies.size() >= 256) {
 		std::erase_if(m_meta_copies,
