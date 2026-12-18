@@ -407,10 +407,21 @@ static ImageViewInfo TextureViewInfo(const ShaderRecompiler::IR::ImageResource& 
 		view.min_lod = min_lod - base_lod;
 	}
 	view.usage = storage ? vk::ImageUsageFlagBits::eStorage : vk::ImageUsageFlagBits::eSampled;
+	auto swizzle = descriptor.DstSelXYZW();
+	if (!storage && swizzle == DstSel(7, 7, 7, 7) &&
+	    surface_format.vk_format == vk::Format::eR8Unorm && Config::AlphaViewReadsRedEnabled()) {
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 8u) {
+			LOGF("Alpha-only view of a one-channel texture reads its channel: addr=0x%010" PRIx64
+			     "\n",
+			     descriptor.Base40());
+		}
+		swizzle = DstSel(4, 4, 4, 4);
+	}
 	view.mapping =
 	    storage || resource.conversion_format != Prospero::BufferFormat::kInvalid
 	        ? vk::ComponentMapping {}
-	        : TextureGetComponentMapping(descriptor.DstSelXYZW(), surface_format.host_to_storage);
+	        : TextureGetComponentMapping(swizzle, surface_format.host_to_storage);
 	switch (resource.dimension) {
 		case ShaderRecompiler::Decoder::ImageDimension::Dim3D:
 			view.type        = vk::ImageViewType::e3D;

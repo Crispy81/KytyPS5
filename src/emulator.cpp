@@ -278,6 +278,12 @@ static void ApplyTitleDefaults() {
 		Config::ForceSameBaseImageFirst();
 		Log::WriteToConsoleAndLog("Title defaults: image arrays matched by their base address for " + title_id + "\n");
 	}
+	// The soft shadow behind its text is an 8-bit one-channel atlas viewed as alpha only; a missing
+	// alpha reads as 1 on the host, which made a solid dark box of every letter (tlou2_24).
+	if (title_id == "PPSA15508") {
+		Config::ForceAlphaViewReadsRed();
+		Log::WriteToConsoleAndLog("Title defaults: alpha-only views read one-channel textures for " + title_id + "\n");
+	}
 }
 
 static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& param_json,

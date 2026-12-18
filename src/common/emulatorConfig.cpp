@@ -361,6 +361,18 @@ void ForceSameBaseImageFirst() {
 	g_config->same_base_image_first = true;
 }
 
+bool AlphaViewReadsRedEnabled() {
+	// KYTY_ALPHA_VIEW_READS_RED=1 turns it on for any title, =0 off.
+	static thread_local LiveSwitches::Cached<int> env([] {
+		return LiveSwitches::Tristate("KYTY_ALPHA_VIEW_READS_RED");
+	});
+	return env.Value() >= 0 ? env.Value() == 1 : g_config->alpha_view_reads_red;
+}
+
+void ForceAlphaViewReadsRed() {
+	g_config->alpha_view_reads_red = true;
+}
+
 void ForceStencilRawReads() {
 	g_config->stencil_raw_reads = true;
 }
