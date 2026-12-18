@@ -29,6 +29,8 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shader.h"
+
+#include <atomic>
 #include "kernel/memory.h"
 
 #include <cinttypes>
@@ -386,13 +388,21 @@ static ImageViewInfo TextureViewInfo(const ShaderRecompiler::IR::ImageResource& 
 	view.aspect      = vk::ImageAspectFlagBits::eColor;
 	view.base_level  = descriptor.BaseLevel();
 	view.level_count = view_levels;
-	if (descriptor.MinLod() > descriptor.LastLevel() * 256u) {
-		EXIT("texture minimum LOD exceeds last mip level: min_lod=%u last_level=%u\n",
-		     descriptor.MinLod(), descriptor.LastLevel());
+	// A minimum LOD past the last level (Uncharted PPSA05389 binds such descriptors) is clamped
+	// to the last level instead of stopping the emulator.
+	auto min_lod = descriptor.MinLod();
+	if (min_lod > descriptor.LastLevel() * 256u) {
+		static std::atomic<uint32_t> warned {0};
+		if (warned.fetch_add(1, std::memory_order_relaxed) < 32u) {
+			LOGF("Warning: texture minimum LOD exceeds last mip level, clamped: min_lod=%u "
+			     "last_level=%u addr=0x%010" PRIx64 "\n",
+			     min_lod, descriptor.LastLevel(), descriptor.Base40());
+		}
+		min_lod = descriptor.LastLevel() * 256u;
 	}
 	const auto base_lod = view.base_level * 256u;
-	if (descriptor.MinLod() > base_lod) {
-		view.min_lod = descriptor.MinLod() - base_lod;
+	if (min_lod > base_lod) {
+		view.min_lod = min_lod - base_lod;
 	}
 	view.usage = storage ? vk::ImageUsageFlagBits::eStorage : vk::ImageUsageFlagBits::eSampled;
 	view.mapping =
