@@ -109,6 +109,7 @@ struct ConfigOptions {
 	bool                   htile_clear_writes          = false;
 	bool                   htile_from_depth            = false;
 	bool                   htile_tile_clears           = false;
+	bool                   same_base_image_first       = false;
 	uint32_t               unbounded_image_table_rows  = 0;
 	bool                   branch_phi_descriptors      = false;
 	bool                   invariant_vertex_position   = false;
@@ -236,6 +237,10 @@ void ForceHtileFromDepth();
 // in use) also clears those tiles of the depth image.
 bool HtileTileClearsEnabled();
 void ForceHtileTileClears();
+// A lookup prefers the image array that starts at the requested address over a layer inside an
+// older array whose memory overlaps it.
+bool SameBaseImageFirstEnabled();
+void ForceSameBaseImageFirst();
 // Per-title defaults: rows given to a shader's image table whose key nothing bounds (0 = off).
 uint32_t UnboundedImageTableRows();
 void     ForceUnboundedImageTableRows(uint32_t rows);

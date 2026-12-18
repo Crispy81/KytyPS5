@@ -2123,9 +2123,51 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		int32_t view_mip   = -1;
 		int32_t view_layer = -1;
 		if (!result) {
+			// The Last of Us Part II moves a two-layer mask by one layer. The draw to the new
+			// array's first layer then matched the second layer of the old array, which was found
+			// first and stayed alive because of it, and readers of the new array saw an empty layer.
+			// A target's address is the base of its array, so the array starting there is the one.
+			ImageId same_base {};
+			if (candidates.size() > 1 && Config::SameBaseImageFirstEnabled()) {
+				for (const auto candidate: candidates) {
+					const auto& info = m_slot_images[candidate].info;
+					if (m_slot_images[candidate].registered && !m_slot_images[candidate].depth_id &&
+					    !info.IsDepth() && !info.IsBlock() && !desc.info.IsBlock() &&
+					    info.data.address == desc.info.data.address &&
+					    info.data.size >= desc.info.data.size && info.extent == desc.info.extent &&
+					    info.type == desc.info.type && info.samples == desc.info.samples &&
+					    info.bytes_per_block == desc.info.bytes_per_block &&
+					    info.tile_mode == desc.info.tile_mode &&
+					    info.GetColorTransform() == desc.info.GetColorTransform() &&
+					    info.pixel_format == desc.info.pixel_format &&
+					    info.resources.levels == desc.info.resources.levels &&
+					    info.resources.layers > desc.info.resources.layers) {
+						same_base = candidate;
+						break;
+					}
+				}
+			}
+			if (same_base) {
+				if (candidates.front() != same_base) {
+					static std::atomic_uint logged = 0;
+					if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+						const auto& other = m_slot_images[candidates.front()].info;
+						LOGF("TextureCache: 0x%010" PRIx64 " %ux%u uses the array that starts there "
+						     "(image %u), not image %u at 0x%010" PRIx64 "\n",
+						     desc.info.data.address, desc.info.extent.width,
+						     desc.info.extent.height, static_cast<uint32_t>(same_base.index),
+						     static_cast<uint32_t>(candidates.front().index), other.data.address);
+					}
+				}
+				result =
+				    ResolveOverlap(desc.info, desc.type, same_base, result, exact_format).image;
+			}
 			// Later candidates resolve against a view's container and keep its layout, so
 			// only a new view replaces the view's mip and layer.
 			for (const auto candidate: candidates) {
+				if (same_base && candidate == same_base) {
+					continue;
+				}
 				const auto& merged_info = result ? m_slot_images[result].info : desc.info;
 				const auto overlap = ResolveOverlap(merged_info, desc.type, candidate, result, exact_format);
 				if (overlap.image) {

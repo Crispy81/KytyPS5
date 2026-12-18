@@ -271,6 +271,13 @@ static void ApplyTitleDefaults() {
 #endif
 		Log::WriteToConsoleAndLog("Title defaults: small image write-backs keep guest-written bytes for " + title_id + "\n");
 	}
+	// Its mask of the shadow-map tiles in use moves by one layer now and then; the near cascade's
+	// part was then drawn into the old image, every near tile read as unused and the forest sun
+	// went out for good (tlou2_22, 2026-12-18).
+	if (title_id == "PPSA15508") {
+		Config::ForceSameBaseImageFirst();
+		Log::WriteToConsoleAndLog("Title defaults: image arrays matched by their base address for " + title_id + "\n");
+	}
 }
 
 static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& param_json,

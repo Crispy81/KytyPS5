@@ -349,6 +349,18 @@ void ForceHtileTileClears() {
 	g_config->htile_tile_clears = true;
 }
 
+bool SameBaseImageFirstEnabled() {
+	// KYTY_SAME_BASE_IMAGE_FIRST=1 turns it on for any title, =0 off.
+	static thread_local LiveSwitches::Cached<int> env([] {
+		return LiveSwitches::Tristate("KYTY_SAME_BASE_IMAGE_FIRST");
+	});
+	return env.Value() >= 0 ? env.Value() == 1 : g_config->same_base_image_first;
+}
+
+void ForceSameBaseImageFirst() {
+	g_config->same_base_image_first = true;
+}
+
 void ForceStencilRawReads() {
 	g_config->stencil_raw_reads = true;
 }
