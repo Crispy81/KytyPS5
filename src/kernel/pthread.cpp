@@ -399,6 +399,7 @@ struct PthreadPrivate {
 	uintptr_t             guest_host_rsp;
 	uintptr_t             guest_host_rbp;
 	uint64_t              cond_sequence = 0;
+	std::optional<int>    host_priority; // last one set on the host thread, under native_mutex
 	std::condition_variable cond_cv;
 	std::atomic<uint64_t> pending_signal_mask {0};
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -3259,6 +3260,7 @@ int KYTY_SYSV_ABI PthreadCreate(Pthread* thread, const PthreadAttr* attr,
 		created_thread->pending_signal_mask.store(0, std::memory_order_relaxed);
 		created_thread->detached        = created_thread->attr->detached;
 		created_thread->unique_id       = -1;
+		created_thread->host_priority.reset();
 		created_thread->state           = PthreadState::Running;
 
 		result =
@@ -3474,9 +3476,9 @@ int KYTY_SYSV_ABI PthreadGetprio(Pthread thread, int* prio) {
 	return OK;
 }
 
+// Games call this thousands of times a second, so it logs nothing and leaves the host thread
+// alone when its priority would not change.
 int KYTY_SYSV_ABI PthreadSetprio(Pthread thread, int prio) {
-	PRINT_NAME();
-
 	if (thread == nullptr) {
 		return KERNEL_ERROR_ESRCH;
 	}
@@ -3486,31 +3488,31 @@ int KYTY_SYSV_ABI PthreadSetprio(Pthread thread, int prio) {
 		return KERNEL_ERROR_ESRCH;
 	}
 
-	sched_param param {};
-	int         pol = 0;
-
-	int result = pthread_getschedparam(thread->p, &pol, &param);
-
-	if (result != 0) {
-		return KERNEL_ERROR_EINVAL;
+	int host_priority = 0;
+	if (prio <= 478) {
+		host_priority = +2;
+	} else if (prio >= 733) {
+		host_priority = -2;
 	}
+
+	if (thread->host_priority != host_priority) {
+		sched_param param {};
+		int         pol = 0;
+
+		if (pthread_getschedparam(thread->p, &pol, &param) != 0) {
+			return KERNEL_ERROR_EINVAL;
+		}
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	if (prio <= 478) {
-		param.sched_priority = +2;
-	} else if (prio >= 733) {
-		param.sched_priority = -2;
-	} else {
-		param.sched_priority = 0;
-	}
-
-	if (pthread_setschedparam(thread->p, pol, &param) != 0) {
-		return KERNEL_ERROR_EINVAL;
-	}
+		param.sched_priority = host_priority;
+		if (pthread_setschedparam(thread->p, pol, &param) != 0) {
+			return KERNEL_ERROR_EINVAL;
+		}
 #endif
+		thread->host_priority = host_priority;
+	}
 
 	thread->attr->guest_priority = prio;
-	LOGF("\t PthreadSetprio: %d, %d\n", thread->unique_id, prio);
 	return OK;
 }
 
