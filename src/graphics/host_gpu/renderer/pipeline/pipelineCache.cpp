@@ -1199,8 +1199,11 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		}
 		// A task shader launches each record's groups and passes its draw parameters in a
 		// payload beside the LDS, the allocation pair and the Layer array; without room for
-		// it, the CPU reads the records.
-		if (state.indirect_draw &&
+		// it, the CPU reads the records. KYTY_MESH_DIRECT=<hex hash>[,...]: the CPU reads them
+		// for those shaders, so they launch without a task shader.
+		static thread_local LiveSwitches::HashList direct_shaders("KYTY_MESH_DIRECT");
+		const bool direct = !direct_shaders.Empty() && direct_shaders.Contains(vertex_params[0].hash);
+		if (state.indirect_draw && !direct &&
 		    (mesh.lds_size_dwords + 2u + mesh.max_vertices +
 		     ShaderRecompiler::IR::PushData::MeshTaskPayloadDwordCount) * sizeof(uint32_t) <=
 		        limits.maxMeshPayloadAndSharedMemorySize) {
