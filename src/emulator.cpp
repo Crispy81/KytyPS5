@@ -114,9 +114,22 @@ static void ApplyTitleDefaults() {
 	// Star Wars Jedi: Survivor (PPSA07783, Unreal Engine 4) copies its 1x1 exposure to a linear
 	// image every frame and reads it on the CPU; stale values made the picture flash black and
 	// blown out (surv1, 2026-12-19).
-	if (title_id == "PPSA07783" && !Config::ReadbackLinearImagesEnabled()) {
+	// Star Wars Jedi: Fallen Order (PPSA02199) is Unreal Engine 4 too; characters flashed too bright
+	// for a moment in a cutscene (jfo1, 2026-12-19).
+	if ((title_id == "PPSA07783" || title_id == "PPSA02199") &&
+	    !Config::ReadbackLinearImagesEnabled()) {
 		Config::ForceReadbackLinearImages();
-		Log::WriteToConsoleAndLog("Title defaults: linear image readback on for PPSA07783\n");
+		Log::WriteToConsoleAndLog("Title defaults: linear image readback on for " + title_id + "\n");
+	}
+	// Fallen Order's music stuttered in gameplay but not in cutscenes (jfo1): keep more sound queued
+	// so a late mixer thread is not heard.
+	if (title_id == "PPSA02199" && std::getenv("KYTY_AUDIO_CUSHION_MS") == nullptr) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		_putenv_s("KYTY_AUDIO_CUSHION_MS", "80");
+#else
+		setenv("KYTY_AUDIO_CUSHION_MS", "80", 0);
+#endif
+		Log::WriteToConsoleAndLog("Title defaults: 80 ms of sound queued ahead for PPSA02199\n");
 	}
 	// Its streamed textures filled video memory in a cutscene until image creation failed (surv2);
 	// with these memory use stayed inside the budget (surv3).
