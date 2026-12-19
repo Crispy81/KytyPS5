@@ -1077,6 +1077,40 @@ uint8_t* RuntimeLinker::TlsGetAddr(Program* program) {
 	return dtv[index].ptr;
 }
 
+// KYTY_UNPIN_FLASH_JOBS=1: Naughty Dog's KickAdvanceFlashMovieJobs(bool) lets any job worker run its
+// jobs (mask 0x1fff), or only worker 6 (mask 0x40) when the argument is true. FlashKickAdvance later
+// waits for those jobs while holding the movie list's spin lock. When worker 6 has meanwhile started
+// a job that spins on that lock, neither can go on and the game freezes for good (ull_21). Writing
+// the general mask in both cases lets an idle worker finish the jobs.
+static void UnpinFlashJobs(uint64_t address, uint64_t size) {
+	const char* text = std::getenv("KYTY_UNPIN_FLASH_JOBS");
+	if (text == nullptr || text[0] != '1') {
+		return;
+	}
+	constexpr uint8_t code[] = {
+	    0x41, 0xbe, 0xff, 0x1f, 0x00, 0x00, // mov     r14d, 0x1fff
+	    0xbf, 0x20, 0x1c, 0x00, 0x00,       // mov     edi, 0x1c20
+	    0xba, 0x80, 0x00, 0x00, 0x00,       // mov     edx, 0x80
+	    0x8d, 0x48, 0x03,                   // lea     ecx, [rax + 3]
+	    0x84, 0xc0,                         // test    al, al
+	    0xb8, 0x40, 0x00, 0x00, 0x00,       // mov     eax, 0x40
+	    0x4c, 0x0f, 0x45, 0xf0,             // cmovne  r14, rax
+	};
+	constexpr size_t mask_offset = 22;
+	auto*            begin       = reinterpret_cast<uint8_t*>(address);
+	auto*            end         = begin + size;
+	auto* const      found       = std::search(begin, end, std::begin(code), std::end(code));
+	// Anything but exactly one match is not the code this was written for.
+	if (found == end ||
+	    std::search(found + 1, end, std::begin(code), std::end(code)) != end) {
+		LOGF("Flash jobs: pinning code not found, left unchanged\n");
+		return;
+	}
+	const uint32_t any_worker = 0x1fff;
+	std::memcpy(found + mask_offset, &any_worker, sizeof(any_worker));
+	Log::WriteToConsoleAndLog("Flash jobs: any worker may run them now\n");
+}
+
 void RuntimeLinker::PatchGuestCode(uint64_t address, uint64_t size) {
 	if (size >= 12) {
 		// Replace guest stack-canary/errno stores through fs:[0x28] with nops.
@@ -1755,6 +1789,7 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 
 			if (Common::VirtualMemory::IsExecute(mode)) {
 				PatchGuestCode(segment_addr, segment_memory_size);
+				UnpinFlashJobs(segment_addr, segment_file_size);
 				executable_segments.emplace_back(segment_addr, segment_file_size);
 			}
 

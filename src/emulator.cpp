@@ -209,6 +209,16 @@ static void ApplyTitleDefaults() {
 #endif
 		Log::WriteToConsoleAndLog("Title defaults: mismatched indirect image entries bound as null for " + title_id + "\n");
 	}
+	// Uncharted: Legacy of Thieves Collection (PPSA05389) froze underwater: its HUD jobs waited for
+	// the one worker that was spinning on a lock held until they finish (ull_21, 2026-12-19).
+	if (title_id == "PPSA05389" && std::getenv("KYTY_UNPIN_FLASH_JOBS") == nullptr) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		_putenv_s("KYTY_UNPIN_FLASH_JOBS", "1");
+#else
+		setenv("KYTY_UNPIN_FLASH_JOBS", "1", 0);
+#endif
+		Log::WriteToConsoleAndLog("Title defaults: HUD jobs run on any worker for " + title_id + "\n");
+	}
 	// The Last of Us Part I (PPSA03396) draws the truck's rear-view mirror, a whole scene, into a
 	// small target. The GPU thread compiled its materials one by one: 40 s freezes (tlou56,
 	// 2026-12-19). Let them pop in from the background like the main view.
