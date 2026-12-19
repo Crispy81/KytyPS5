@@ -1330,6 +1330,8 @@ static void TraceIndirectRecords(RenderContext& context, CommandBuffer& command,
 		    download.buffer->Invalidate(download.offset, size);
 		    uint32_t live     = 0;
 		    uint64_t elements = 0;
+		    std::array<uint32_t, 5> first {};
+		    std::memcpy(first.data(), download.mapped, std::min<uint64_t>(size, sizeof(first)));
 		    for (uint32_t i = 0; i < count; i++) {
 			    uint32_t words[2] {};
 			    std::memcpy(words, download.mapped + static_cast<uint64_t>(i) * stride, sizeof(words));
@@ -1338,8 +1340,10 @@ static void TraceIndirectRecords(RenderContext& context, CommandBuffer& command,
 			    elements += n;
 		    }
 		    LOGF("CullStat frame=%" PRIu64 " seq=%u %s shader=%016" PRIx64 " ps=%016" PRIx64
-		         " a=%u b=%u args=%010" PRIx64 " recs=%u live=%u elems=%" PRIu64 "\n",
-		         frame, index, kind, shader, ps, a, b, address, count, live, elements);
+		         " a=%u b=%u args=%010" PRIx64 " recs=%u live=%u elems=%" PRIu64
+		         " first=%08x %08x %08x %08x %08x\n",
+		         frame, index, kind, shader, ps, a, b, address, count, live, elements, first[0],
+		         first[1], first[2], first[3], first[4]);
 	    });
 }
 
@@ -1436,6 +1440,31 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		                                : sizeof(vk::DrawIndirectCommand));
 		args_buffer = m_context.GetBufferCache().ObtainBuffer(emit.indirect.address, size, false);
 		EXIT_IF((args_buffer.second & 3u) != 0);
+		// KYTY_INSPECT_SHADERS: the records as the CPU and the GPU hold them. The GPU copy is
+		// waited for here, so it is logged even if the draw then hangs the GPU.
+		const auto shader = state.vertex_info[0].stage.module->info.shader_hash;
+		static uint32_t inspected = 0;
+		if (InspectingShader(shader) && inspected < 100) {
+			inspected++;
+			std::array<uint32_t, 5> words {};
+			const bool read = Libs::LibKernel::Memory::TryReadBacking(
+			    emit.indirect.address, words.data(), std::min<uint64_t>(size, sizeof(words)));
+			auto& cache = m_context.GetBufferCache();
+			LOGF("InspectArgs: shader=%016" PRIx64 " args=0x%010" PRIx64 " recs=%u stride=%u "
+			     "read=%d gpu=%d stream=%d cpu=%08x %08x %08x %08x %08x | mesh=%d task=%d "
+			     "wave=%u host=%u threads=%u per_group=%u max=%u/%u lds=%u\n",
+			     shader, emit.indirect.address, emit.indirect.count, emit.indirect.stride,
+			     read ? 1 : 0, cache.IsRegionGpuModified(emit.indirect.address, size) ? 1 : 0,
+			     args_buffer.first == &cache.GetUtilityBuffer(MemoryUsage::Stream) ? 1 : 0,
+			     words[0], words[1], words[2], words[3], words[4], mesh_active ? 1 : 0,
+			     mesh_task ? 1 : 0, mesh.wave_size, mesh.host_subgroup_size, mesh.threads_num[0],
+			     mesh.primitives_per_group, mesh.max_vertices, mesh.max_primitives,
+			     mesh.lds_size_dwords);
+			TraceIndirectRecords(m_context, buffer, "inspect", shader, PixelHash(state), draw,
+			                     emit.indirect, *args_buffer.first, args_buffer.second);
+			auto& scheduler = m_context.GetCommandScheduler();
+			scheduler.Wait(scheduler.CurrentTick());
+		}
 	}
 	static auto* const pipeline_slot = ::Common::HostProfile::Register("draw.execute.pipeline");
 	phase.reset();
