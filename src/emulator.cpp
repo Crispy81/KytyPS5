@@ -141,6 +141,16 @@ static void ApplyTitleDefaults() {
 #endif
 		Log::WriteToConsoleAndLog("Title defaults: one read worker per priority for PPSA02199\n");
 	}
+	// The stutter itself (jfo5): its Wwise reads the consumed byte count right after the result, where
+	// the format block was written, so it never moved on to the next 32 KB of a music stream.
+	if (title_id == "PPSA02199" && std::getenv("KYTY_AJM_STREAM_FIRST") == nullptr) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		_putenv_s("KYTY_AJM_STREAM_FIRST", "1");
+#else
+		setenv("KYTY_AJM_STREAM_FIRST", "1", 0);
+#endif
+		Log::WriteToConsoleAndLog("Title defaults: stream info first in audio results for PPSA02199\n");
+	}
 	// Survivor's streamed textures filled video memory in a cutscene until image creation failed (surv2);
 	// with these memory use stayed inside the budget (surv3).
 	if (title_id == "PPSA07783") {

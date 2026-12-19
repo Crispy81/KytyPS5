@@ -354,6 +354,17 @@ static void AjmWriteCodecInfo(AjmDecoder* decoder, void* result, size_t result_s
 	                        result_size - AJM_SIDEBAND_RESULT_SIZE, decode_result);
 }
 
+// KYTY_AJM_STREAM_FIRST=1: put the stream block directly after the result, ahead of the format
+// block. Wwise reads the consumed byte count there; with the format first it saw the channel count
+// instead, never noticed the end of a streamed buffer and dropped out until it resynchronised.
+static bool AjmStreamSidebandFirst() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_AJM_STREAM_FIRST");
+		return text != nullptr && *text == '1';
+	}();
+	return enabled;
+}
+
 static void AjmWriteSideband(uint64_t flags, void* sideband_output, size_t sideband_output_size,
                              AjmDecoder* decoder, const AjmGaplessState* gapless,
                              const AjmDecodeResult& decode_result) {
@@ -364,6 +375,24 @@ static void AjmWriteSideband(uint64_t flags, void* sideband_output, size_t sideb
 	AjmWriteResult(sideband_output, sideband_output_size, decode_result);
 
 	size_t offset = AJM_SIDEBAND_RESULT_SIZE;
+
+	const auto write_stream = [&] {
+		if ((flags & AJM_FLAG_SIDEBAND_STREAM) == 0 ||
+		    offset + AJM_SIDEBAND_STREAM_SIZE > sideband_output_size) {
+			return;
+		}
+		auto* stream =
+		    reinterpret_cast<AjmSidebandStream*>(static_cast<uint8_t*>(sideband_output) + offset);
+		stream->size_consumed         = AjmClampInt32(decode_result.input_consumed);
+		stream->size_produced         = AjmClampInt32(decode_result.output_written);
+		stream->total_decoded_samples = decode_result.total_decoded_samples;
+		offset += AJM_SIDEBAND_STREAM_SIZE;
+	};
+
+	const bool stream_first = AjmStreamSidebandFirst();
+	if (stream_first) {
+		write_stream();
+	}
 
 	if ((flags & AJM_FLAG_RUN_GET_CODEC_INFO) != 0 && decoder != nullptr) {
 		const auto codec_info_size = decoder->CodecInfoSize();
@@ -400,14 +429,8 @@ static void AjmWriteSideband(uint64_t flags, void* sideband_output, size_t sideb
 		offset += AJM_SIDEBAND_FORMAT_SIZE;
 	}
 
-	if ((flags & AJM_FLAG_SIDEBAND_STREAM) != 0 &&
-	    offset + AJM_SIDEBAND_STREAM_SIZE <= sideband_output_size) {
-		auto* stream =
-		    reinterpret_cast<AjmSidebandStream*>(static_cast<uint8_t*>(sideband_output) + offset);
-		stream->size_consumed         = AjmClampInt32(decode_result.input_consumed);
-		stream->size_produced         = AjmClampInt32(decode_result.output_written);
-		stream->total_decoded_samples = decode_result.total_decoded_samples;
-		offset += AJM_SIDEBAND_STREAM_SIZE;
+	if (!stream_first) {
+		write_stream();
 	}
 
 	if ((flags & AJM_FLAG_RUN_MULTIPLE_FRAMES) != 0 &&
