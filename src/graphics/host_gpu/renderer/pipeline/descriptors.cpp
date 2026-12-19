@@ -607,22 +607,38 @@ TextureBinding RenderExecutor::ResolveTextureUncached(
 	const bool depth_tile = tile == Prospero::TileMode::kDepth;
 	const bool msaa_tile  = depth_tile || tile == Prospero::TileMode::kRenderTarget;
 	const bool msaa_array = type == Prospero::ImageType::kColor2DMsaaArray;
+	// A T# the texture cache cannot hold stops the emulator further down. Uncharted: Legacy of
+	// Thieves binds stray words as textures now and then (ull_18), so bind nothing instead, as for
+	// a null descriptor, and report each one once so a real layout can still be supported.
+	const auto unsupported = [&](const char* reason) -> TextureBinding {
+		static std::mutex                   logged_mutex;
+		static std::unordered_set<uint64_t> logged;
+		const auto key = XXH3_64bits(descriptor.fields, sizeof(descriptor.fields));
+		std::scoped_lock lock {logged_mutex};
+		if (logged.size() < 256 && logged.insert(key).second) {
+			LOGF("Warning: unsupported texture skipped (%s): addr=0x%010" PRIx64
+			     " %ux%u depth=%u format=%u type=%u tile=%u base=%u last=%u max=%u numeric=%u "
+			     "dimension=%u mip_mode=%u storage=%d heap=%d "
+			     "dwords=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",
+			     reason, address, width, height, static_cast<uint32_t>(descriptor.Depth()) + 1u,
+			     static_cast<uint32_t>(descriptor.Format()),
+			     static_cast<uint32_t>(descriptor.Type()), static_cast<uint32_t>(tile),
+			     static_cast<uint32_t>(base_level), static_cast<uint32_t>(last_level),
+			     static_cast<uint32_t>(max_mip), static_cast<uint32_t>(resource.numeric_class),
+			     static_cast<uint32_t>(resource.dimension), static_cast<uint32_t>(resource.mip_mode),
+			     storage ? 1 : 0, resource.heap ? 1 : 0, descriptor.fields[0],
+			     descriptor.fields[1], descriptor.fields[2], descriptor.fields[3],
+			     descriptor.fields[4], descriptor.fields[5], descriptor.fields[6],
+			     descriptor.fields[7]);
+		}
+		return {.layout = vk::ImageLayout::eGeneral};
+	};
 	if ((!multisampled && base_level > last_level) ||
 	    (multisampled &&
 	     (base_level != 0 || last_level == 0 || last_level > 3 || max_mip != last_level ||
 	      !msaa_tile || (descriptor.MsaaDepth() && !depth_tile) ||
 	      (!msaa_array && (descriptor.Depth() != 0 || descriptor.BaseArray5() != 0))))) {
-		EXIT("unsupported texture mip view: base=%u last=%u levels=%u max=%u type=%u tile=%u "
-		     "class=%u numeric=%u dimension=%u mip_mode=%u read=%d written=%d "
-		     "dwords=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",
-		     base_level, last_level, levels, descriptor.MaxMip(),
-		     static_cast<uint32_t>(descriptor.Type()), static_cast<uint32_t>(tile),
-		     static_cast<uint32_t>(resource.resource_class),
-		     static_cast<uint32_t>(resource.numeric_class),
-		     static_cast<uint32_t>(resource.dimension), static_cast<uint32_t>(resource.mip_mode),
-		     resource.read, resource.written, descriptor.fields[0], descriptor.fields[1],
-		     descriptor.fields[2], descriptor.fields[3], descriptor.fields[4], descriptor.fields[5],
-		     descriptor.fields[6], descriptor.fields[7]);
+		return unsupported("mip view");
 	}
 	const auto samples = multisampled ? 1u << last_level : 1u;
 	const auto depth          = static_cast<uint32_t>(descriptor.Depth()) + 1u;
@@ -635,8 +651,7 @@ TextureBinding RenderExecutor::ResolveTextureUncached(
 	                   Prospero::SampledTextureNumericClass(Prospero::RemapTextureFormat(format));
 	if (!storage && resource.resource_class == ShaderRecompiler::IR::ImageResourceClass::Sampled &&
 	    !sampled_numeric_class) {
-		EXIT("sampled image numeric class mismatch: numeric=%u format=%u addr=0x%016" PRIx64 "\n",
-		     static_cast<uint32_t>(resource.numeric_class), static_cast<uint32_t>(format), address);
+		return unsupported("numeric class");
 	}
 
 	const bool    volume       = type == Prospero::ImageType::kColor3D;
@@ -668,12 +683,20 @@ TextureBinding RenderExecutor::ResolveTextureUncached(
 	if (!resource.r128 && descriptor.MetaCompress() && tile != Prospero::TileMode::kDepth) {
 		desc.info.metadata.kind = ImageMetadataKind::Dcc;
 	}
-	// An image-heap row holding a T# whose tiled layout is unsupported (stray words past the
-	// game's table in The Last of Us Part I) binds nothing instead of failing the frame.
-	// Depth-tiled depth formats take the depth-plane layout; any other format in depth tiling (a
-	// stray word decoded as format 170) takes the texture layout and is checked like the rest.
-	if (resource.heap && samples == 1u && desc.info.IsTiled() &&
-	    (tile != Prospero::TileMode::kDepth || !desc.info.IsDepth())) {
+	// A T# whose layout cannot be computed binds nothing instead of failing the frame: image-heap
+	// rows holding stray words (The Last of Us Part I), and stray T#s bound directly (Uncharted).
+	// Single-level depth formats in depth tiling take the depth-plane layout, which has no volumes;
+	// anything else in depth tiling (a stray word decoded as format 170) is checked like the rest.
+	TileTextureElementLayout element {};
+	if (!TileGetTextureElementLayout(format, element)) {
+		return unsupported("format");
+	}
+	const bool depth_plane =
+	    tile == Prospero::TileMode::kDepth && desc.info.IsDepth() && levels == 1u;
+	if (samples == 1u && depth_plane && volume) {
+		return unsupported("depth volume");
+	}
+	if (samples == 1u && desc.info.IsTiled() && !depth_plane) {
 		TileSurfaceLayout            surface {};
 		std::array<TileMipLayout, 16> mips {};
 		const TileSurfaceDescription check {format,
@@ -685,18 +708,14 @@ TextureBinding RenderExecutor::ResolveTextureUncached(
 		                                    volume ? depth : 1u,
 		                                    levels,
 		                                    image_layers};
-		TileTextureElementLayout element {};
-		if (!TileGetTextureElementLayout(format, element) ||
-		    !TileGetTiledTextureLayout(check, surface, mips.data())) {
-			static std::atomic<uint32_t> logged {0};
-			if (logged.fetch_add(1u, std::memory_order_relaxed) < 64u) {
-				LOGF("ImageHeap: unsupported tiled layout skipped: addr=0x%010" PRIx64
-				     " format=%u tile=%u %ux%ux%u levels=%u layers=%u\n",
-				     address, static_cast<uint32_t>(format), static_cast<uint32_t>(tile), width,
-				     height, depth, levels, image_layers);
-			}
-			return {.layout = vk::ImageLayout::eGeneral};
+		if (!TileGetTiledTextureLayout(check, surface, mips.data())) {
+			return unsupported("tiled layout");
 		}
+	}
+	// The view starts at BASE_ARRAY in every dimension but 3D.
+	if (resource.dimension != ShaderRecompiler::Decoder::ImageDimension::Dim3D &&
+	    descriptor.BaseArray5() >= image_layers) {
+		return unsupported("array base");
 	}
 	if (levels > physical_levels) {
 		if (!ResolveTextureMipView(desc.info, physical_levels,
