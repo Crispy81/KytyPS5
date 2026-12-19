@@ -2982,7 +2982,55 @@ static void LogSmallWriteBack(uint64_t address, const uint8_t* before, const uin
 	}
 }
 
-bool TextureCache::DownloadImageMemory(ImageId id) {
+// KYTY_SAFE_EVICTIONS=0: write evicted images back as before, without watching their pages.
+static bool SafeEvictionsEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_SAFE_EVICTIONS");
+		return text == nullptr || *text != '0';
+	}();
+	return enabled;
+}
+
+void TextureCache::FinishEvictions() {
+	for (auto it = m_evictions.begin(); it != m_evictions.end();) {
+		const auto& eviction = *it->second;
+		if (!eviction.ready.load(std::memory_order_acquire)) {
+			++it;
+			continue;
+		}
+		const auto  id    = it->first;
+		const auto* image = m_slot_images.try_get(id);
+		// Freed, replaced or used again since: the copy is of no use.
+		if (image != nullptr && image->registered && !image->depth_id &&
+		    image->info.data.address == eviction.range.address &&
+		    image->info.data.size == eviction.range.size &&
+		    image->tick_accessed_last == eviction.tick_accessed &&
+		    image->heap_refs.load(std::memory_order_relaxed) == 0u) {
+			if (image->SafeToDownload()) {
+				// A guest write faults and waits for m_lock, so it lands after these bytes.
+				LibKernel::Memory::WriteBacking(eviction.range.address, eviction.data.data(),
+				                                eviction.range.size);
+				FreeImage(id);
+				Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
+			} else {
+				// The collector frees it without a write-back.
+				static uint32_t logged = 0;
+				if (logged++ < 64) {
+					LOGF("TextureCache: evicted image not written back, guest memory changed: "
+					     "addr=0x%016" PRIx64 " size=0x%" PRIx64 " %s %ux%u cpu=%d buf=%d\n",
+					     image->info.data.address, image->info.data.size,
+					     vk::to_string(image->info.pixel_format).c_str(), image->info.extent.width,
+					     image->info.extent.height, image->IsCpuDirty() ? 1 : 0,
+					     image->IsBufferModified() ? 1 : 0);
+				}
+			}
+		}
+		m_eviction_bytes -= eviction.range.size;
+		it = m_evictions.erase(it);
+	}
+}
+
+bool TextureCache::DownloadImageMemory(ImageId id, std::shared_ptr<Eviction> eviction) {
 	auto& image = m_slot_images[id];
 	if (image.depth_id) {
 		return false;
@@ -2997,7 +3045,8 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 		return false;
 	}
 	std::vector<uint8_t> before;
-	if ((ImageReadbackLogEnabled() && range.size <= 0x10000) || MergeSmallWriteBacks()) {
+	if (!eviction &&
+	    ((ImageReadbackLogEnabled() && range.size <= 0x10000) || MergeSmallWriteBacks())) {
 		before.assign(download.mapped, download.mapped + range.size);
 	}
 	download.buffer->Flush(download.offset, range.size);
@@ -3019,17 +3068,23 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
 	                                               1, &barrier, 0, nullptr);
 	// With storage readback, guest accesses to its pages wait until the stored data lands.
-	if (m_readback_storage_images) {
+	const bool trapped = m_readback_storage_images && !eviction;
+	if (trapped) {
 		{
 			std::scoped_lock write_back_lock {m_write_back_mutex};
 			m_write_backs.push_back({range, m_scheduler.CurrentTick()});
 		}
 		m_page_manager.UpdatePageWatchers<true, true>(range.address, range.size);
 	}
-	m_scheduler.DeferPriorityOperation([this, download = std::move(download), range,
-	                                    trapped = m_readback_storage_images,
-	                                    before = std::move(before)] {
+	m_scheduler.DeferPriorityOperation([this, download = std::move(download), range, trapped,
+	                                    before   = std::move(before),
+	                                    eviction = std::move(eviction)] {
 		download.buffer->Invalidate(download.offset, range.size);
+		if (eviction) {
+			eviction->data.assign(download.mapped, download.mapped + range.size);
+			eviction->ready.store(true, std::memory_order_release);
+			return;
+		}
 		if (!before.empty() && ImageReadbackLogEnabled() && range.size <= 0x10000) {
 			LogSmallWriteBack(range.address, before.data(), download.mapped, range.size);
 		}
@@ -3483,6 +3538,7 @@ bool TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;
+	FinishEvictions();
 	if (const auto frames = TextureTrace::g_frames.load(std::memory_order_relaxed); frames != 0) {
 		TraceImageStatistics(tick);
 		TextureTrace::g_frames.store(frames - 1, std::memory_order_relaxed);
@@ -3668,6 +3724,32 @@ void TextureCache::RunGarbageCollector() {
 					continue;
 				}
 				if (tick - owner->tick_accessed_last < idle_limit) {
+					continue;
+				}
+				// The copy lands frames later, and by then the guest may have put other data
+				// there (Jedi: Survivor: a colour LUT over a pointer array, surv4). Keep the
+				// image until then.
+				if (SafeEvictionsEnabled() && owner->SafeToDownload() &&
+				    !owner->info.HasStencil()) {
+					constexpr uint64_t MaxEvictionBytes = uint64_t {512} << 20u;
+					if (m_evictions.contains(id) ||
+					    (m_eviction_bytes != 0 &&
+					     m_eviction_bytes + owner->info.data.size > MaxEvictionBytes)) {
+						continue;
+					}
+					auto eviction           = std::make_shared<Eviction>();
+					eviction->range         = owner->info.data;
+					eviction->tick_accessed = owner->tick_accessed_last;
+					if (DownloadImageMemory(id, eviction)) {
+						m_eviction_bytes += eviction->range.size;
+						m_evictions.emplace(id, std::move(eviction));
+						--deletions;
+					} else {
+						--deletions;
+						FreeImage(id);
+						Common::DebugCounters::Add(
+						    Common::DebugCounters::Counter::TextureEvictions);
+					}
 					continue;
 				}
 			}

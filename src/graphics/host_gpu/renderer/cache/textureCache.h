@@ -15,11 +15,14 @@
 #include "graphics/host_gpu/renderer/image/tiler.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bitset>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -160,6 +163,15 @@ private:
 	struct WriteBack {
 		GuestRange range;
 		uint64_t   tick;
+	};
+
+	// An evicted image's copy on its way to guest memory. The image stays cached and its pages
+	// watched until the copy is stored, so a guest write in between is seen and wins.
+	struct Eviction {
+		GuestRange           range;
+		uint64_t             tick_accessed = 0;
+		std::vector<uint8_t> data;
+		std::atomic<bool>    ready {false};
 	};
 
 	// PS5: guest addresses span 44 bits, so an entry keeps the whole image address.
@@ -317,7 +329,10 @@ private:
 	void CopyImageMip(ImageId destination, ImageId source, uint32_t mip, uint32_t layer);
 	void ValidateImageDesc(const ImageDesc& desc) const;
 
-	[[nodiscard]] bool DownloadImageMemory(ImageId id);
+	// With an eviction, the bytes go to it instead of guest memory.
+	[[nodiscard]] bool DownloadImageMemory(ImageId id, std::shared_ptr<Eviction> eviction = {});
+	// Caller holds m_lock. Stores the copies that arrived and frees their images.
+	void FinishEvictions();
 	// F9 trace: reads back the colour images written this frame and logs their statistics.
 	void TraceImageStatistics(uint64_t frame);
 	bool TraceSnapshotImage(ImageId id, uint64_t frame, const std::string& label, bool per_work);
@@ -341,6 +356,8 @@ private:
 	std::unordered_set<ImageId>                       m_download_images;
 	std::mutex                                        m_write_back_mutex;
 	std::vector<WriteBack>                            m_write_backs;
+	std::unordered_map<ImageId, std::shared_ptr<Eviction>> m_evictions;
+	uint64_t                                          m_eviction_bytes = 0;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
 	// Every HTile range a depth target has used, kept while no depth image holds it (a game
 	// can hold the surface as a storage image between its depth passes).
