@@ -121,28 +121,25 @@ static void ApplyTitleDefaults() {
 		Config::ForceReadbackLinearImages();
 		Log::WriteToConsoleAndLog("Title defaults: linear image readback on for " + title_id + "\n");
 	}
-	// Fallen Order's music stuttered in gameplay but not in cutscenes (jfo1): keep more sound queued
-	// so a late mixer thread is not heard.
-	if (title_id == "PPSA02199" && std::getenv("KYTY_AUDIO_CUSHION_MS") == nullptr) {
+	// Fallen Order's CPU reads the sky's ambient light from the last level of a tiled 32x32 half-float
+	// cube (UE4's sky light). It got -65504 in every term, as if it read all ones because the cube is
+	// never written back, which lit surfaces facing one way far too bright (jfo6). Six faces are 6144 texels, over the usual 64x64 limit. Storage
+	// readback makes the CPU wait for the data, as in Callisto.
+	if (title_id == "PPSA02199") {
+		Config::ForceReadbackTiledImages();
+		Config::ForceReadbackStorageImages();
+		if (std::getenv("KYTY_TILED_READBACK_MAX_TEXELS") == nullptr) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		_putenv_s("KYTY_AUDIO_CUSHION_MS", "80");
+			_putenv_s("KYTY_TILED_READBACK_MAX_TEXELS", "6144");
 #else
-		setenv("KYTY_AUDIO_CUSHION_MS", "80", 0);
+			setenv("KYTY_TILED_READBACK_MAX_TEXELS", "6144", 0);
 #endif
-		Log::WriteToConsoleAndLog("Title defaults: 80 ms of sound queued ahead for PPSA02199\n");
+		}
+		Log::WriteToConsoleAndLog("Title defaults: tiled + storage image readback up to 6144 texels for PPSA02199\n");
 	}
-	// The deeper queue did not help (jfo2): the gaps are in the music the game hands over. It reads
-	// everything through the APR engine, where one worker made small reads wait for large ones.
-	if (title_id == "PPSA02199" && std::getenv("KYTY_APR_WORKERS") == nullptr) {
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		_putenv_s("KYTY_APR_WORKERS", "7");
-#else
-		setenv("KYTY_APR_WORKERS", "7", 0);
-#endif
-		Log::WriteToConsoleAndLog("Title defaults: one read worker per priority for PPSA02199\n");
-	}
-	// The stutter itself (jfo5): its Wwise reads the consumed byte count right after the result, where
-	// the format block was written, so it never moved on to the next 32 KB of a music stream.
+	// Fallen Order's gameplay music stuttered (jfo5, fix confirmed jfo6): its Wwise reads the consumed
+	// byte count right after the result, where the format block was written, so it never moved on to
+	// the next 32 KB of a music stream.
 	if (title_id == "PPSA02199" && std::getenv("KYTY_AJM_STREAM_FIRST") == nullptr) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		_putenv_s("KYTY_AJM_STREAM_FIRST", "1");
