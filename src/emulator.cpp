@@ -131,7 +131,17 @@ static void ApplyTitleDefaults() {
 #endif
 		Log::WriteToConsoleAndLog("Title defaults: 80 ms of sound queued ahead for PPSA02199\n");
 	}
-	// Its streamed textures filled video memory in a cutscene until image creation failed (surv2);
+	// The deeper queue did not help (jfo2): the gaps are in the music the game hands over. It reads
+	// everything through the APR engine, where one worker made small reads wait for large ones.
+	if (title_id == "PPSA02199" && std::getenv("KYTY_APR_WORKERS") == nullptr) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		_putenv_s("KYTY_APR_WORKERS", "7");
+#else
+		setenv("KYTY_APR_WORKERS", "7", 0);
+#endif
+		Log::WriteToConsoleAndLog("Title defaults: one read worker per priority for PPSA02199\n");
+	}
+	// Survivor's streamed textures filled video memory in a cutscene until image creation failed (surv2);
 	// with these memory use stayed inside the budget (surv3).
 	if (title_id == "PPSA07783") {
 		Config::ForceImageGcIdleTicks(8);
