@@ -103,6 +103,24 @@ namespace {
 // them without pinning pages again. Chunks live as long as the device.
 constexpr uint64_t ImportChunkSize = 64ull * 1024 * 1024;
 
+// System memory the fallback's imports leave to the driver. They filled the heap to its budget when
+// Windows granted less than usual (12.4 instead of 15.9 GB); the driver then refused a texture in
+// video memory that was two thirds free (Uncharted: Legacy of Thieves, ull_20).
+constexpr uint64_t ImportHeapReserve = 1024ull * 1024 * 1024;
+
+// Asks the driver each time: VMA only estimates between refreshes and does not see imports.
+bool HeapHasRoom(const GraphicContext& graphics, uint32_t type_index, uint64_t size) {
+	if (!graphics.CanReportMemoryUsage()) {
+		return true;
+	}
+	vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget {};
+	vk::PhysicalDeviceMemoryProperties2         properties {};
+	properties.pNext = &budget;
+	graphics.physical_device.getMemoryProperties2(&properties);
+	const auto heap = properties.memoryProperties.memoryTypes[type_index].heapIndex;
+	return budget.heapBudget[heap] == 0 || budget.heapUsage[heap] + size <= budget.heapBudget[heap];
+}
+
 struct ImportedChunk {
 	vk::DeviceMemory memory      = nullptr;
 	uint32_t         type_bits   = 0;
@@ -127,10 +145,11 @@ uint32_t PickMemoryType(GraphicContext& graphics, uint32_t types) {
 	return type_index;
 }
 
-// Imports [base, end) of the host alias; null when the driver refuses it.
+// Imports [base, end) of the host alias; null when the driver refuses it, or when a nonzero
+// `reserve` would not stay free in the heap.
 vk::DeviceMemory ImportRange(GraphicContext& graphics, uint64_t base, uint64_t end,
                              uint32_t buffer_types, vk::ExternalMemoryHandleTypeFlagBits& used,
-                             uint32_t& type_bits) {
+                             uint32_t& type_bits, uint64_t reserve = 0) {
 	for (const auto handle_type: {vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT,
 	                              vk::ExternalMemoryHandleTypeFlagBits::eHostMappedForeignMemoryEXT}) {
 		vk::MemoryHostPointerPropertiesEXT pointer_properties {};
@@ -141,6 +160,9 @@ vk::DeviceMemory ImportRange(GraphicContext& graphics, uint64_t base, uint64_t e
 			continue;
 		}
 		const auto type_index = PickMemoryType(graphics, pointer_properties.memoryTypeBits & buffer_types);
+		if (reserve != 0 && !HeapHasRoom(graphics, type_index, end - base + reserve)) {
+			continue;
+		}
 		vk::ImportMemoryHostPointerInfoEXT import {};
 		import.handleType   = handle_type;
 		import.pHostPointer = reinterpret_cast<void*>(base);
@@ -286,7 +308,8 @@ vk::DeviceAddress BackingDeviceAddress(GraphicContext& graphics, uint64_t alias)
 				vk::ExternalMemoryHandleTypeFlagBits used {};
 				uint32_t                             type_bits = 0;
 				entry.memory      = ImportRange(graphics, chunk_base, chunk_end,
-				                                requirements.memoryTypeBits, used, type_bits);
+				                                requirements.memoryTypeBits, used, type_bits,
+				                                ImportHeapReserve);
 				entry.handle_type = used;
 				entry.type_bits   = type_bits;
 			}
@@ -308,6 +331,9 @@ vk::DeviceAddress BackingDeviceAddress(GraphicContext& graphics, uint64_t alias)
 			LOGF("BdaFallback: backing chunk %" PRIu64 " (0x%016" PRIx64 " size=0x%" PRIx64
 			     ") %s (#%u)\n",
 			     chunk, chunk_base, chunk_end - chunk_base, ok ? "imported" : "import failed", count);
+			if (!ok && count == 1) {
+				graphics.LogMemoryBudget();
+			}
 		}
 	}
 	return view.address == 0 ? 0 : view.address + (alias - chunk_base);

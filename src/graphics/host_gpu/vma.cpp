@@ -358,9 +358,9 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		static bool logged = false;
 		if (!logged) {
 			logged = true;
-			LOGF("Image allocation past the memory budget (%ux%u format=%d)\n",
+			LOGF("Image allocation past the memory budget (%ux%u format=%d): %s\n",
 			     image_info.extent.width, image_info.extent.height,
-			     static_cast<int>(image_info.format));
+			     static_cast<int>(image_info.format), vk::to_string(result).c_str());
 			LogMemoryBudget();
 		}
 		alloc_info.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
@@ -373,9 +373,9 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			static bool host_logged = false;
 			if (!host_logged) {
 				host_logged = true;
-				LOGF("Image allocation in system memory (%ux%u format=%d)\n",
+				LOGF("Image allocation in system memory (%ux%u format=%d): %s\n",
 				     image_info.extent.width, image_info.extent.height,
-				     static_cast<int>(image_info.format));
+				     static_cast<int>(image_info.format), vk::to_string(result).c_str());
 			}
 			alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
 			native_image     = VK_NULL_HANDLE;
