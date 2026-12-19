@@ -1319,6 +1319,8 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 		auto& old_image = cache.m_slot_images[depth.image_id];
 		if (!old_image.registered || old_image.binding.needs_rebind) {
 			old_image.binding = {};
+			// FindImage adds the layer it finds the array at again.
+			depth.desc.view_info.base_layer -= depth.desc.image_layer;
 			depth.image_id    = cache.FindImage(depth.desc);
 			BindRenderTarget(depth.image_id);
 			// Depth found again from a color copy frees the image a binding of this draw holds.

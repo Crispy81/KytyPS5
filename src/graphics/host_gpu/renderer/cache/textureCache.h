@@ -68,6 +68,9 @@ public:
 		ImageViewInfo view_info;
 		BindingType   type = BindingType::Texture;
 		bool          heap = false; // PS5: resolved for a resident image heap.
+		// Layer of the cached image that holds the descriptor's layer 0; set by FindImage with
+		// Config::ArrayViewOffsetEnabled(). view_info.base_layer already includes it.
+		uint32_t      image_layer = 0;
 		// PS5: set by FindImage.
 		ResolveStamp stamp;
 	};

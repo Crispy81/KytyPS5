@@ -503,7 +503,8 @@ void RenderExecutor::ApplyPendingTileClears(CommandBuffer& buffer, const RenderD
 	}
 	auto& cache = m_context.GetTextureCache();
 	for (uint32_t layer = view.base_layer; layer < view.base_layer + view.layer_count; ++layer) {
-		const uint64_t address = info.metadata.range.address + uint64_t {slice} * layer;
+		const uint64_t address =
+		    info.metadata.range.address + uint64_t {slice} * (layer - depth.desc.image_layer);
 		if (!cache.TakeTileClears(address, slice)) continue;
 		// Uploads what the guest wrote to the image first.
 		(void)cache.FindDepthTarget(depth.image_id, depth.desc);

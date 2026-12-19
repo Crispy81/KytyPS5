@@ -361,6 +361,18 @@ void ForceSameBaseImageFirst() {
 	g_config->same_base_image_first = true;
 }
 
+bool ArrayViewOffsetEnabled() {
+	// KYTY_ARRAY_VIEW_OFFSET=1 turns it on for any title, =0 off.
+	static thread_local LiveSwitches::Cached<int> env([] {
+		return LiveSwitches::Tristate("KYTY_ARRAY_VIEW_OFFSET");
+	});
+	return env.Value() >= 0 ? env.Value() == 1 : g_config->array_view_offset;
+}
+
+void ForceArrayViewOffset() {
+	g_config->array_view_offset = true;
+}
+
 bool AlphaViewReadsRedEnabled() {
 	// KYTY_ALPHA_VIEW_READS_RED=1 turns it on for any title, =0 off.
 	static thread_local LiveSwitches::Cached<int> env([] {

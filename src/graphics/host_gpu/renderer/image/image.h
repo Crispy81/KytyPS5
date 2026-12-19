@@ -191,6 +191,8 @@ public:
 	std::vector<ImageId> stencil_ids;
 	// The current stencil plane's mapping into the depth image, also retained by its association.
 	ImageSubresourceRange stencil_subresources;
+	// Layer that the first slice of info.metadata's HTile belongs to.
+	uint32_t              metadata_layer = 0;
 	uint64_t         tick_accessed_last = 0;
 	// KYTY_REUPLOAD_TEXTURES test: the GC tick of the last forced upload.
 	uint64_t         forced_upload_tick = ~uint64_t {0};

@@ -2260,8 +2260,29 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		if (view_mip >= 0) {
 			desc.view_info.base_level = static_cast<uint32_t>(view_mip);
 		}
+		desc.image_layer = 0;
 		if (view_layer >= 0) {
-			desc.view_info.base_layer = static_cast<uint32_t>(view_layer);
+			if (Config::ArrayViewOffsetEnabled()) {
+				// The descriptor's array starts at this layer of the cached one, and the view may
+				// start at a later layer of the descriptor's array.
+				// An image that replaced the container starts at the descriptor's own address.
+				desc.image_layer = image.info.data.address == desc.info.data.address
+				                       ? 0u
+				                       : static_cast<uint32_t>(view_layer);
+				if (desc.view_info.base_layer != 0 && desc.image_layer != 0) {
+					static std::atomic_uint logged = 0;
+					if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+						LOGF("TextureCache: layer %u of the array at 0x%010" PRIx64
+						     " is layer %u of image %u at 0x%010" PRIx64 "\n",
+						     desc.view_info.base_layer, desc.info.data.address,
+						     desc.view_info.base_layer + desc.image_layer,
+						     static_cast<uint32_t>(result.index), image.info.data.address);
+					}
+				}
+				desc.view_info.base_layer += desc.image_layer;
+			} else {
+				desc.view_info.base_layer = static_cast<uint32_t>(view_layer);
+			}
 		}
 		if (desc.type == BindingType::DepthTarget && image.depth_id) {
 			// The combined attachment already owns this stencil plane.
@@ -2439,6 +2460,7 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 		ReleaseMeta(id, image.info.metadata.range.address);
 	}
 	image.info.metadata = desc.info.metadata;
+	image.metadata_layer = desc.image_layer;
 	if (desc.info.HasMetadata()) {
 		const auto [metadata, inserted] = m_surface_metas.try_emplace(desc.info.metadata.range.address);
 		if (inserted) {
@@ -3471,10 +3493,11 @@ std::pair<ImageId, uint32_t> TextureCache::HtileSliceImage(uint64_t address, uin
 	    image->info.metadata.range.address != meta->first || !image->IsGpuModified() ||
 	    image->IsCpuDirty() || image->IsBufferModified() || image->backing.image == nullptr ||
 	    !TileGetHtileSliceSize(image->info.extent.width, image->info.extent.height, slice) ||
-	    slice != size || offset % size != 0 || offset / size >= image->info.resources.layers) {
+	    slice != size || offset % size != 0 ||
+	    offset / size + image->metadata_layer >= image->info.resources.layers) {
 		return {};
 	}
-	return {meta->second.owner, static_cast<uint32_t>(offset / size)};
+	return {meta->second.owner, static_cast<uint32_t>(offset / size) + image->metadata_layer};
 }
 
 bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {

@@ -349,6 +349,13 @@ static void ApplyTitleDefaults() {
 		Config::ForceSameBaseImageFirst();
 		Log::WriteToConsoleAndLog("Title defaults: image arrays matched by their base address for " + title_id + "\n");
 	}
+	// Uncharted (PPSA05389): its sun shadow map went from four cascades to three, starting one layer further on. Kyty found
+	// the new array inside the old image and drew all three cascades into the same layer, so a large
+	// shadow moved along with the player (ull_25, 2026-12-20).
+	if (title_id == "PPSA05389") {
+		Config::ForceArrayViewOffset();
+		Log::WriteToConsoleAndLog("Title defaults: array views keep their layer inside a larger image for " + title_id + "\n");
+	}
 	// The soft shadow behind its text is an 8-bit one-channel atlas viewed as alpha only; a missing
 	// alpha reads as 1 on the host, which made a solid dark box of every letter (tlou2_24).
 	if (title_id == "PPSA15508") {

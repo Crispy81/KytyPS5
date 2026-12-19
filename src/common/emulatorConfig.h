@@ -110,6 +110,7 @@ struct ConfigOptions {
 	bool                   htile_from_depth            = false;
 	bool                   htile_tile_clears           = false;
 	bool                   same_base_image_first       = false;
+	bool                   array_view_offset           = false;
 	bool                   alpha_view_reads_red        = false;
 	bool                   htile_copy_keeps_depth      = false;
 	uint32_t               unbounded_image_table_rows  = 0;
@@ -243,6 +244,10 @@ void ForceHtileTileClears();
 // older array whose memory overlaps it.
 bool SameBaseImageFirstEnabled();
 void ForceSameBaseImageFirst();
+// A view of an array found inside a larger cached array keeps its own base layer, added to the
+// layer the array starts at. Otherwise every layer of it maps to that first one.
+bool ArrayViewOffsetEnabled();
+void ForceArrayViewOffset();
 // An 8-bit one-channel texture whose view selects alpha for every component reads its only
 // channel, not the constant 1 of a missing alpha.
 bool AlphaViewReadsRedEnabled();
