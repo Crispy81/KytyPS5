@@ -34,6 +34,9 @@ uint64_t BufferBindingSize(const BufferResource& resource, const ShaderBufferRes
 namespace {
 
 constexpr uint64_t AddressMask            = 0x0000ffffffffffffull;
+// Entries all rows of a counted selector list may hold together. Uncharted: Legacy of Thieves
+// lists up to 16 lights for each of 160x90 tiles; only the distinct keys are kept.
+constexpr uint64_t MaxCountedRowEntries   = uint64_t {1} << 22u;
 
 std::atomic<void (*)(std::string_view)> g_specialization_failure_sink {nullptr};
 
@@ -416,15 +419,19 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 		    counts.GetSize() / 4u > MaxIndirectDescriptorProbes) return false;
 		std::vector<uint32_t> lengths(counts.GetSize() / 4u);
 		if (!ReadScalarTable(counts.Base48(), counts.GetSize(), 0u, runtime, lengths)) return false;
-		uint32_t total = 0;
+		uint64_t total = 0;
 		for (size_t row = 0; row < lengths.size(); ++row) {
 			const auto length = lengths[row];
-			if (length > MaxIndirectDescriptorProbes - total ||
-			    (length != 0u && uint64_t {row} * rows.stride + uint64_t {length} * 4u >
-			                         UINT32_MAX + 1ull)) return false;
 			total += length;
+			if (length > MaxIndirectDescriptorProbes || total > MaxCountedRowEntries ||
+			    (length != 0u && uint64_t {row} * rows.stride + uint64_t {length} * 4u >
+			                         UINT32_MAX + 1ull))
+				return SpecializationFail(fmt::format(
+				    "counted selector rows: row={} of {} length={} total={} stride={}", row,
+				    lengths.size(), length, total, rows.stride));
 		}
-		keys.reserve(total);
+		// Rows repeat the same few keys, and the total can pass the limit on distinct ones.
+		std::vector<bool> seen(MaxIndirectDescriptorProbes);
 		std::vector<uint32_t> batch;
 		for (size_t row = 0; row < lengths.size();) {
 			if (lengths[row] == 0u) { ++row; continue; }
@@ -446,7 +453,20 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 			for (; row < next; ++row) {
 				if (lengths[row] == 0u) continue;
 				const auto begin = batch.begin() + (uint64_t {row} * rows.stride / 4u - first);
-				keys.insert(keys.end(), begin, begin + lengths[row]);
+				for (const auto key: std::span(begin, lengths[row])) {
+					if (key < seen.size()) {
+						if (seen[key]) continue;
+						seen[key] = true;
+					}
+					keys.push_back(key);
+				}
+			}
+			if (keys.size() > MaxIndirectDescriptorProbes) {
+				std::ranges::sort(keys);
+				keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+				if (keys.size() > MaxIndirectDescriptorProbes)
+					return SpecializationFail(fmt::format(
+					    "counted selector rows: {} distinct keys in {} entries", keys.size(), total));
 			}
 		}
 	} else if (selector->bitset) {
@@ -883,7 +903,12 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		} else {
 			if (!indirect.selector_mask.IsEmpty() && table_value.dword_count != 2u) return false;
 			if (!selector_keys->resolved) {
-				if (!ResolveSelectorKeys(program, indirect, material_value, runtime, keys)) return false;
+				if (!ResolveSelectorKeys(program, indirect, material_value, runtime, keys))
+					return failed("selector keys",
+					    fmt::format("rows={} bitset={} stride={} offset={} material={:08x},{:08x},{:08x},{:08x}",
+					        selector->rows.has_value(), selector->bitset, selector->stride, selector->offset,
+					        material_value.dwords[0], material_value.dwords[1], material_value.dwords[2],
+					        material_value.dwords[3]));
 				selector_keys->resolved = true;
 			}
 		}
