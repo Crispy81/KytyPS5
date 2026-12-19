@@ -4,6 +4,7 @@
 #include "common/liveSwitches.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#include "common/titleGroups.h"
 #include "emulator.h"
 #include "kytyGitVersion.h"
 
@@ -27,7 +28,7 @@ using namespace Common;
 using namespace Emulator;
 
 // Performance switches measured fastest on Resident Evil Requiem (docs/requiem-handoff.md) are
-// on for that game (PPSA31246 on the command line, or KYTY_REQUIEM_DEFAULTS=1) unless the
+// on for the RE Engine games (titleGroups.h, or KYTY_REQUIEM_DEFAULTS=1 for any game) unless the
 // environment already sets them; setting one to 0 turns it off. Other games keep Kyty's normal
 // behaviour: speculation in particular can give them wrong frames. This runs before other static
 // initializers, some of which read these switches.
@@ -37,11 +38,16 @@ using namespace Emulator;
 #endif
 namespace {
 struct DefaultSwitches {
-	static bool ForRequiem() {
+	static bool ForReEngine() {
 		if (const char* forced = std::getenv("KYTY_REQUIEM_DEFAULTS"); forced != nullptr) {
 			return *forced != '\0' && *forced != '0';
 		}
-		return RunsTitle("PPSA31246");
+		for (const auto title: TitleGroups::RE_ENGINE) {
+			if (RunsTitle(title)) {
+				return true;
+			}
+		}
+		return false;
 	}
 	// The title ID is part of the game's path on the command line.
 	static bool RunsTitle(std::string_view title) {
@@ -152,7 +158,7 @@ struct DefaultSwitches {
 			setenv("KYTY_SPEC_SRT", "3", 0);
 #endif
 		}
-		if (!ForRequiem()) {
+		if (!ForReEngine()) {
 			return;
 		}
 		constexpr std::pair<const char*, const char*> defaults[] = {
@@ -165,6 +171,9 @@ struct DefaultSwitches {
 		    // Unbacked BDA pages read guest memory in place instead of zeros: without it, streamed
 		    // meshes lose pieces or turn black, differently on every run.
 		    {"KYTY_BDA_FALLBACK", "1"},
+		    // Wave32 mesh shaders run in 32-wide host waves. Pragmata's particle mesh shader
+		    // 4277a7760fabecfe hung the GPU when the driver picked 64 (prag4/prag5, 2026-12-19).
+		    {"KYTY_MESH_WAVE_SIZE", "1"},
 		};
 		for (const auto& [name, value]: defaults) {
 			if (std::getenv(name) != nullptr) {

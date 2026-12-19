@@ -11,6 +11,7 @@
 #include "common/subsystems.h"
 #include "common/systemInfo.h"
 #include "common/threads.h"
+#include "common/titleGroups.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/window.h"
 #include "kernel/fileSystem.h"
@@ -143,8 +144,10 @@ static void ApplyTitleDefaults() {
 	}
 	// Resident Evil Requiem (PPSA31246): its reflection denoiser fills groupshared memory and reads
 	// the neighbours' texels without a barrier, relying on the wave's lockstep. Reordered reads
-	// gave garbage and NaN texels: coloured speckles over the picture (2026-12-17).
-	if (title_id == "PPSA31246") {
+	// gave garbage and NaN texels: coloured speckles over the picture (2026-12-17). Pragmata
+	// showed speckles too without this set and none with it (prag2, prag5), so the whole RE
+	// Engine list gets it.
+	if (TitleGroups::IsReEngine(title_id)) {
 		Config::ForceSharedMemoryFences();
 		Log::WriteToConsoleAndLog("Title defaults: groupshared memory fences for " + title_id + "\n");
 	}
