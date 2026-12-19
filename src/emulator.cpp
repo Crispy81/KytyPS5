@@ -111,6 +111,21 @@ static void ApplyTitleDefaults() {
 		Config::ForceReadbackLinearImages();
 		Log::WriteToConsoleAndLog("Title defaults: linear image readback on for PPSA03845\n");
 	}
+	// Star Wars Jedi: Survivor (PPSA07783, Unreal Engine 4) copies its 1x1 exposure to a linear
+	// image every frame and reads it on the CPU; stale values made the picture flash black and
+	// blown out (surv1, 2026-12-19).
+	if (title_id == "PPSA07783" && !Config::ReadbackLinearImagesEnabled()) {
+		Config::ForceReadbackLinearImages();
+		Log::WriteToConsoleAndLog("Title defaults: linear image readback on for PPSA07783\n");
+	}
+	// Its streamed textures filled video memory in a cutscene until image creation failed (surv2);
+	// with these memory use stayed inside the budget (surv3).
+	if (title_id == "PPSA07783") {
+		Config::ForceImageGcIdleTicks(8);
+		Config::ForceDedicatedImageTexels(1920u * 1080u);
+		Config::ForceImageOverBudgetFallback();
+		Log::WriteToConsoleAndLog("Title defaults: image memory kept inside the budget for PPSA07783\n");
+	}
 	// The Callisto Protocol (PPSA03352) writes each reflection capture into its cube array on the
 	// CPU, one face after another. Only the first face's page faults before the image stops being
 	// tracked, so the other five faces kept stale bytes and the reflections glared.

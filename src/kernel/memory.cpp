@@ -1059,11 +1059,7 @@ uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes) {
 	std::shared_lock state(g_memory_state_mutex);
 	const auto       clamped_size = g_virtual_ranges->ClampRangeSize(vaddr, size, span_holes);
 	state.unlock();
-	if (clamped_size == 0) {
-		EXIT("Memory: attempted to access invalid address 0x%016" PRIx64 " with size 0x%016" PRIx64
-		     "\n",
-		     vaddr, size);
-	}
+	// Zero when nothing is mapped at the address; the caller decides what that means.
 	return clamped_size;
 }
 

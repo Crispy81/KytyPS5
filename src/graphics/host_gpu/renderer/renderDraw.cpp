@@ -714,6 +714,12 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 		// PPSA20298
 		const auto size =
 		    Libs::LibKernel::Memory::ClampRangeSize(range.base_address, range.RequestedSize());
+		if (size == 0) {
+			EXIT("Memory: vertex buffer at invalid address 0x%016" PRIx64 " with size 0x%016" PRIx64
+			     "\n",
+			     static_cast<uint64_t>(range.base_address),
+			     static_cast<uint64_t>(range.RequestedSize()));
+		}
 		range.acquired_end = range.base_address + size;
 		std::tie(range.buffer, range.offset) = cache.ObtainBuffer(range.base_address, size, false);
 	}

@@ -1104,6 +1104,33 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 	KYTY_PROFILER_FUNCTION();
 	auto& cache = m_context.GetBufferCache();
+	// A V# whose address is not guest memory (Jedi: Survivor's ray tracing geometry build) binds
+	// nothing, as for a null descriptor. The first few log what the shader was given.
+	const auto report_stray = [&](const PreparedBindings& prepared, uint32_t resource,
+	                              uint64_t address, uint64_t size) {
+		static std::atomic<uint32_t> reported {0};
+		if (reported.fetch_add(1, std::memory_order_relaxed) >= 8) return;
+		LOGF("Warning: buffer at an invalid address bound as null: shader=%016" PRIx64
+		     " buffer=%u addr=0x%012" PRIx64 " size=0x%" PRIx64 "\n",
+		     prepared.runtime->module->info.shader_hash, resource, address, size);
+		InspectBindings(*prepared.runtime, prepared);
+		uint32_t count = 0;
+		for (const auto [read_address, read_size]:
+		     prepared.runtime->resources->specialization_reads) {
+			if (++count > 32) break;
+			std::array<uint32_t, 32> data {};
+			const auto bytes = std::min<uint64_t>(read_size & ~uint64_t {3}, sizeof(data));
+			std::string text;
+			if (bytes != 0 && m_context.IsMapped(read_address, bytes) &&
+			    Libs::LibKernel::Memory::TryReadBacking(read_address, data.data(), bytes)) {
+				text = cache.IsRegionGpuModified(read_address, bytes) ? " gpu:" : " cpu:";
+				for (uint64_t i = 0; i < bytes / 4; i++) text += fmt::format(" {:08x}", data[i]);
+			}
+			LOGF("Stray buffer:   read addr=0x%012" PRIx64 " size=0x%" PRIx64 "%s\n",
+			     static_cast<uint64_t>(read_address), static_cast<uint64_t>(read_size),
+			     text.c_str());
+		}
+	};
 	for (auto* stage: stages) {
 		auto&       prepared = *stage;
 		const auto& program  = prepared.runtime->module->info;
@@ -1121,6 +1148,12 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 			const auto address = descriptor.Base48();
 			auto size = BufferBindingSize(metadata, descriptor);
 			if (address == 0 || size == 0) {
+				source = {};
+				continue;
+			}
+			const auto requested = size;
+			if (!GuestRange {address, 1}.Valid()) {
+				report_stray(prepared, resource, address, requested);
 				source = {};
 				continue;
 			}
@@ -1150,6 +1183,11 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 				// Finite descriptors can span sparse PRT holes; oversized pool windows are mapped
 				// in pieces, so they end at their last committed range.
 				size = Libs::LibKernel::Memory::ClampRangeSize(address, size, true);
+			}
+			if (size == 0) {
+				report_stray(prepared, resource, address, requested);
+				source = {};
+				continue;
 			}
 			source = {address, size, cache.FindBuffer(address, size)};
 		}
