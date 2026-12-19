@@ -47,6 +47,7 @@ private:
 	Decoder::Operand OffsetOperand(const Decoder::Operand& operand, uint32_t offset);
 	Decoder::Operand ScalarDestinationOperand(const Decoder::Operand& operand, uint32_t offset);
 	Decoder::Operand PlainOperand(const Decoder::Operand& operand);
+	IR::U32                WaveWord(const IR::Value& ballot);
 	std::array<IR::U32, 2> BallotMask(IR::U1 value);
 	std::array<IR::U32, 2> ExecMask();
 	std::array<IR::U32, 2> MaskPixelExec(const std::array<IR::U32, 2>& words);
@@ -56,6 +57,7 @@ private:
 	IR::U32                ApplyBitSourceModifiers(const Decoder::Operand& operand, IR::U32 value);
 	IR::Value              ReadOperand(const Decoder::Operand& operand, IR::Type type);
 	IR::U1                 ThreadBit(const std::array<IR::U32, 2>& mask);
+	IR::U1 ExecThreadBit(const std::array<IR::U32, 2>& mask);
 	void                   WriteRawU32(const Decoder::Operand& operand, IR::U32 value);
 	IR::F32                ApplyF32ResultModifiers(const Decoder::Operand& operand, IR::F32 value);
 	void                   WriteOperand(const Decoder::Operand& operand, IR::Value value);

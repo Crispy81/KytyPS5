@@ -18,6 +18,11 @@ namespace Libs::Graphics {
 
 struct ShaderStageRuntime;
 
+// KYTY_INSPECT_SHADERS, KYTY_INSPECT_ALWAYS: whether this shader's work is logged now.
+[[nodiscard]] bool InspectingShader(uint64_t hash);
+// KYTY_SKIP_WORK=<hex hash>[,...]: draws and dispatches using these shaders are dropped.
+[[nodiscard]] bool SkippingWork(uint64_t hash);
+
 struct TextureBinding {
 	ImageId                    image_id;
 	vk::ImageView              image_view = nullptr;

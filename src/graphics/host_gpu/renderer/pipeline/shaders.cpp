@@ -1,5 +1,6 @@
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/logging/log.h"
 #include "common/profiler.h"
 #include "gpu_blit_shaders/gpu_mesh_indirect_spv.h"
 #include "graphics/guest_gpu/gpu_defs.h"
@@ -19,10 +20,35 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdlib>
 #include <span>
 #include <vector>
 
 namespace Libs::Graphics {
+
+// KYTY_MESH_WAVE_SIZE=1: wave32 guest mesh shaders run in 32-lane host waves, as on the console,
+// where the host can fix a mesh stage's subgroup size. Without it the driver picks the size, and
+// two guest waves can share one 64-lane host wave.
+static bool MeshWave32Enabled(const GraphicContext& graphics) {
+	static const bool enabled = [&] {
+		const char* text = std::getenv("KYTY_MESH_WAVE_SIZE");
+		if (text == nullptr || text[0] != '1') {
+			return false;
+		}
+		const auto properties =
+		    graphics.physical_device
+		        .getProperties2<vk::PhysicalDeviceProperties2,
+		                        vk::PhysicalDeviceSubgroupSizeControlProperties>();
+		const auto& control = properties.get<vk::PhysicalDeviceSubgroupSizeControlProperties>();
+		const bool  supported =
+		    graphics.compute_subgroup_size_control_enabled && control.minSubgroupSize <= 32u &&
+		    control.maxSubgroupSize >= 32u &&
+		    static_cast<bool>(control.requiredSubgroupSizeStages & vk::ShaderStageFlagBits::eMeshEXT);
+		LOGF("Mesh shaders: wave32 host waves %s\n", supported ? "on" : "not supported");
+		return supported;
+	}();
+	return enabled;
+}
 
 static vk::BlendFactor GetBlendFactor(uint32_t factor) {
 	switch (static_cast<Prospero::BlendFactor>(factor)) {
@@ -227,11 +253,17 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 
 	vk::PipelineShaderStageCreateInfo shader_stages[4] {};
 	uint32_t                          shader_stage_count = 0;
+	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo mesh_subgroup_size {};
+	mesh_subgroup_size.requiredSubgroupSize = 32u;
 	for (const auto* stage: stages) {
 		if (stage != nullptr) {
-			shader_stages[shader_stage_count++] = {.stage  = NativeShaderStage(stage->info.stage),
-			                                       .module = stage->module,
-			                                       .pName  = "main"};
+			const bool mesh_wave32 = stage->info.stage == ShaderType::Mesh &&
+			                         stage->info.wave_size == 32u && MeshWave32Enabled(graphics);
+			shader_stages[shader_stage_count++] = {
+			    .pNext  = mesh_wave32 ? &mesh_subgroup_size : nullptr,
+			    .stage  = NativeShaderStage(stage->info.stage),
+			    .module = stage->module,
+			    .pName  = "main"};
 		}
 	}
 	if (task_module) {

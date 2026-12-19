@@ -40,6 +40,8 @@ void PrepareCallTargets(ShaderSource& source, const CompileOptions& options) {
 	query.blocks.push_back(&block);
 	struct Producer { bool ready = false; std::map<uint32_t, Value> values; };
 	std::map<uint32_t, Producer> producers;
+	// Set when a call target reads a system SGPR (workgroup ID, ...): the target is GPU-selected.
+	bool gpu_selected = false;
 	std::function<Value(uint32_t, uint32_t)> Register;
 	std::function<Value(uint32_t, Value)> Resolve = [&](uint32_t before, Value value) -> Value {
 		value = value.Resolve();
@@ -71,7 +73,11 @@ void PrepareCallTargets(ShaderSource& source, const CompileOptions& options) {
 			std::ranges::find(source.calls, crossed, &ShaderSource::Call::instruction)->preserved_registers.set(code);
 		}
 		if (index == UINT32_MAX) {
-			EXIT_IF(code < query.user_data_base || code - query.user_data_base >= query.user_data_count);
+			// Live at entry but not user data: a system SGPR (workgroup ID, ...) set per wave.
+			if (code < query.user_data_base || code - query.user_data_base >= query.user_data_count) {
+				gpu_selected = true;
+				return Value(&block.AppendNewInst(ValueOpcode::UndefU32));
+			}
 			return IREmitter(&block).GetUserData(static_cast<ScalarReg>(code));
 		}
 		auto [entry, inserted] = producers.try_emplace(index);
@@ -107,9 +113,10 @@ void PrepareCallTargets(ShaderSource& source, const CompileOptions& options) {
 		                     call.dst.kind != Decoder::OperandKind::Sgpr ||
 		                     call.src0.reg != call.dst.reg || call.dst.reg >= 105u);
 		for (uint32_t i = 0; i < 2u; ++i) {
+			gpu_selected = false;
 			const auto value = Register(site.instruction, call.src0.reg + i);
-			if (!ValidateRuntimeValue(query, value, RuntimeValueType::Integer)) {
-				EXIT_IF(value.Instruction()->GetOpcode() != ValueOpcode::ReadConstBuffer);
+			if (gpu_selected || !ValidateRuntimeValue(query, value, RuntimeValueType::Integer)) {
+				EXIT_IF(!gpu_selected && value.Instruction()->GetOpcode() != ValueOpcode::ReadConstBuffer);
 				source.unsupported_call_pc = call.pc;
 				source.calls.clear();
 				return;
@@ -145,8 +152,11 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 	std::vector<uint32_t> flat;
 	const bool walked = IR::WalkSrt(source.call_targets, runtime, flat, &reads);
 	const auto read_code = [&](uint64_t address, std::span<uint32_t> words) {
-		if (runtime.read_specialization_memory == nullptr ||
-		    !runtime.read_specialization_memory(runtime.userdata, address, words)) return false;
+		const bool read = (runtime.read_code_memory != nullptr &&
+		                   runtime.read_code_memory(runtime.userdata, address, words)) ||
+		                  (runtime.read_specialization_memory != nullptr &&
+		                   runtime.read_specialization_memory(runtime.userdata, address, words));
+		if (!read) return false;
 		reads.emplace_back(address, words.size_bytes());
 		return true;
 	};

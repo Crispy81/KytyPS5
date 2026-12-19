@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -16,9 +17,11 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/shader/shader.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 
@@ -67,9 +70,49 @@ static vk::StencilOp ConvertStencilOp(uint8_t value, uint8_t write_mask, uint8_t
 	}
 }
 
+// The pixel shader exports the stencil value (DB_SHADER_CONTROL): Vulkan's exported reference
+// replaces both the test and the operation value, so it serves the exported one of the two.
+static vk::StencilOpState ConvertExportedStencilState(
+    uint8_t compare, const std::array<uint8_t, 3>& operations, uint8_t op_value, bool test_export,
+    bool op_export, const vk::StencilOpState& state) {
+	const bool compare_uses_reference =
+	    compare != static_cast<uint8_t>(vk::CompareOp::eAlways) &&
+	    compare != static_cast<uint8_t>(vk::CompareOp::eNever) && state.compareMask != 0;
+	bool                         exact = test_export || !compare_uses_reference;
+	std::array<vk::StencilOp, 3> converted {};
+	for (size_t i = 0; i < operations.size(); i++) {
+		const auto operation = static_cast<Prospero::StencilOp>(operations[i]);
+		converted[i]         = ConvertStencilOp(operations[i], state.writeMask, op_value);
+		if (state.writeMask == 0) {
+			continue;
+		}
+		if (operation == Prospero::StencilOp::kReplaceOp) {
+			converted[i] = vk::StencilOp::eReplace;
+			exact        = exact && op_export;
+		} else if (operation == Prospero::StencilOp::kReplaceTest) {
+			exact = exact && test_export;
+		}
+	}
+	if (!exact) {
+		static std::atomic_uint logged = 0;
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+			LOGF("Warning: shader stencil export (test=%d op=%d) with compare=%u mask=0x%02" PRIx32
+			     " ops=%u/%u/%u: the exported value also serves the other one\n",
+			     test_export ? 1 : 0, op_export ? 1 : 0, compare, state.compareMask,
+			     operations[0], operations[1], operations[2]);
+		}
+	}
+	return {converted[0], converted[1], converted[2], static_cast<vk::CompareOp>(compare),
+	        state.compareMask, state.writeMask, state.reference};
+}
+
 static vk::StencilOpState ConvertStencilState(
     uint8_t compare, const std::array<uint8_t, 3>& operations, uint8_t op_value,
-    const vk::StencilOpState& state) {
+    const vk::StencilOpState& state, bool test_export = false, bool op_export = false) {
+	if (test_export || op_export) {
+		return ConvertExportedStencilState(compare, operations, op_value, test_export, op_export,
+		                                   state);
+	}
 	const auto test_value = state.reference;
 	auto reference       = test_value;
 	auto required_bits   = state.compareMask;
@@ -298,15 +341,21 @@ void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepth
 		     dc.stencilfunc_bf > static_cast<uint8_t>(vk::CompareOp::eAlways))) {
 			DepthFatal("unsupported stencil compare state");
 		}
+		const auto& db          = hw.GetShaderRegisters().db_shader_control;
+		const bool  exported    = ShaderStencilExportSupported();
+		const bool  test_export = exported && db.shader_stencil_test_export_enable;
+		const bool  op_export   = exported && db.shader_stencil_op_export_enable;
 		r.stencil_front = ConvertStencilState(
 		    dc.stencilfunc, {sc.stencil_fail, sc.stencil_zpass, sc.stencil_zfail},
 		    sm.stencil_opval, {.compareMask = sm.stencil_mask, .writeMask = front_write_mask,
-		                       .reference = sm.stencil_testval});
+		                       .reference = sm.stencil_testval},
+		    test_export, op_export);
 		if (dc.backface_enable) {
 			r.stencil_back = ConvertStencilState(
 			    dc.stencilfunc_bf, {sc.stencil_fail_bf, sc.stencil_zpass_bf, sc.stencil_zfail_bf},
 			    sm.stencil_opval_bf, {.compareMask = sm.stencil_mask_bf, .writeMask = back_write_mask,
-			                          .reference = sm.stencil_testval_bf});
+			                          .reference = sm.stencil_testval_bf},
+			    test_export, op_export);
 		} else {
 			r.stencil_back = r.stencil_front;
 		}

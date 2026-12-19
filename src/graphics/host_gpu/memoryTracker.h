@@ -26,6 +26,11 @@ public:
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
 	void               MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size);
 	void               UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size);
+	// Zero copy: the GPU writes the guest's own bytes. While a write is pending its pages are
+	// GPU-modified (no CPU access); once it completes they become CPU-modified, which leaves them
+	// open, as nothing needs uploading.
+	void               MarkRegionGpuWritten(uint64_t vaddr, uint64_t size);
+	void               ReleaseGpuWritten(uint64_t vaddr, uint64_t size);
 	// Removes protection from a range and flushes GPU-owned data when required.
 	template <typename Flush>
 	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush) noexcept {

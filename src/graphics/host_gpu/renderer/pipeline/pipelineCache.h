@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <filesystem>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -200,6 +201,9 @@ public:
 
 	// Reads the shaders and registers bound in `command` into the state's shader stages.
 	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state);
+	// While set, graphics shaders and pipelines compile on the calling thread instead of
+	// dropping the draw until a worker finishes.
+	void SetSyncCompile(bool sync) { m_sync_compile = sync; }
 	// Null skips the dispatch.
 	const ShaderModule* GetComputeProgram(const HW::ComputeShaderInfo& regs,
 	                                      ShaderComputeInputInfo&      input_info);
@@ -218,6 +222,8 @@ private:
 		ShaderRecompiler::IR::ResourceSpecialization specialization;
 		std::vector<ShaderModule>                    modules;
 		bool                                         skip_dispatch = false;
+		// The last resource materialization failed: the work is skipped, not compiled.
+		bool                                         materialize_failed = false;
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
 		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime);
@@ -256,7 +262,13 @@ private:
 	std::filesystem::path         m_driver_cache_path;
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
 	bool                          m_driver_cache_dirty = false;
+	bool                          m_sync_compile       = false;
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
+	// KYTY_ASYNC_PIPELINES (default on): graphics pipelines a worker is still creating, by their map entry
+	// (whose handles stay null, so draws skip, until the worker finishes).
+	struct PendingPipeline;
+	std::unordered_map<const Pipeline*, std::shared_ptr<PendingPipeline>>      m_pending_pipelines;
+	void AdoptPendingPipeline(Pipeline& pipeline, bool wait);
 	std::unordered_map<uint64_t, Pipeline>                                     m_compute_pipelines;
 	std::unordered_map<uint64_t, ShaderTessellationInputInfo>                  m_tess_layouts;
 	// Records everything first created if a shader store is open, and writes the driver cache.
@@ -269,6 +281,20 @@ private:
 	                            ShaderRecompiler::CompileOptions       options,
 	                            ShaderRecompiler::TranslateResult      translated,
 	                            ShaderRecompiler::IR::PushData::Window push_data);
+	// KYTY_ASYNC_SHADERS (default on): graphics modules compile on workers; until one is ready, the draws
+	// that need it are dropped. Null while it compiles.
+	struct PendingModule;
+	std::unordered_map<uint64_t, std::shared_ptr<PendingModule>> m_pending_modules;
+	std::mutex                                                   m_finished_mutex;
+	std::vector<std::shared_ptr<PendingModule>>                  m_finished_modules;
+	std::atomic<uint32_t>                                        m_finished_count {0};
+	template <typename InputInfo>
+	ShaderModule* CompileModuleAsync(Program& program, const ProgramKey& key,
+	                                 ShaderRecompiler::CompileOptions       options,
+	                                 ShaderRecompiler::TranslateResult      translated,
+	                                 ShaderRecompiler::IR::PushData::Window push_data,
+	                                 const InputInfo&                       input_info);
+	void AdoptFinishedModules();
 	void InitializeDriverCache();
 	// Marks the driver cache changed and, once per interval, has the store thread write it.
 	void CheckpointDriverCache();

@@ -1,20 +1,26 @@
 #include "kernel/memory.h"
+#include "graphics/host_gpu/renderer/cache/specGuard.h"
 
 #include "common/assert.h"
+#include "common/emulatorConfig.h"
+#include "common/hostException.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "loader/systemContent.h"
 
+#include <string_view>
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -23,6 +29,8 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <string>
+#include <thread>
 #include <vector>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -78,6 +86,8 @@ static Graphics::RenderContext* g_gpu_resources        = nullptr;
 static void (*g_test_gpu_range)(bool, uint64_t, size_t) = nullptr;
 #endif
 
+static void NotePhysicalHistory(const char* what, uint64_t physical, uint64_t size) noexcept;
+
 static Graphics::RenderContext& GetGpuResources() {
 	EXIT_IF(g_gpu_resources == nullptr);
 	return *g_gpu_resources;
@@ -105,6 +115,14 @@ static void UnmapGpuRange(uint64_t vaddr, uint64_t size) {
 		return;
 	}
 	GetGpuResources().UnmapMemory(vaddr, size);
+}
+
+static void RewatchGpuRange(uint64_t vaddr, uint64_t size) {
+	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size) ||
+	    !Config::RewatchAfterMprotectEnabled()) {
+		return;
+	}
+	GetGpuResources().RewatchMemory(vaddr, size);
 }
 
 static bool DecodeMemoryProtection(int prot, VirtualMemory::Mode* mode) {
@@ -414,6 +432,27 @@ public:
 		return clamped_size;
 	}
 
+	// Bytes from virtual_addr to the end of its mapping. A direct mapping continues through
+	// neighbours that map the following physical pages.
+	uint64_t MappingExtent(uint64_t virtual_addr) {
+		auto vma = FindContaining(virtual_addr);
+		if (vma == m_ranges.end() || !IsCommittedRangeType(vma->second.type)) {
+			return 0;
+		}
+		auto end = End(vma->second.start, vma->second.size);
+		if (vma->second.type == VirtualRangeType::Direct) {
+			auto next_offset = vma->second.offset + vma->second.size;
+			for (auto next = std::next(vma);
+			     next != m_ranges.end() && next->second.start == end &&
+			     next->second.type == VirtualRangeType::Direct && next->second.offset == next_offset;
+			     ++next) {
+				end += next->second.size;
+				next_offset += next->second.size;
+			}
+		}
+		return end - virtual_addr;
+	}
+
 	uint64_t CountPageTableEntries(bool gpu) {
 		return gpu ? m_gpu_page_table_entries : m_cpu_page_table_entries;
 	}
@@ -686,11 +725,14 @@ public:
 
 private:
 	void                                  ReclaimAutomatic(uint64_t start, uint64_t size);
+	void                                  ZeroReused(uint64_t start, uint64_t size);
 	std::map<uint64_t, Mapping>::iterator SplitMapping(uint64_t vaddr);
 
 	std::map<uint64_t, AllocatedBlock> m_physical;
 	std::map<uint64_t, uint64_t>       m_free;
 	std::map<uint64_t, uint64_t>       m_automatic_free;
+	// Ranges handed out before: their backing keeps what the last owner wrote.
+	std::map<uint64_t, uint64_t> m_issued;
 	// Track backing ownership while a transaction changes views before publishing VirtualRanges.
 	// Names, protections and memory types live only in VirtualRanges. Physical offsets may alias.
 	std::map<uint64_t, Mapping> m_mappings;
@@ -799,6 +841,7 @@ static uint64_t FindGuestFreeRange(uint64_t search_addr, uint64_t size, uint64_t
 }
 
 bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
+	NotePageHistory("write-back", vaddr, size, data);
 	return g_guest_address_space->TryWriteBacking(vaddr, data, size);
 }
 
@@ -806,17 +849,194 @@ bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return g_guest_address_space->TryReadBacking(vaddr, data, size);
 }
 
-bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
+uint64_t ContiguousBackingAlias(uint64_t vaddr, uint64_t size) {
+	return g_guest_address_space->ContiguousAlias(vaddr, size);
+}
+
+uint64_t BackingAliasBase() {
+	return g_guest_address_space->GetBackingBase();
+}
+
+uint64_t BackingAliasSize() {
+	return g_guest_address_space->GetBackingSize();
+}
+
+namespace {
+void NoteSpeculatedWalkerWord(Graphics::BufferCache& buffers, uint64_t vaddr);
+} // namespace
+
+namespace {
+thread_local bool t_trace_walker = false;
+void TraceWalk(uint64_t vaddr, const char* path, const void* data, uint64_t size) {
+	if (!t_trace_walker || size != sizeof(uint32_t)) return;
+	uint32_t value = 0;
+	std::memcpy(&value, data, sizeof(value));
+	LOGF("TraceWalk addr=0x%" PRIx64 " path=%s value=%08x\n", vaddr, path, value);
+}
+} // namespace
+
+void SetWalkerTrace(bool enabled) noexcept {
+	t_trace_walker = enabled;
+}
+
+bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size, const char* reason) {
 	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
 		if (!Graphics::GuestGpu::IsGpuThread()) {
 			return false;
 		}
 		auto& buffers = GetGpuResources().GetBufferCache();
-		if (buffers.HasGpuDirtyBytes(vaddr, size)) {
-			buffers.ReadMemory(vaddr, size);
+		// A game thread may still be copying these bytes in (KYTY_OFFTHREAD_READBACK).
+		buffers.WaitReadbacksPublished(vaddr, size);
+		if (buffers.NeedsGpuSync(vaddr, size)) {
+			// KYTY_SPEC_SRT: an SRT walker word that held its value may be read now, guarded.
+			const bool walker = std::string_view {reason} == "gpu-thread-backing-read" &&
+			                    size == sizeof(uint32_t) && buffers.GetSpecGuard() != nullptr;
+			uint32_t guess = 0;
+			const bool dry = walker && Graphics::SpecGuard::DryRun();
+			const bool guessed = walker && buffers.TrySpeculateRead(vaddr, dry ? &guess : static_cast<uint32_t*>(data));
+			if (guessed && !dry) {
+				TraceWalk(vaddr, "guess", data, size);
+				if (Graphics::SpecGuard::Unguarded()) {
+					buffers.QueueSpeculatedCheck(vaddr);
+					if (Graphics::BufferCache::WalkerMemoLevel() >= 2) {
+						NoteSpeculatedWalkerWord(buffers, vaddr);
+					}
+				}
+				return true;
+			}
+			struct DryCheck {
+				Graphics::BufferCache& buffers;
+				uint64_t               vaddr;
+				uint32_t               guess;
+				bool                   active;
+				~DryCheck() {
+					uint32_t actual = 0;
+					if (active && TryReadBacking(vaddr, &actual, sizeof(actual))) {
+						buffers.GetSpecGuard()->RecordDry(actual == guess);
+					}
+				}
+			} dry_check {buffers, vaddr, guess, guessed && dry};
+			uint32_t before = 0;
+			const bool learn = walker && TryReadBacking(vaddr, &before, sizeof(before));
+			struct Learn {
+				Graphics::BufferCache& buffers;
+				uint64_t               vaddr;
+				uint32_t               before;
+				bool                   active;
+				~Learn() {
+					uint32_t after = 0;
+					if (active && TryReadBacking(vaddr, &after, sizeof(after))) {
+						buffers.GetSpecGuard()->Learn(vaddr, after == before);
+					}
+				}
+			} learn_after {buffers, vaddr, before, learn};
+			// KYTY_RELAXED_SYNC=1: SRT walker loads take the bytes already in memory and start
+			// the download, rather than waiting for the GPU to go idle.
+			static const bool relaxed = [] {
+				const char* text = std::getenv("KYTY_RELAXED_SYNC");
+				return text != nullptr && *text != '\0' && *text != '0';
+			}();
+			buffers.NoteGpuThreadWait(vaddr, size);
+			if (relaxed && std::string_view {reason} == "gpu-thread-backing-read") {
+				buffers.ReadMemoryAsync(vaddr, size);
+			} else {
+				buffers.ReadMemory(vaddr, size, false, reason);
+			}
+			const bool read = TryReadBacking(vaddr, data, size);
+			if (read) TraceWalk(vaddr, "sync", data, size);
+			return read;
 		}
 	}
-	return TryReadBacking(vaddr, data, size);
+	const bool read = TryReadBacking(vaddr, data, size);
+	if (read) TraceWalk(vaddr, "plain", data, size);
+	return read;
+}
+
+namespace {
+// KYTY_SPEC_SRT=3: a walker word once speculated keeps speculating (nothing bans it), so later
+// loads read its backing directly while the dirty and map generations hold.
+struct SpeculatedWord {
+	uint64_t address        = UINT64_MAX;
+	uint64_t generation     = 0;
+	uint64_t map_generation = 0;
+	uint64_t host           = 0;
+	uint64_t checked_epoch  = 0;
+};
+thread_local std::array<SpeculatedWord, 8192> g_speculated_words {};
+
+SpeculatedWord& SpeculatedSlot(uint64_t vaddr) {
+	return g_speculated_words[((vaddr >> 2u) * 0x9E3779B97F4A7C15ull) >> (64u - 13u)];
+}
+
+void NoteSpeculatedWalkerWord(Graphics::BufferCache& buffers, uint64_t vaddr) {
+	const auto host = g_guest_address_space->ContiguousAlias(vaddr, sizeof(uint32_t));
+	if (host != 0) {
+		SpeculatedSlot(vaddr) = {vaddr, buffers.DirtyGeneration(),
+		                         g_guest_address_space->MapGeneration(), host,
+		                         buffers.SpeculatedCheckEpoch()};
+	}
+}
+} // namespace
+
+void ForgetSpeculatedWalkerWord(uint64_t vaddr) {
+	if (auto& word = SpeculatedSlot(vaddr); word.address == vaddr) {
+		word = {};
+	}
+}
+
+bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value) {
+	// SRT walkers load a few hundred thousand words a second, mostly from pages without GPU
+	// writes. A page seen clean is read straight from the backing until the buffer cache's dirty
+	// generation moves (KYTY_WALKER_MEMO=0 turns this off).
+	static const bool enabled = Graphics::BufferCache::WalkerMemoLevel() >= 1;
+	constexpr uint64_t PageBits = 12;
+	if (!enabled || g_gpu_resources == nullptr || (vaddr & 3u) != 0u) {
+		return false;
+	}
+	auto& buffers = GetGpuResources().GetBufferCache();
+	if (buffers.ZeroCopyEnabled() || !Graphics::GuestGpu::IsGpuThread()) {
+		return false;
+	}
+	struct Entry {
+		uint64_t page           = UINT64_MAX;
+		uint64_t generation     = 0;
+		uint64_t map_generation = 0;
+		uint64_t host           = 0; // The page's backing alias.
+	};
+	thread_local std::array<Entry, 1024> memo {};
+	const auto page           = vaddr >> PageBits;
+	auto&      entry          = memo[page % memo.size()];
+	const auto generation     = buffers.DirtyGeneration();
+	const auto map_generation = g_guest_address_space->MapGeneration();
+	if (entry.page != page || entry.generation != generation ||
+	    entry.map_generation != map_generation) {
+		const auto base = page << PageBits;
+		constexpr uint64_t PageBytes = uint64_t {1} << PageBits;
+		// A page that needs the buffer path is remembered too (host zero), so its next words
+		// skip these checks.
+		const bool clean = IsGpuAddressRange(base, PageBytes) &&
+		                   !buffers.HasReadbackInflight(base, PageBytes) &&
+		                   !buffers.NeedsGpuSync(base, PageBytes);
+		entry = {page, generation, map_generation,
+		         clean ? g_guest_address_space->ContiguousAlias(base, PageBytes) : 0};
+	}
+	if (entry.host == 0) {
+		// The speculated-word table is large; look there only off the clean-page fast path.
+		if (auto& word = SpeculatedSlot(vaddr); word.address == vaddr &&
+		    word.generation == generation && word.map_generation == map_generation) {
+			if (const auto epoch = buffers.SpeculatedCheckEpoch(); word.checked_epoch != epoch) {
+				word.checked_epoch = epoch;
+				buffers.QueueSpeculatedCheck(vaddr);
+			}
+			*value = *reinterpret_cast<const volatile uint32_t*>(word.host);
+			TraceWalk(vaddr, "sticky", value, sizeof(*value));
+			return true;
+		}
+		return false;
+	}
+	*value = *reinterpret_cast<const volatile uint32_t*>(entry.host + (vaddr & ((uint64_t {1} << PageBits) - 1u)));
+	TraceWalk(vaddr, "clean", value, sizeof(*value));
+	return true;
 }
 
 void ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size) {
@@ -824,7 +1044,7 @@ void ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size) {
 	    !Graphics::GuestGpu::IsGpuThread() ||
 	    !GetGpuResources().GetBufferCache().IsRegionGpuModified(vaddr, size) ||
 	    GetGpuResources().GetTextureCache().WriteBackTick(vaddr, size) != 0 ||
-	    !TryReadBufferBacking(vaddr, data, size)) {
+	    !TryReadBufferBacking(vaddr, data, size, "guest-memory-read")) {
 		std::memcpy(data, reinterpret_cast<const void*>(vaddr), size);
 	}
 }
@@ -839,12 +1059,16 @@ uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes) {
 	std::shared_lock state(g_memory_state_mutex);
 	const auto       clamped_size = g_virtual_ranges->ClampRangeSize(vaddr, size, span_holes);
 	state.unlock();
-	if (clamped_size == 0) {
-		EXIT("Memory: attempted to access invalid address 0x%016" PRIx64 " with size 0x%016" PRIx64
-		     "\n",
-		     vaddr, size);
-	}
+	// Zero when nothing is mapped at the address; the caller decides what that means.
 	return clamped_size;
+}
+
+uint64_t MappingExtent(uint64_t vaddr) {
+	std::shared_lock state(g_memory_state_mutex, std::try_to_lock);
+	if (!state.owns_lock() || g_virtual_ranges == nullptr) {
+		return 0;
+	}
+	return g_virtual_ranges->MappingExtent(vaddr);
 }
 
 void WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept {
@@ -852,6 +1076,317 @@ void WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept {
 		EXIT("Memory: required direct-backing write failed, addr=0x%016" PRIx64
 		     " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
+	}
+}
+
+namespace {
+struct PageHistoryRange {
+	uint64_t begin = 0;
+	uint64_t end   = 0;
+	PageHistoryRange() {
+		if (const char* text = std::getenv("KYTY_PAGE_HISTORY"); text != nullptr) {
+			char* next = nullptr;
+			begin      = std::strtoull(text, &next, 16);
+			end        = begin + (next != nullptr && *next == ','
+			                          ? std::strtoull(next + 1, nullptr, 16)
+			                          : uint64_t {0x1000});
+		}
+	}
+};
+
+struct PageHistoryEvent {
+	const char* what      = nullptr;
+	uint64_t    vaddr     = 0;
+	uint64_t    physical  = UINT64_MAX; // Backing offset of the first byte.
+	uint64_t    size      = 0;
+	uint32_t    time_ms   = 0;
+	uint32_t    thread    = 0;
+	uint32_t    nonzero   = UINT32_MAX; // Nonzero words before the event.
+	uint32_t    cleared   = 0;          // Words a write turned from nonzero to zero.
+	uint32_t    value     = 0;          // First word after a watched write.
+	HistoryCallers callers {};          // Guest code, for CPU events.
+};
+
+struct PageHistory {
+	static constexpr size_t       Capacity = size_t {1} << 20u;
+	std::mutex                    mutex;
+	std::vector<PageHistoryEvent> events = std::vector<PageHistoryEvent>(Capacity);
+	uint64_t                      count  = 0;
+	std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+};
+
+const PageHistoryRange& HistoryRange() {
+	static const PageHistoryRange range;
+	return range;
+}
+
+PageHistory& History() {
+	static PageHistory history;
+	return history;
+}
+
+uint64_t PhysicalOffset(uint64_t vaddr) {
+	const auto alias = g_guest_address_space->ContiguousAlias(vaddr, 1);
+	return alias == 0 ? UINT64_MAX : alias - g_guest_address_space->GetBackingBase();
+}
+
+// The watched range's first physical byte: the range is one direct-memory mapping when it is
+// first seen mapped, and games may then hand its pages to other addresses.
+uint64_t HistoryPhysicalBase() {
+	static std::atomic<uint64_t> base {UINT64_MAX};
+	auto                         value = base.load(std::memory_order_relaxed);
+	if (value == UINT64_MAX) {
+		value = PhysicalOffset(HistoryRange().begin);
+		if (value != UINT64_MAX) base.store(value, std::memory_order_relaxed);
+	}
+	return value;
+}
+
+void AddPageHistory(const char* what, uint64_t vaddr, uint64_t physical, uint64_t size,
+                    const void* new_data, const HistoryCallers* callers = nullptr,
+                    uint32_t value = 0) noexcept {
+	const auto& range = HistoryRange();
+	const bool  by_address = vaddr < range.end && range.begin < vaddr + size;
+	const auto  base       = HistoryPhysicalBase();
+	const bool  by_physical = physical != UINT64_MAX && base != UINT64_MAX &&
+	                         physical < base + (range.end - range.begin) && base < physical + size;
+	if (!by_address && !by_physical) {
+		return;
+	}
+	PageHistoryEvent event {.what = what, .vaddr = vaddr, .physical = physical, .size = size};
+	event.thread = static_cast<uint32_t>(Common::Thread::GetThreadIdUnique());
+	event.value  = value;
+	if (callers != nullptr) event.callers = *callers;
+	if (size <= 0x10000u && vaddr != 0) {
+		// A page fault and a page watch describe whole pages.
+		const bool pages = new_data == nullptr;
+		const auto first = pages ? vaddr & ~uint64_t {0xfffu} : vaddr & ~uint64_t {3u};
+		const auto last  = pages ? (vaddr + size + 0xfffu) & ~uint64_t {0xfffu} : vaddr + size;
+		const auto* bytes = static_cast<const uint8_t*>(new_data);
+		event.nonzero = 0;
+		std::array<uint32_t, 256> words {};
+		for (auto at = first; at + 4u <= last; at += sizeof(words)) {
+			const auto part = std::min<uint64_t>(sizeof(words), last - at) & ~uint64_t {3u};
+			if (!g_guest_address_space->TryReadBacking(at, words.data(), part)) {
+				event.nonzero = UINT32_MAX;
+				break;
+			}
+			for (uint64_t i = 0; i < part / 4u; i++) {
+				if (words[i] == 0) continue;
+				event.nonzero++;
+				if (bytes != nullptr && at + i * 4u >= vaddr) {
+					uint32_t now = 0;
+					std::memcpy(&now, bytes + (at + i * 4u - vaddr),
+					            std::min<uint64_t>(4u, vaddr + size - (at + i * 4u)));
+					event.cleared += now == 0 ? 1u : 0u;
+				}
+			}
+		}
+	}
+	auto&            history = History();
+	std::scoped_lock lock(history.mutex);
+	event.time_ms = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+	                                          std::chrono::steady_clock::now() - history.start)
+	                                          .count());
+	history.events[history.count++ % PageHistory::Capacity] = event;
+}
+} // namespace
+
+namespace {
+constexpr uint64_t WatchedBlockBytes = 0x110;
+
+const std::vector<uint64_t>& WatchedBlocks() {
+	static const std::vector<uint64_t> blocks = [] {
+		std::vector<uint64_t> list;
+		const char*           text = std::getenv("KYTY_PAGE_HISTORY_BLOCKS");
+		while (text != nullptr && *text != '\0') {
+			char*      next  = nullptr;
+			const auto value = std::strtoull(text, &next, 16);
+			if (next == text) break;
+			list.push_back(value & ~uint64_t {7u});
+			text = *next == ',' ? next + 1 : next;
+		}
+		return list;
+	}();
+	return blocks;
+}
+
+// Never destroyed: the process can exit while it runs.
+std::thread&      g_block_poller = *new std::thread();
+std::atomic<bool> g_block_poller_stop {false};
+
+// Debug registers see only the thread that armed them, so a poller catches every other writer.
+void PollWatchedBlocks() {
+	const auto&           blocks = WatchedBlocks();
+	std::vector<uint32_t> filled(blocks.size(), UINT32_MAX);
+	while (!g_block_poller_stop.load(std::memory_order_relaxed)) {
+		for (size_t i = 0; i < blocks.size(); i++) {
+			std::array<uint32_t, WatchedBlockBytes / 4u> words {};
+			uint32_t                                     nonzero = UINT32_MAX;
+			if (g_guest_address_space->TryReadBacking(blocks[i], words.data(), sizeof(words))) {
+				nonzero = static_cast<uint32_t>(
+				    std::ranges::count_if(words, [](uint32_t word) { return word != 0; }));
+			}
+			if (nonzero == filled[i]) continue;
+			const char* what = nonzero == UINT32_MAX ? "block-unmapped"
+			                   : nonzero == 0       ? "block-empty"
+			                                        : "block-changed";
+			AddPageHistory(what, blocks[i], PhysicalOffset(blocks[i]), WatchedBlockBytes, nullptr,
+			               nullptr, nonzero);
+			filled[i] = nonzero;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+}
+
+void StopBlockPoller() {
+	if (g_block_poller.joinable()) {
+		g_block_poller_stop = true;
+		g_block_poller.join();
+	}
+}
+} // namespace
+
+bool PageHistoryEnabled() noexcept {
+	return HistoryRange().end != 0;
+}
+
+void NoteGuestFault(bool write, uint64_t vaddr, const HistoryCallers& callers,
+                    void* native_context) noexcept {
+	if (g_guest_address_space == nullptr) return;
+	AddPageHistory(write ? "cpu-write-fault" : "cpu-read-fault", vaddr, PhysicalOffset(vaddr), 1,
+	               nullptr, &callers);
+	if (!write) return;
+	for (const auto block: WatchedBlocks()) {
+		if ((block & ~uint64_t {0xfffu}) == (vaddr & ~uint64_t {0xfffu})) {
+			// First words, the base colour scale and the word the black skin multiplies by.
+			const uint64_t words[4] = {block, block + 0x10u, block + 0x78u, block + 0x108u};
+			(void)Common::HostException::ArmWriteWatch(native_context, words);
+			break;
+		}
+	}
+}
+
+bool NoteGuestBlockWrite(void* native_context, const HistoryCallers& callers) noexcept {
+	uint64_t   words[4] {};
+	const auto hits = Common::HostException::TakeWriteWatch(native_context, words);
+	if (hits == 0) return false;
+	for (uint32_t i = 0; i < 4u; i++) {
+		if ((hits & (1u << i)) == 0) continue;
+		uint32_t value = 0;
+		(void)g_guest_address_space->TryReadBacking(words[i], &value, sizeof(value));
+		AddPageHistory("block-write", words[i], PhysicalOffset(words[i]), 8, nullptr, &callers, value);
+	}
+	return true;
+}
+
+bool PageHistoryCovers(uint64_t vaddr, uint64_t size) noexcept {
+	const auto& range = HistoryRange();
+	return range.end != 0 && vaddr < range.end && range.begin < vaddr + size;
+}
+
+void NotePageHistory(const char* what, uint64_t vaddr, uint64_t size, const void* new_data) noexcept {
+	if (HistoryRange().end == 0 || size == 0 || g_guest_address_space == nullptr) {
+		return;
+	}
+	AddPageHistory(what, vaddr, PhysicalOffset(vaddr), size, new_data);
+}
+
+static void NotePhysicalHistory(const char* what, uint64_t physical, uint64_t size) noexcept {
+	if (HistoryRange().end == 0 || size == 0 || g_guest_address_space == nullptr) {
+		return;
+	}
+	AddPageHistory(what, 0, physical, size, nullptr);
+}
+
+void DumpPageHistory(uint64_t vaddr, uint64_t size) {
+	const auto physical = PhysicalOffset(vaddr);
+	const bool gpu      = g_gpu_resources != nullptr;
+	LOGF("PageHistory: block=0x%" PRIx64 "+0x%" PRIx64 " physical=0x%" PRIx64 " gpu_modified=%d "
+	     "needs_sync=%d registered=%d\n",
+	     vaddr, size, physical,
+	     gpu && GetGpuResources().GetBufferCache().IsRegionGpuModified(vaddr, size) ? 1 : 0,
+	     gpu && GetGpuResources().GetBufferCache().NeedsGpuSync(vaddr, size) ? 1 : 0,
+	     gpu && GetGpuResources().GetBufferCache().IsRegionRegistered(vaddr, size) ? 1 : 0);
+	// One character per 64 bytes, one line per page: '.' all zero, '#' holds data.
+	const auto page = vaddr & ~uint64_t {0xfffu};
+	for (auto at = page - 0x8000u; at < page + 0x9000u; at += 0x1000u) {
+		std::array<uint64_t, 512> words {};
+		char                      map[65] {};
+		const bool mapped = g_guest_address_space->TryReadBacking(at, words.data(), sizeof(words));
+		for (size_t line = 0; line < 64u; line++) {
+			const auto first = words.begin() + static_cast<ptrdiff_t>(line * 8u);
+			map[line]        = !mapped ? '?' : std::all_of(first, first + 8, [](uint64_t w) { return w == 0; }) ? '.' : '#';
+		}
+		LOGF("PageHistory:   0x%" PRIx64 " phys=0x%" PRIx64 " %s\n", at, PhysicalOffset(at), map);
+	}
+	// The bytes before and after the block: its header and what follows.
+	for (auto at = (vaddr & ~uint64_t {31u}) - 0x80u; at < vaddr + size + 0x80u; at += 32u) {
+		std::array<uint32_t, 8> words {};
+		if (g_guest_address_space->TryReadBacking(at, words.data(), sizeof(words))) {
+			LOGF("PageHistory:   raw 0x%" PRIx64 " %08x %08x %08x %08x %08x %08x %08x %08x\n", at,
+			     words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]);
+		}
+	}
+	std::vector<PageHistoryEvent> found;
+	{
+		auto&            history = History();
+		std::scoped_lock lock(history.mutex);
+		const auto       kept = std::min<uint64_t>(history.count, PageHistory::Capacity);
+		// Whole pages: faults report one byte.
+		const auto first = page;
+		const auto last  = (vaddr + size + 0xfffu) & ~uint64_t {0xfffu};
+		const auto phys  = physical == UINT64_MAX ? UINT64_MAX : physical - (vaddr - page);
+		for (uint64_t i = 0; i < kept; i++) {
+			const auto& event = history.events[(history.count - 1u - i) % PageHistory::Capacity];
+			const bool  at_address = event.vaddr != 0 && event.vaddr < last && first < event.vaddr + event.size;
+			const bool  at_physical = event.physical != UINT64_MAX && phys != UINT64_MAX &&
+			                         event.physical < phys + (last - first) &&
+			                         phys < event.physical + event.size;
+			if (at_address || at_physical) found.push_back(event);
+		}
+		LOGF("PageHistory:   %" PRIu64 " events recorded, %zu on this page, oldest first\n",
+		     history.count, found.size());
+	}
+	std::ranges::reverse(found);
+	const auto log_event = [](const PageHistoryEvent& event) {
+		std::string callers;
+		for (const auto caller: event.callers) {
+			if (caller != 0) callers += fmt::format(" {:x}", caller);
+		}
+		LOGF("PageHistory:   t=%u.%03u thread=%u %s addr=0x%" PRIx64 "+0x%" PRIx64 " phys=0x%" PRIx64
+		     " nonzero=%d cleared=%u value=%08x code:%s\n",
+		     event.time_ms / 1000u, event.time_ms % 1000u, event.thread, event.what, event.vaddr,
+		     event.size, event.physical, static_cast<int>(event.nonzero), event.cleared, event.value,
+		     callers.c_str());
+	};
+	// Every kind of event with its first case and count, then the first and last events.
+	struct Kind {
+		PageHistoryEvent first;
+		uint32_t         count   = 0;
+		uint32_t         last_ms = 0;
+	};
+	std::vector<Kind> kinds;
+	for (const auto& event: found) {
+		auto kind = std::ranges::find_if(kinds, [&](const Kind& known) {
+			return std::strcmp(known.first.what, event.what) == 0 &&
+			       known.first.callers == event.callers && known.first.nonzero == event.nonzero;
+		});
+		if (kind == kinds.end()) {
+			if (kinds.size() >= 200u) continue;
+			kind = kinds.insert(kinds.end(), Kind {.first = event});
+		}
+		kind->count++;
+		kind->last_ms = event.time_ms;
+	}
+	for (const auto& kind: kinds) {
+		LOGF("PageHistory:   kind x%u until t=%u.%03u, first:\n", kind.count, kind.last_ms / 1000u,
+		     kind.last_ms % 1000u);
+		log_event(kind.first);
+	}
+	LOGF("PageHistory:   timeline\n");
+	for (size_t i = 0; i < found.size(); i++) {
+		if (i < 80u || i + 20u >= found.size()) log_event(found[i]);
 	}
 }
 
@@ -865,10 +1400,30 @@ void InvalidateMemory(uint64_t vaddr, uint64_t size) {
 void InstallGpuResources(Graphics::RenderContext* resources) noexcept {
 	EXIT_IF(resources != nullptr && g_gpu_resources != nullptr);
 	g_gpu_resources = resources;
+	if (HistoryRange().end != 0) {
+		Graphics::g_page_watch_note = [](const char* what, uint64_t vaddr, uint64_t size) noexcept {
+			NotePageHistory(what, vaddr, size);
+		};
+		LOGF("PageHistory: recording 0x%" PRIx64 "-0x%" PRIx64 "\n", HistoryRange().begin,
+		     HistoryRange().end);
+		if (resources == nullptr) {
+			StopBlockPoller();
+		} else if (!WatchedBlocks().empty() && !g_block_poller.joinable()) {
+			(void)History();
+			g_block_poller_stop = false;
+			g_block_poller      = std::thread(PollWatchedBlocks);
+		}
+	}
 }
 
-bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noexcept {
-	return g_gpu_resources != nullptr && g_gpu_resources->HandleFault(access, fault_vaddr);
+bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr,
+                    void* native_context) noexcept {
+	return g_gpu_resources != nullptr &&
+	       g_gpu_resources->HandleFault(access, fault_vaddr, native_context);
+}
+
+bool HandleGpuStep() noexcept {
+	return g_gpu_resources != nullptr && g_gpu_resources->HandleStep();
 }
 
 struct PrtAperture {
@@ -1045,6 +1600,7 @@ bool PhysicalMemory::Alloc(uint64_t search_start, uint64_t search_end, size_t le
 		b.kind           = kind;
 
 		RemoveFreeRange(m_free, free_pos, len);
+		ZeroReused(free_pos, len);
 		EXIT_IF(!m_physical.emplace(b.start_addr, b).second);
 		if (kind == AllocationKind::Automatic) {
 			AddFreeRange(m_automatic_free, free_pos, len);
@@ -1146,6 +1702,34 @@ void PhysicalMemory::ReclaimAutomatic(uint64_t start, uint64_t size) {
 			}
 		}
 	}
+}
+
+// A new allocation reads as zero, like flexible memory. The backing of a range released and
+// allocated again still holds its last owner's data, and games read cells they never wrote:
+// Dead Space's light-probe volumes filled with that data turn its cutscenes green or red.
+// Never-issued backing is already zero, so only reused parts are cleared.
+// KYTY_ZERO_DIRECT=0 keeps the old contents.
+void PhysicalMemory::ZeroReused(uint64_t start, uint64_t size) {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_ZERO_DIRECT");
+		return text == nullptr || *text != '0';
+	}();
+	const auto end = start + size;
+	if (enabled && g_guest_address_space != nullptr) {
+		auto range = m_issued.upper_bound(start);
+		if (range != m_issued.begin()) {
+			--range;
+		}
+		for (; range != m_issued.end() && range->first < end; ++range) {
+			const auto first = std::max(start, range->first);
+			const auto last  = std::min(end, range->first + range->second);
+			if (first < last) {
+				NotePhysicalHistory("zero-direct", first, last - first);
+				g_guest_address_space->ZeroBacking(first, last - first);
+			}
+		}
+	}
+	AddFreeRange(m_issued, start, size);
 }
 
 bool PhysicalMemory::Release(uint64_t start, size_t len) {
@@ -1336,6 +1920,7 @@ std::vector<FlexibleMemory::Mapping> FlexibleMemory::PrepareMap(uint64_t vaddr, 
 		                        ? std::min(chunk, m_backing_high_water - backing_offset)
 		                        : 0;
 		if (reused != 0) {
+			NotePhysicalHistory("zero-flexible", backing_offset, reused);
 			g_guest_address_space->ZeroBacking(backing_offset, reused);
 		}
 		m_backing_high_water = std::max(m_backing_high_water, backing_offset + chunk);
@@ -2977,15 +3562,27 @@ static int ProtectMemory(const void* addr, size_t len, int prot) {
 	// Reserved ranges and holes have nothing to protect.
 	std::vector<VirtualRanges::Range> ranges;
 	g_virtual_ranges->QueryFragments(aligned_addr, aligned_len, &ranges);
-	std::lock_guard state(g_memory_state_mutex);
-	for (const auto& range: ranges) {
-		if (!IsCommittedRangeType(range.type)) continue;
-		if (!g_guest_address_space->Protect(range.start, range.size, mode)) {
-			EXIT("host memory-protection update failed: addr=0x%016" PRIx64 " size=0x%016" PRIx64
-			     " prot=0x%08x\n",
-			     range.start, range.size, prot);
+	{
+		std::lock_guard state(g_memory_state_mutex);
+		for (const auto& range: ranges) {
+			if (!IsCommittedRangeType(range.type)) continue;
+			if (!g_guest_address_space->Protect(range.start, range.size, mode)) {
+				EXIT("host memory-protection update failed: addr=0x%016" PRIx64 " size=0x%016" PRIx64
+				     " prot=0x%08x\n",
+				     range.start, range.size, prot);
+			}
+			g_virtual_ranges->Protect(range.start, range.size, prot);
 		}
-		g_virtual_ranges->Protect(range.start, range.size, prot);
+	}
+	// The host protection just set replaced the GPU caches' page watches. A writable range takes
+	// them back, so CPU writes over GPU-cached memory still fault (outside the state lock: a
+	// watch takes it shared).
+	if ((static_cast<uint32_t>(mode) & static_cast<uint32_t>(VirtualMemory::Mode::Write)) != 0) {
+		for (const auto& range: ranges) {
+			if (IsCommittedRangeType(range.type)) {
+				RewatchGpuRange(range.start, range.size);
+			}
+		}
 	}
 	return OK;
 }

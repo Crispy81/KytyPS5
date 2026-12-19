@@ -71,13 +71,21 @@ uint32_t          ConstantU32(EmitterState& state, uint32_t value);
 static uint32_t DescriptorElementPointer(EmitterState& state, uint32_t result_ptr_type,
                                          uint32_t variable_id, uint32_t array_index,
                                          IR::DescriptorBindingKind kind, uint32_t resource,
-                                         const char* variable_name) {
+                                         const char* variable_name, bool non_uniform) {
 	if (variable_id == 0) {
 		ExitDescriptorBindingFailure(state, kind, resource, variable_name);
 	}
 	const auto pointer = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAccessChain, result_ptr_type, pointer, variable_id,
 	                          array_index);
+	// A shader-computed index may differ between the lanes of a wave. The access chain carries
+	// NonUniform as well as the loaded descriptor: some drivers decide from the pointer whether
+	// to select the descriptor per lane, and otherwise give every lane one lane's descriptor.
+	if (non_uniform) {
+		state.builder.RequireExtension("SPV_EXT_descriptor_indexing");
+		state.builder.RequireCapability(spv::CapabilityShaderNonUniform);
+		state.builder.AddAnnotation(spv::OpDecorate, pointer, spv::DecorationNonUniform);
+	}
 	return pointer;
 }
 
@@ -184,7 +192,8 @@ uint32_t LoadSamplerDescriptor(EmitterState& state, uint32_t sampler, uint32_t a
 	const auto pointer = DescriptorElementPointer(
 	    state, state.sampler_pointer_type, state.sampler_variable,
 	    array_index == 0u ? ConstantU32(state, sampler) : array_index,
-	    IR::DescriptorBindingKind::Samplers, sampler, "sampler descriptor array was not emitted");
+	    IR::DescriptorBindingKind::Samplers, sampler, "sampler descriptor array was not emitted",
+	    array_index != 0u);
 	const auto sampler_id = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpLoad, state.sampler_type, sampler_id, pointer);
 	if (array_index != 0u)
@@ -217,13 +226,14 @@ uint32_t ImageDescriptorPointer(EmitterState& state, uint32_t resource, uint32_t
 	EXIT_IF(mip >= image.mip_count);
 	const auto kind = IR::DescriptorBindingForImage(image);
 	EXIT_IF(!kind.has_value() || (image.heap && array_index == 0u));
+	const bool non_uniform = array_index != 0u;
 	if (array_index == 0u) {
 		array_index = ConstantU32(state, image.descriptor_index + mip);
 	}
 	const auto& definition = ImageDescriptorDefinition(state, image, *kind);
 	return DescriptorElementPointer(state, definition.pointer_type, definition.variable,
 	                                array_index, *kind, resource,
-	                                "image descriptor array was not emitted");
+	                                "image descriptor array was not emitted", non_uniform);
 }
 
 void EmitStorageImageWrite(EmitterState& state, uint32_t resource, uint32_t mip_lod, uint32_t coord,

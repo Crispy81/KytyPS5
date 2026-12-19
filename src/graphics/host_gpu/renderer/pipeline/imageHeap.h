@@ -5,9 +5,11 @@
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
+#include <atomic>
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -46,6 +48,12 @@ public:
 	// CPU write fault, on any thread.
 	void InvalidateMemory(uint64_t address, uint64_t size);
 	void UnmapMemory(uint64_t address, uint64_t size);
+	// Guest map, on any thread: a buried word whose texture it overlaps is probed again.
+	void MapMemory(uint64_t address, uint64_t size);
+	// Debug: the descriptor at a table dword in each table, its element, image and data hash.
+	[[nodiscard]] std::string DescribeSlot(uint32_t slot);
+	// The image a table slot selects, and a hash of the first 64 KiB of its guest data.
+	[[nodiscard]] ImageId SlotImage(uint32_t slot, uint64_t& guest_hash);
 	// At a suspend point.
 	void RunGarbageCollector();
 
@@ -97,12 +105,17 @@ private:
 		size_t                       changed_end   = 0;
 	};
 
+	struct Dead {
+		uint64_t   hash = 0; // The descriptor's.
+		GuestRange data;     // The freed texture's; mapping it again revives the word.
+	};
+
 	struct Memory {
 		uint64_t                           base = 0;
 		uint64_t                           size = 0;
 		std::vector<uint32_t>              words;
 		std::vector<uint8_t>               dirty_pages; // Unwatched, so unread since a write.
-		std::unordered_map<uint32_t, uint64_t> dead;   // Buried words: their descriptor hashes.
+		std::unordered_map<uint32_t, Dead>     dead;   // Buried words.
 		uint64_t                           draw = 0;    // Last draw that refreshed it.
 		uint32_t                           idle = 0;    // Suspend points since a frame acquired it.
 		std::vector<std::unique_ptr<View>> views;
@@ -124,6 +137,7 @@ private:
 	template <typename Fn>
 	bool     ForEachChanged(Fn&& fn);
 	void     Repoint();
+	void     Revive();
 	void     TakeChanges();
 	ImageId  CurrentImage(const Image::HeapChange& change);
 	uint32_t Allocate();
@@ -142,13 +156,26 @@ private:
 	std::vector<uint32_t>                             m_free;
 	std::vector<uint32_t>                             m_pending;  // Not yet resolved.
 	std::vector<uint32_t>                             m_released; // Unselected after the upload.
-	std::vector<uint32_t>                             m_held; // Another extent holds the address.
+	struct Held {
+		uint32_t   index = 0;
+		GuestRange data; // The descriptor's data, which another extent holds.
+	};
+	std::vector<Held>                                 m_held;
+	std::vector<GuestRange>                           m_held_extents; // Since the last retry.
+	bool                                              m_held_filter = false; // KYTY_HELD_FILTER.
+	bool                                              m_held_full   = true; // Retry all held.
 	std::vector<uint32_t>                             m_dcc;  // Metadata clears apply per draw.
+	// Watched metadata generation and Image::serials at the last m_dcc retry (KYTY_DCC_GATE).
+	std::pair<uint64_t, uint64_t>                     m_dcc_gate {0, 0};
 	std::vector<std::pair<uint64_t, ImageId>>         m_away; // Serial, image: not read layout.
 	uint64_t                                          m_held_serial = 0; // Image::serials.
 	std::deque<std::pair<uint64_t, uint32_t>>         m_retired; // Tick, element.
 	std::vector<std::pair<size_t, size_t>>            m_runs;
 	std::vector<uint32_t>                             m_scratch;
+	std::unordered_map<uint32_t, GuestRange>          m_burying; // Element: its freed texture.
+	std::vector<GuestRange>                           m_mapped;  // Guest maps, under m_mutex.
+	bool                                              m_mapped_all = false;
+	std::atomic<bool>                                 m_revive {false};
 	std::vector<Image::HeapChange>                    m_changes;
 	std::vector<std::pair<uint32_t, vk::DescriptorImageInfo>> m_writes;
 	vk::DescriptorSetLayout                           m_layout = nullptr;

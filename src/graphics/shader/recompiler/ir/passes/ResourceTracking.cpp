@@ -6,7 +6,9 @@
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
+#include <cinttypes>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -650,6 +652,18 @@ private:
 		const auto message =
 		    fmt::format("shader resource tracking: hash=0x{:016x} stage={} pc=0x{:08x} {}",
 		                m_program.shader_hash, StageName(m_program.stage), pc, reason);
+		// A compute shader that stops here is added to kyty_skip_shaders.txt, so the next start
+		// skips its dispatches instead of stopping again.
+		if (const char* skip_file = std::getenv("KYTY_SKIP_FILE");
+		    skip_file != nullptr && m_program.stage == ShaderType::Compute) {
+			if (std::FILE* output = std::fopen(skip_file, "a"); output != nullptr) {
+				std::fprintf(output, "%016" PRIx64 "\n", m_program.shader_hash);
+				std::fclose(output);
+				EXIT("%s\n\nThis compute shader was added to kyty_skip_shaders.txt. Start the game "
+				     "again: it will be skipped (that effect may be missing).",
+				     message.c_str());
+			}
+		}
 		EXIT("%s", message.c_str());
 		std::abort();
 	}
@@ -3456,8 +3470,29 @@ private:
 				} else if (maximum < MaxIndirectDescriptorProbes)
 					indirect.key_count = Value(maximum + 1u);
 				else if (!ProgramLoopCount(key, indirect) && (sampler ||
-				         !MatchUniformizedMaterialKey(key, handle, indirect, material_source, MaterialKey::Guarded)))
-					return false;
+				         !MatchUniformizedMaterialKey(key, handle, indirect, material_source, MaterialKey::Guarded))) {
+					// No bound on the key at all: with a per-title row count, the table becomes an
+					// image heap of that many slots, like a bounded one (invalid T#s read as null).
+					const auto rows = UnboundedImageTableRows();
+					if (rows == 0u || rows > MaxIndirectDescriptorProbes || sampler ||
+					    !std::ranges::all_of(handle.Uses(), [](const Use& use) {
+						    return use.user->GetOpcode() == ValueOpcode::ImageSampleRaw;
+					    })) return false;
+					indirect.selector.reset();
+					indirect.key_count      = {};
+					indirect.selector_first = {};
+					indirect.selector_mask  = {};
+					indirect.table_maximum  = rows - 1u;
+					indirect.table_scalar   = true;
+					plan.table_read         = plan.reads[0];
+					plan.retain_reads       = true;
+					static std::atomic<uint32_t> logged {0};
+					if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+						std::fprintf(stderr, "ResourceTracking: shader 0x%016" PRIx64 " image table with an unbounded "
+						     "key gets %u heap rows\n",
+						     m_program.shader_hash, rows);
+					}
+				}
 			}
 			if ((table_offset & 3u) != 0u) return false;
 		} else if (sampler && table_stride == 4u * sizeof(uint32_t) &&

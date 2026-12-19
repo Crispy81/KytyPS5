@@ -5,6 +5,8 @@
 #include "common/common.h"
 #include "common/virtualMemory.h"
 
+#include <array>
+
 namespace Libs::Graphics {
 class RenderContext;
 enum class PageFaultAccess;
@@ -137,7 +139,21 @@ int RemapIntoPrtMemory(uint64_t prt_vaddr, uint64_t old_vaddr, size_t size, int 
 int UnmapAmmMemory(uint64_t vaddr, size_t size);
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
-bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size);
+// The host address of the writable alias of a guest span backed by one contiguous run of direct
+// memory, or zero. Stays valid while the span stays mapped.
+[[nodiscard]] uint64_t ContiguousBackingAlias(uint64_t vaddr, uint64_t size);
+// The whole backing store's writable alias.
+[[nodiscard]] uint64_t BackingAliasBase();
+[[nodiscard]] uint64_t BackingAliasSize();
+bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size,
+                          const char* reason = "gpu-thread-backing-read");
+// An SRT walker word from a page without GPU-written bytes, without locks on a repeat visit.
+// False when the page needs the TryReadBufferBacking path.
+bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value);
+// KYTY_SPEC_SRT=3: drops a word from the GPU thread's table of words read without waiting.
+void ForgetSpeculatedWalkerWord(uint64_t vaddr);
+// Trace: logs which path serves each SRT walker word on this thread while set.
+void SetWalkerTrace(bool enabled) noexcept;
 // The GPU thread reads through the backing on GPU-dirty pages when no image write-back is pending.
 // A buffer readback is needed only for GPU-written bytes in the requested range.
 void                   ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size);
@@ -145,10 +161,32 @@ bool                   TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t
 bool                   CopySparseMemory(uint64_t vaddr, void* data, uint64_t size);
 // Stops at the first hole, or with span_holes at the end of the last committed range.
 [[nodiscard]] uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes = false);
+// Bytes from vaddr to the end of the guest mapping holding it, or zero (unmapped or busy).
+[[nodiscard]] uint64_t MappingExtent(uint64_t vaddr);
 void                   WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept;
 void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
+// KYTY_PAGE_HISTORY=<hex address>,<hex size>: keeps what the emulator did to the pages of that
+// guest range (and to other mappings of the same physical pages): maps, unmaps, protection
+// changes, host writes, CPU faults, GPU page watches, write-backs, zeroing. DumpPageHistory logs
+// it for one block, with the bytes around it. Off unless set.
+[[nodiscard]] bool PageHistoryEnabled() noexcept;
+[[nodiscard]] bool PageHistoryCovers(uint64_t vaddr, uint64_t size) noexcept;
+void               NotePageHistory(const char* what, uint64_t vaddr, uint64_t size,
+                                   const void* new_data = nullptr) noexcept;
+void               DumpPageHistory(uint64_t vaddr, uint64_t size);
+// Records a guest CPU fault with the code that made it: callers[0] is the instruction, then the
+// return addresses. KYTY_PAGE_HISTORY_BLOCKS=<hex>,<hex>,... also watches 0x110-byte blocks: a
+// write fault on a block's page arms that thread's debug registers for the block, and a poller
+// notes when a block fills or empties.
+using HistoryCallers = std::array<uint64_t, 7>;
+void NoteGuestFault(bool write, uint64_t vaddr, const HistoryCallers& callers,
+                    void* native_context) noexcept;
+// True when the single step came from a watched block.
+bool NoteGuestBlockWrite(void* native_context, const HistoryCallers& callers) noexcept;
 void                   InstallGpuResources(Graphics::RenderContext* renderer) noexcept;
-[[nodiscard]] bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noexcept;
+[[nodiscard]] bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr,
+                                  void* native_context = nullptr) noexcept;
+[[nodiscard]] bool HandleGpuStep() noexcept;
 
 int KYTY_SYSV_ABI KernelMapNamedFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags,
                                                const char* name);

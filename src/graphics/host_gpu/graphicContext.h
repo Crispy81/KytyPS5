@@ -6,6 +6,8 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/vulkanCommon.h" // IWYU pragma: export
 
+#include <string>
+#include <unordered_map>
 #include <map>
 #include <mutex>
 #include <span>
@@ -27,7 +29,12 @@ struct GraphicContext {
 	vk::PhysicalDeviceMemoryProperties physical_device_memory_properties     = {};
 	vk::Device                         device                                = nullptr;
 	VmaAllocator                       allocator                             = nullptr;
+	// KYTY_IMAGE_POOL: the creation key of each live image that may be pooled when deleted.
+	std::unordered_map<VmaAllocation, std::string> m_pool_keys;
 	bool                               memory_budget_ext_enabled             = false;
+	// VK_EXT_device_fault: on device loss, the driver reports why (fault addresses, vendor info).
+	bool                               device_fault_enabled                  = false;
+	bool                               external_memory_host_enabled          = false;
 	bool                               compute_subgroup_size_control_enabled = false;
 	bool                               shader_image_int64_atomics_enabled    = false;
 	bool                               attachment_feedback_loop_enabled      = false;
@@ -119,7 +126,15 @@ struct GraphicContext {
 		bool     device_local = false;
 	};
 	[[nodiscard]] uint32_t GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS> heaps) const;
-	[[nodiscard]] bool     CreateImage(const vk::ImageCreateInfo& info, VulkanImage& image);
+	// `reusable`: the caller overwrites every texel before reading any (KYTY_IMAGE_POOL may then hand
+	// it an image that still holds another image's contents). `clears_recycled`: the caller clears
+	// the image when it comes back with `recycled` set (KYTY_TARGET_POOL).
+	[[nodiscard]] bool     CreateImage(const vk::ImageCreateInfo& info, VulkanImage& image,
+	                                   bool reusable = false, bool clears_recycled = false);
+	// Device memory of deleted images kept for reuse.
+	[[nodiscard]] uint64_t GetPooledImageBytes() const;
+	// Frees them; false when there were none.
+	bool                   FreePooledImages() const;
 	void                   DeleteImage(VulkanImage& image);
 
 	uint32_t screen_width  = 0;
@@ -151,6 +166,7 @@ struct VulkanImage {
 	uint32_t                      layers      = 1;
 	uint32_t                      mip_levels  = 1;
 	uint32_t                      samples     = 1;
+	bool                          recycled    = false; // Holds a deleted image's texels.
 	vk::ImageUsageFlags           usage       = {};
 	vk::ImageCreateFlags          flags       = {};
 	vk::Image                     image       = nullptr;

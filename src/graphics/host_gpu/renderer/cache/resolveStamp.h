@@ -14,6 +14,11 @@ struct ResolveStamp {
 	// FindImage read color clear keys, which the guest may rewrite outside a draw window or between
 	// submissions: the result holds only in its draw window and scheduler tick.
 	bool clear_keys = false;
+	// The searched range and its block generations: an image registered or unregistered over it
+	// ends the result (ResolveCache::InvalidateRange).
+	uint64_t range_address = 0;
+	uint64_t range_size    = 0;
+	uint32_t range_gen     = 0;
 };
 
 } // namespace Libs::Graphics

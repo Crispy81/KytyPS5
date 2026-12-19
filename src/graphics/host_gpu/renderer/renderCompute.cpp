@@ -1,3 +1,11 @@
+#include <atomic>
+#include <bit>
+#include <string>
+#include <cstdlib>
+#include <optional>
+#include <utility>
+#include "graphics/host_gpu/renderer/guestSync.h"
+#include "common/hostProfile.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
@@ -11,12 +19,19 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
+#include "graphics/guest_gpu/tile.h"
+#include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
+#include "gpu_blit_shaders/gpu_depth_from_htile_spv.h"
+#include "gpu_blit_shaders/gpu_htile_from_depth_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/cache/specGuard.h"
+#include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/cache/traceCapture.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
@@ -37,6 +52,7 @@
 #include <span>
 #include <unordered_map>
 #include <vector>
+#include "graphics/host_gpu/renderer/debugBarrier.h"
 
 namespace Libs::Graphics {
 static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::DescriptorValue> sources,
@@ -51,14 +67,61 @@ static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::Descriptor
 	return true;
 }
 
+// KYTY_HTILE_FILL_VALUE_SGPR=<hex hash>:<sgpr>: the fill shader with that hash stores the user
+// SGPR's value (TLOU Part II's HTile fill stores s4 and s5, two words a thread, a shape the fill
+// recognizer does not read). Its value tells an HTile clear (ZMASK 0) from a fill that marks
+// depth written by compute as expanded, which must not clear it.
+static std::optional<std::pair<uint32_t, uint32_t>> KnownHtileFillValue(uint64_t hash, const uint32_t* user_sgpr) {
+	static const auto rule = [] {
+		std::pair<uint64_t, uint32_t> parsed {0, UINT32_MAX};
+		const char*                   text = std::getenv("KYTY_HTILE_FILL_VALUE_SGPR");
+		if (text == nullptr || *text == '\0') {
+			return parsed;
+		}
+		char*      end   = nullptr;
+		const auto value = std::strtoull(text, &end, 16);
+		if (end != nullptr && *end == ':') {
+			const auto reg = std::strtoul(end + 1, nullptr, 10);
+			if (reg < 31) {
+				parsed = {value, static_cast<uint32_t>(reg)};
+			}
+		}
+		return parsed;
+	}();
+	if (user_sgpr == nullptr || rule.second == UINT32_MAX || hash != rule.first) {
+		return std::nullopt;
+	}
+	// The value and the next SGPR's, which holds the second word of each pair.
+	return std::pair {user_sgpr[rule.second], user_sgpr[rule.second + 1]};
+}
+
 bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
-                                                const CommandBuffer&          buffer) {
+                                                const CommandBuffer&          buffer,
+                                                const uint32_t*               user_sgpr) {
 	const auto& program   = input.stage.module->info;
 	const auto& resources = *input.stage.resources;
 	if (resources.buffers.size() != program.info.buffers.size()) {
 		EXIT("compute runtime buffer count does not match shader metadata\n");
 	}
 	auto& cache = buffer.GetContext().GetTextureCache();
+	// One read-only and one write-only buffer of the same size: a copy. When it copies the HTile of a
+	// depth image, the depth target that takes the copy holds real depth, not a clear.
+	if (Config::HtileCopyKeepsDepthEnabled() && program.info.buffers.size() == 2 &&
+	    program.info.images.empty() && !program.info.has_bitwise_xor) {
+		const uint32_t target      = program.info.buffers[0].written ? 0 : 1;
+		const auto&    source_info = program.info.buffers[1 - target];
+		const auto&    target_info = program.info.buffers[target];
+		if (target_info.written && !target_info.read && !source_info.written) {
+			const auto source =
+			    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[1 - target]);
+			const auto destination =
+			    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[target]);
+			if (source.GetSize() == destination.GetSize()) {
+				(void)cache.NoteMetaCopy(source.Base48(), destination.Base48(),
+				                         destination.GetSize());
+			}
+		}
+	}
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 		const auto& resource   = program.info.buffers[i];
 		const auto  descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
@@ -80,11 +143,65 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 				// metadata clear; consuming any other drops the dispatch's real writes (a work
 				// queue that is then never reset hangs the GPU, a larger buffer is never filled).
 				const auto base      = descriptor.Base48();
-				const auto meta_size = cache.MetaRangeSize(base);
-				if (meta_size != 0 && descriptor.GetSize() == meta_size && cache.ClearMeta(base)) {
+				const auto meta_size = descriptor.GetSize();
+				const auto value = KnownHtileFillValue(program.shader_hash, user_sgpr);
+				if (value && (value->first & 0xfu) == 0) {
+					static std::atomic_uint clears_logged = 0;
+					if (clears_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+						LOGF("HTile fill clears: addr=0x%016" PRIx64 " size=0x%" PRIx64 " value=0x%08x/0x%08x\n",
+						     base, static_cast<uint64_t>(meta_size), value->first, value->second);
+					}
+				}
+				if (value && (value->first & 0xfu) != 0 && !resource.read) {
+					// ZMASK is not 0: the tiles are expanded, the depth plane holds the values (TLOU
+					// Part II writes a downsampled depth from compute, then marks its HTile so).
+					// Drop any clear still pending for these slices; the dispatch runs as written.
+					const bool slices = cache.ClearMetaSlices(base, meta_size, false);
+					cache.NoteMetaFill(base, meta_size, value->first);
+					static std::atomic_uint logged = 0;
+					if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+						LOGF("HTile fill keeps depth: shader=0x%016" PRIx64 " addr=0x%016" PRIx64
+						     " size=0x%" PRIx64 " value=0x%08x/0x%08x slices=%d\n",
+						     program.shader_hash, base, static_cast<uint64_t>(meta_size), value->first,
+						     value->second, static_cast<int>(slices));
+					}
+					continue;
+				}
+				if (cache.ClaimMetaRange(base, meta_size) && cache.ClearMeta(base)) {
 					m_context.GetCommandScheduler().TraceGpuWork("meta-clear", program.shader_hash, 0,
 					                                             base, meta_size, 0);
+					// The host depth image keeps no HTile, so the guest range keeps old words
+					// unless the clear runs too; some games read them back from compute.
+					if (Config::HtileClearWritesEnabled()) {
+						static std::atomic_uint logged = 0;
+						if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+							LOGF("HTile clear also writes: shader=0x%016" PRIx64 " addr=0x%016" PRIx64
+							     " size=0x%" PRIx64 "\n",
+							     program.shader_hash, base, static_cast<uint64_t>(meta_size));
+						}
+						continue;
+					}
 					return true;
+				}
+				// Requiem clears single slices of its shadow atlas by writing their part of
+				// the HTile. The dispatch still runs; the next draw to a cleared slice loads the
+				// clear value instead of stale depth from earlier frames.
+				if (!resource.read && cache.ClearMetaSlices(base, meta_size)) {
+					m_context.GetCommandScheduler().TraceGpuWork("meta-clear-slices",
+					                                             program.shader_hash, 0, base,
+					                                             meta_size, 0);
+				} else if (const auto& fill = resources.uniform_fill;
+				           !resource.read && Config::HtilePendingFillsEnabled() &&
+				           fill.kind == ShaderRecompiler::IR::UniformFillKind::Buffer &&
+				           fill.resource == i) {
+					// Perhaps the HTile of a depth image that does not exist yet.
+					cache.NoteMetaFill(base, meta_size, fill.value);
+				} else if (!resource.read && Config::HtilePendingFillsEnabled() &&
+				           program.info.buffers.size() == 1 && program.info.images.empty()) {
+					// A write-only fill whose pattern is not recognised (TLOU's HTile clear stores
+					// two words a thread). It counts only if a depth image then appears with its
+					// HTile at exactly this range, which a clear of a new frame's target does.
+					cache.NoteMetaFill(base, meta_size, 0);
 				}
 			}
 		}
@@ -225,6 +342,334 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	return true;
 }
 
+// The host depth image keeps no HTile, and nothing updates its guest range as depth is drawn.
+// Before a compute shader reads the HTile of a live depth image, build it from the depth image:
+// each 8x8 tile's nearest and farthest depth, with every tile expanded.
+void RenderExecutor::BuildHtileFromDepth(CommandBuffer& buffer, const ShaderStageRuntime& stage) {
+	if (!Config::HtileFromDepthEnabled()) return;
+	auto&       cache   = m_context.GetTextureCache();
+	const auto& buffers = stage.module->info.info.buffers;
+	for (size_t i = 0; i < buffers.size(); ++i) {
+		if (buffers[i].written) continue;
+		const auto descriptor =
+		    DecodeNativeDescriptor<ShaderBufferResource>(stage.resources->buffers[i]);
+		const uint64_t base = descriptor.Base48();
+		const uint64_t size = descriptor.GetSize();
+		const auto     id   = cache.HtileDepthImage(base, size);
+		if (!id) continue;
+		auto&          image  = cache.GetImage(id);
+		const auto&    info   = image.info;
+		const uint32_t layers = info.resources.layers;
+		uint32_t       slice  = 0;
+		auto&          graphics = m_context.GetGraphics();
+		const bool     sampled  = static_cast<bool>(
+		    graphics.GetFormatProperties(info.pixel_format).optimalTilingFeatures &
+		    vk::FormatFeatureFlagBits::eSampledImage);
+		if (!sampled || info.samples != 1 || layers == 0 ||
+		    !TileGetHtileSliceSize(info.extent.width, info.extent.height, slice) ||
+		    static_cast<uint64_t>(slice) * layers != size) {
+			continue;
+		}
+		ImageViewInfo view_info {};
+		view_info.format      = info.pixel_format;
+		view_info.type        = vk::ImageViewType::e2DArray;
+		view_info.aspect      = vk::ImageAspectFlagBits::eDepth;
+		view_info.layer_count = layers;
+		const auto view = image.FindView(view_info);
+		if (!view) continue;
+		if (m_htile_pipeline == nullptr) {
+			const std::array bindings {
+			    vk::DescriptorSetLayoutBinding {0, vk::DescriptorType::eSampledImage, 1,
+			                                    vk::ShaderStageFlagBits::eCompute},
+			    vk::DescriptorSetLayoutBinding {1, vk::DescriptorType::eStorageBuffer, 1,
+			                                    vk::ShaderStageFlagBits::eCompute}};
+			vk::DescriptorSetLayoutCreateInfo descriptor_info {};
+			descriptor_info.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+			descriptor_info.bindingCount = bindings.size();
+			descriptor_info.pBindings    = bindings.data();
+			RequireVulkanSuccess(graphics.device.createDescriptorSetLayout(
+			                         &descriptor_info, nullptr, &m_htile_descriptor_layout),
+			                     "create HTile build descriptor layout");
+			const vk::PushConstantRange push {vk::ShaderStageFlagBits::eCompute, 0,
+			                                  6 * sizeof(uint32_t)};
+			vk::PipelineLayoutCreateInfo layout_info {};
+			layout_info.setLayoutCount         = 1;
+			layout_info.pSetLayouts            = &m_htile_descriptor_layout;
+			layout_info.pushConstantRangeCount = 1;
+			layout_info.pPushConstantRanges    = &push;
+			RequireVulkanSuccess(graphics.device.createPipelineLayout(
+			                         &layout_info, nullptr, &m_htile_pipeline_layout),
+			                     "create HTile build pipeline layout");
+			m_htile_pipeline = CreateComputePipeline(graphics.device, GPU_HTILE_FROM_DEPTH_SPV,
+			                                         m_htile_pipeline_layout,
+			                                         "create HTile build pipeline");
+		}
+		cache.InvalidateMemoryFromGPU(base, size);
+		auto [htile, offset] = m_context.GetBufferCache().ObtainBuffer(base, size, true);
+		// 256 bytes is the largest storage buffer offset alignment Vulkan allows.
+		const uint64_t aligned = offset & ~uint64_t {255};
+		const std::array<uint32_t, 6> parameters {
+		    info.extent.width, info.extent.height, static_cast<uint32_t>((offset - aligned) / 4),
+		    (info.extent.width + 1023u) / 1024u, slice / 4u,
+		    info.HasSeparateStencil() ? 1u : 0u};
+		buffer.EndRendering();
+		const auto command = buffer.Handle();
+		image.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead, std::nullopt,
+		              command);
+		constexpr auto memory = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+		const vk::MemoryBarrier before {.srcAccessMask = memory,
+		                                .dstAccessMask = vk::AccessFlagBits::eShaderWrite};
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+		                        vk::PipelineStageFlagBits::eComputeShader, {}, 1, &before, 0,
+		                        nullptr, 0, nullptr);
+		const vk::DescriptorImageInfo  image_info {nullptr, view, vk::ImageLayout::eGeneral};
+		const vk::DescriptorBufferInfo buffer_info {htile->Handle(), aligned,
+		                                            offset - aligned + size};
+		std::array<vk::WriteDescriptorSet, 2> writes {};
+		writes[0].dstBinding      = 0;
+		writes[0].descriptorCount = 1;
+		writes[0].descriptorType  = vk::DescriptorType::eSampledImage;
+		writes[0].pImageInfo      = &image_info;
+		writes[1].dstBinding      = 1;
+		writes[1].descriptorCount = 1;
+		writes[1].descriptorType  = vk::DescriptorType::eStorageBuffer;
+		writes[1].pBufferInfo     = &buffer_info;
+		command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_htile_pipeline_layout, 0,
+		                             writes.size(), writes.data());
+		command.bindPipeline(vk::PipelineBindPoint::eCompute, m_htile_pipeline);
+		command.pushConstants(m_htile_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
+		                      sizeof(parameters), parameters.data());
+		command.dispatch((info.extent.width + 63u) / 64u, (info.extent.height + 63u) / 64u,
+		                 layers);
+		const vk::MemoryBarrier after {.srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+		                               .dstAccessMask = memory};
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+		                        vk::PipelineStageFlagBits::eAllCommands, {}, 1, &after, 0,
+		                        nullptr, 0, nullptr);
+		static std::atomic_uint logged = 0;
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+			LOGF("HTile built from depth: shader=0x%016" PRIx64 " addr=0x%016" PRIx64
+			     " size=0x%" PRIx64 " image %u %ux%u x%u%s\n",
+			     stage.module->info.shader_hash, base, size, static_cast<uint32_t>(id.index),
+			     info.extent.width, info.extent.height, layers,
+			     info.HasSeparateStencil() ? " stencil" : "");
+		}
+	}
+}
+
+// A compute shader with one write-only buffer and one image (the mask) that covers exactly one
+// depth slice's HTile clears that slice tile by tile. The host depth image keeps no HTile, so the
+// cleared tiles are drawn into it, or depth of earlier frames stays (Naughty Dog's shadow maps).
+void RenderExecutor::NoteHtileTileClears(CommandBuffer& buffer, const ShaderStageRuntime& stage) {
+	if (!Config::HtileTileClearsEnabled()) return;
+	const auto& info = stage.module->info.info;
+	if (info.buffers.size() != 1 || info.images.size() != 1 || !info.has_bitwise_xor ||
+	    !info.buffers[0].written || info.buffers[0].read || info.images[0].written ||
+	    stage.resources->buffers.size() != 1) {
+		return;
+	}
+	const auto descriptor =
+	    DecodeNativeDescriptor<ShaderBufferResource>(stage.resources->buffers[0]);
+	const uint64_t base  = descriptor.Base48();
+	const uint64_t size  = descriptor.GetSize();
+	auto&          cache = m_context.GetTextureCache();
+	if (base == 0 || size == 0) return;
+	// These words replace a whole-slice clear still pending. The depth image may appear only with
+	// the first draw, so that draw applies them too.
+	(void)cache.ClearMetaSlices(base, size, false);
+	cache.NoteTileClears(base, size);
+	const auto [id, layer] = cache.HtileSliceImage(base, size);
+	if (id) {
+		DrawTileClears(buffer, id, layer, base, size);
+		cache.MarkGpuWritten(id);
+	}
+	static std::atomic_uint logged = 0;
+	if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+		LOGF("HTile cleared by tile: shader=0x%016" PRIx64 " addr=0x%016" PRIx64 " size=0x%" PRIx64
+		     " image %d layer %u\n",
+		     stage.module->info.shader_hash, base, size, id ? static_cast<int>(id.index) : -1,
+		     layer);
+	}
+}
+
+void RenderExecutor::ApplyPendingTileClears(CommandBuffer& buffer, const RenderDepthInfo& depth) {
+	if (!Config::HtileTileClearsEnabled() || !depth.image_id) return;
+	const auto& info  = depth.desc.info;
+	const auto& view  = depth.desc.view_info;
+	uint32_t    slice = 0;
+	if (info.metadata.kind != ImageMetadataKind::Htile || info.samples != 1 ||
+	    !TileGetHtileSliceSize(info.extent.width, info.extent.height, slice) || slice == 0) {
+		return;
+	}
+	auto& cache = m_context.GetTextureCache();
+	for (uint32_t layer = view.base_layer; layer < view.base_layer + view.layer_count; ++layer) {
+		const uint64_t address = info.metadata.range.address + uint64_t {slice} * layer;
+		if (!cache.TakeTileClears(address, slice)) continue;
+		// Uploads what the guest wrote to the image first.
+		(void)cache.FindDepthTarget(depth.image_id, depth.desc);
+		DrawTileClears(buffer, depth.image_id, layer, address, slice);
+		static std::atomic_uint logged = 0;
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+			LOGF("HTile tile clear applied: addr=0x%016" PRIx64 " image %u %ux%u layer %u\n",
+			     address, static_cast<uint32_t>(depth.image_id.index), info.extent.width,
+			     info.extent.height, layer);
+		}
+	}
+}
+
+void RenderExecutor::DrawTileClears(CommandBuffer& buffer, ImageId id, uint32_t layer,
+                                    uint64_t address, uint64_t size) {
+	auto& graphics = m_context.GetGraphics();
+	auto [htile, offset] = m_context.GetBufferCache().ObtainBuffer(address, size, false);
+	auto&       image = m_context.GetTextureCache().GetImage(id);
+	const auto& info  = image.info;
+	if (m_tile_clear_pipeline_layout == nullptr) {
+		const vk::DescriptorSetLayoutBinding binding {0, vk::DescriptorType::eStorageBuffer, 1,
+		                                              vk::ShaderStageFlagBits::eFragment};
+		vk::DescriptorSetLayoutCreateInfo descriptor_info {};
+		descriptor_info.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+		descriptor_info.bindingCount = 1;
+		descriptor_info.pBindings    = &binding;
+		RequireVulkanSuccess(graphics.device.createDescriptorSetLayout(
+		                         &descriptor_info, nullptr, &m_tile_clear_descriptor_layout),
+		                     "create HTile tile clear descriptor layout");
+		const vk::PushConstantRange push {vk::ShaderStageFlagBits::eFragment, 0,
+		                                  3 * sizeof(uint32_t)};
+		vk::PipelineLayoutCreateInfo layout_info {};
+		layout_info.setLayoutCount         = 1;
+		layout_info.pSetLayouts            = &m_tile_clear_descriptor_layout;
+		layout_info.pushConstantRangeCount = 1;
+		layout_info.pPushConstantRanges    = &push;
+		RequireVulkanSuccess(graphics.device.createPipelineLayout(&layout_info, nullptr,
+		                                                          &m_tile_clear_pipeline_layout),
+		                     "create HTile tile clear pipeline layout");
+	}
+	const auto format   = info.pixel_format;
+	const auto cached   = std::ranges::find(m_tile_clear_pipelines, format,
+	                                        &std::pair<vk::Format, vk::Pipeline>::first);
+	vk::Pipeline pipeline = nullptr;
+	if (cached != m_tile_clear_pipelines.end()) {
+		pipeline = cached->second;
+	} else {
+		const auto vertex   = CompileSPV(GPU_BLIT_FS_TRIANGLE_SPV, graphics.device);
+		const auto fragment = CompileSPV(GPU_DEPTH_FROM_HTILE_SPV, graphics.device);
+		std::array<vk::PipelineShaderStageCreateInfo, 2> stages {};
+		stages[0].stage  = vk::ShaderStageFlagBits::eVertex;
+		stages[0].module = vertex;
+		stages[0].pName  = "main";
+		stages[1].stage  = vk::ShaderStageFlagBits::eFragment;
+		stages[1].module = fragment;
+		stages[1].pName  = "main";
+		vk::PipelineVertexInputStateCreateInfo   vertex_input {};
+		vk::PipelineInputAssemblyStateCreateInfo input_assembly {};
+		input_assembly.topology = vk::PrimitiveTopology::eTriangleList;
+		vk::PipelineViewportStateCreateInfo viewport_state {};
+		viewport_state.viewportCount = 1;
+		viewport_state.scissorCount  = 1;
+		vk::PipelineRasterizationStateCreateInfo rasterization {};
+		rasterization.lineWidth = 1.0f;
+		vk::PipelineMultisampleStateCreateInfo multisample {};
+		multisample.rasterizationSamples = vk::SampleCountFlagBits::e1;
+		vk::PipelineDepthStencilStateCreateInfo depth_state {};
+		depth_state.depthTestEnable  = VK_TRUE;
+		depth_state.depthWriteEnable = VK_TRUE;
+		depth_state.depthCompareOp   = vk::CompareOp::eAlways;
+		vk::PipelineColorBlendStateCreateInfo color_blend {};
+		const std::array dynamic_states {vk::DynamicState::eViewport, vk::DynamicState::eScissor};
+		vk::PipelineDynamicStateCreateInfo dynamic {};
+		dynamic.dynamicStateCount = static_cast<uint32_t>(dynamic_states.size());
+		dynamic.pDynamicStates    = dynamic_states.data();
+		vk::PipelineRenderingCreateInfo rendering_info {};
+		rendering_info.depthAttachmentFormat = format;
+		vk::GraphicsPipelineCreateInfo create {};
+		create.pNext               = &rendering_info;
+		create.stageCount          = static_cast<uint32_t>(stages.size());
+		create.pStages             = stages.data();
+		create.pVertexInputState   = &vertex_input;
+		create.pInputAssemblyState = &input_assembly;
+		create.pViewportState      = &viewport_state;
+		create.pRasterizationState = &rasterization;
+		create.pMultisampleState   = &multisample;
+		create.pDepthStencilState  = &depth_state;
+		create.pColorBlendState    = &color_blend;
+		create.pDynamicState       = &dynamic;
+		create.layout              = m_tile_clear_pipeline_layout;
+		RequireVulkanSuccess(
+		    graphics.device.createGraphicsPipelines(nullptr, 1, &create, nullptr, &pipeline),
+		    "create HTile tile clear pipeline");
+		graphics.device.destroyShaderModule(vertex, nullptr);
+		graphics.device.destroyShaderModule(fragment, nullptr);
+		m_tile_clear_pipelines.emplace_back(format, pipeline);
+	}
+	ImageViewInfo view_info {};
+	view_info.format      = format;
+	view_info.type        = vk::ImageViewType::e2D;
+	view_info.aspect      = vk::ImageAspectFlagBits::eDepth;
+	view_info.base_layer  = layer;
+	view_info.layer_count = 1;
+	view_info.usage       = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+	const auto view = image.FindView(view_info);
+	if (!view) return;
+
+	buffer.EndRendering();
+	const auto     command = buffer.Handle();
+	constexpr auto layout  = vk::ImageLayout::eDepthStencilAttachmentOptimal;
+	constexpr auto access  = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+	                        vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+	image.Transit(layout, access, ImageSubresourceRange {0, 1, layer, 1}, command);
+	constexpr auto memory = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	const vk::MemoryBarrier before {.srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+	                                .dstAccessMask = memory};
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                        vk::PipelineStageFlagBits::eAllGraphics, {}, 1, &before, 0, nullptr, 0,
+	                        nullptr);
+	vk::RenderingAttachmentInfo depth_attachment {};
+	depth_attachment.imageView   = view;
+	depth_attachment.imageLayout = layout;
+	depth_attachment.loadOp      = vk::AttachmentLoadOp::eLoad;
+	depth_attachment.storeOp     = vk::AttachmentStoreOp::eStore;
+	vk::RenderingInfo rendering {};
+	rendering.renderArea.extent.width  = info.extent.width;
+	rendering.renderArea.extent.height = info.extent.height;
+	rendering.layerCount               = 1;
+	rendering.pDepthAttachment         = &depth_attachment;
+	command.beginRendering(&rendering);
+	// 256 bytes is the largest storage buffer offset alignment Vulkan allows.
+	const uint64_t                 aligned = offset & ~uint64_t {255};
+	const vk::DescriptorBufferInfo buffer_info {htile->Handle(), aligned, offset - aligned + size};
+	vk::WriteDescriptorSet         write {};
+	write.dstBinding      = 0;
+	write.descriptorCount = 1;
+	write.descriptorType  = vk::DescriptorType::eStorageBuffer;
+	write.pBufferInfo     = &buffer_info;
+	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, m_tile_clear_pipeline_layout, 0,
+	                             1, &write);
+	const std::array<uint32_t, 3> parameters {static_cast<uint32_t>((offset - aligned) / 4),
+	                                          (info.extent.width + 1023u) / 1024u, layer};
+	command.pushConstants(m_tile_clear_pipeline_layout, vk::ShaderStageFlagBits::eFragment, 0,
+	                      sizeof(parameters), parameters.data());
+	command.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+	const vk::Viewport viewport {0.0f,
+	                             0.0f,
+	                             static_cast<float>(info.extent.width),
+	                             static_cast<float>(info.extent.height),
+	                             0.0f,
+	                             1.0f};
+	const vk::Rect2D   scissor {{0, 0}, {info.extent.width, info.extent.height}};
+	command.setViewport(0, 1, &viewport);
+	command.setScissor(0, 1, &scissor);
+	command.draw(3, 1, 0, 0);
+	command.endRendering();
+	const vk::MemoryBarrier after {.srcAccessMask =
+	                                   vk::AccessFlagBits::eDepthStencilAttachmentWrite,
+	                               .dstAccessMask = memory};
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eAllGraphics,
+	                        vk::PipelineStageFlagBits::eAllCommands, {}, 1, &after, 0, nullptr, 0,
+	                        nullptr);
+	// This pipeline's static state invalidates the guest draws' dynamic state.
+	m_context.GetCommandScheduler().GetDynamicState().Invalidate();
+}
+
 // Global loads read pages without a buffer as zero. Cache the 32 KiB after each base the shader
 // takes from user data or scalar loads before the dispatch reads it.
 static void CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stage) {
@@ -240,6 +685,270 @@ static void CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stag
 	const auto& user = stage.resources->user_data;
 	for (const auto [low, high]: info.address_bases) back(flat[low], flat[high]);
 	for (const auto [low, high]: info.user_address_bases) back(user[low], user[high]);
+}
+
+// KYTY_PROBE_CS=<hex hash>: before each dispatch of that shader, read the guest memory its
+// scalar loads fetch (paths specific to Resident Evil Requiem's ambient probe shader) and log
+// them when any holds a NaN, to see whether the NaN is already in memory at submission.
+// KYTY_PROBE_PATHS=<hex hash>|<A>+<B>:<N>[,...]: before each dispatch of that shader, read the
+// 64-bit pointer at (user SGPR pair s0:s1) + A, then N dwords at pointer + B, and log them with
+// their GPU-written state (first 16 dispatches, then those holding NaN or infinity).
+// KYTY_PROBE_PATHS_ALWAYS=1 logs every dispatch. KYTY_PROBE_PATHS_SYNC=1 uploads those dwords again
+// before each dispatch: if that changes the picture, the GPU copy of CPU-written memory is stale.
+static void ProbePaths(RenderContext& context, const HW::UserSgprInfo& sgpr, uint64_t hash) {
+	struct Path {
+		uint64_t table_offset = 0;
+		uint64_t offset       = 0;
+		uint32_t count        = 0;
+	};
+	static uint64_t           target = 0;
+	static std::vector<Path>  paths;
+	static const bool parsed = [] {
+		const char* text = std::getenv("KYTY_PROBE_PATHS");
+		if (text == nullptr) return true;
+		std::string spec(text);
+		const auto bar = spec.find('|');
+		if (bar == std::string::npos) return true;
+		target = std::strtoull(spec.substr(0, bar).c_str(), nullptr, 16);
+		for (size_t start = bar + 1; start < spec.size();) {
+			auto end = spec.find(',', start);
+			if (end == std::string::npos) end = spec.size();
+			const auto entry = spec.substr(start, end - start);
+			start = end + 1;
+			Path path;
+			char* cursor = nullptr;
+			path.table_offset = std::strtoull(entry.c_str(), &cursor, 0);
+			if (*cursor == '+') path.offset = std::strtoull(cursor + 1, &cursor, 0);
+			if (*cursor == ':') path.count = static_cast<uint32_t>(std::strtoul(cursor + 1, &cursor, 0));
+			path.count = std::clamp(path.count, 1u, 16u);
+			paths.push_back(path);
+		}
+		return true;
+	}();
+	(void)parsed;
+	if (target == 0 || hash != target) return;
+	const auto enabled = [](const char* name) {
+		const char* text = std::getenv(name);
+		return text != nullptr && *text != '\0' && *text != '0';
+	};
+	static const bool always   = enabled("KYTY_PROBE_PATHS_ALWAYS");
+	static const bool resync   = enabled("KYTY_PROBE_PATHS_SYNC");
+	static uint32_t dispatches = 0;
+	static uint32_t logged     = 0;
+	dispatches++;
+	const uint64_t table = sgpr.value[0] | (uint64_t {sgpr.value[1]} << 32u);
+	std::string text = fmt::format(" s0:s1={:#x}", table);
+	bool special = false;
+	for (const auto& path: paths) {
+		uint64_t pointer = 0;
+		if (!LibKernel::Memory::TryReadBacking(table + path.table_offset, &pointer, 8)) {
+			text += fmt::format(" [{:#x}]=unreadable", path.table_offset);
+			continue;
+		}
+		pointer &= 0xffffffffffffull;
+		std::array<uint32_t, 16> words {};
+		const auto address = pointer + path.offset;
+		if (!LibKernel::Memory::TryReadBacking(address, words.data(), path.count * 4u)) {
+			text += fmt::format(" [{:#x}]+{:#x}=@{:#x}:unreadable", path.table_offset, path.offset, address);
+			continue;
+		}
+		auto&      buffers = context.GetBufferCache();
+		const bool gpu     = buffers.IsRegionGpuModified(address, path.count * 4u);
+		const bool backed  = buffers.IsRegionRegistered(address, path.count * 4u);
+		if (resync) buffers.ForceCpuResync(address, path.count * 4u);
+		text += fmt::format(" [{:#x}]+{:#x}=@{:#x}{}{}:", path.table_offset, path.offset, address,
+		                    gpu ? "(gpu)" : "", backed ? "" : "(unregistered)");
+		for (uint32_t i = 0; i < path.count; i++) {
+			const float value = std::bit_cast<float>(words[i]);
+			special = special || std::isnan(value) || std::isinf(value);
+			text += fmt::format(" {:08x}({:g})", words[i], value);
+		}
+	}
+	if (always || dispatches <= 16 || (special && logged++ < 400)) {
+		LOGF("ProbePaths: shader %016" PRIx64 " dispatch=%u frame=%u special=%d%s\n", hash, dispatches,
+		     static_cast<uint32_t>(context.GetGpu().GetFrameNum()), special ? 1 : 0, text.c_str());
+	}
+}
+
+// KYTY_COPY_TRACE=<hash> logs each job of a table-driven dword copy kernel (PPSA31246
+// 6b1cfd24c806893b: s[0:1] -> {job table, source}, s[2:3] -> destination V#; job y copies
+// limit dwords from source + src_off to destination + dst_off) with the source as the CPU sees
+// it. KYTY_COPY_RESYNC=1 uploads that source again before the dispatch.
+static void TraceCopyKernel(RenderContext& context, const HW::UserSgprInfo& sgpr) {
+	static const bool resync = [] {
+		const char* text = std::getenv("KYTY_COPY_RESYNC");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	static uint32_t logged = 0;
+	const uint64_t  s01    = sgpr.value[0] | (uint64_t {sgpr.value[1]} << 32u);
+	const uint64_t  s23    = sgpr.value[2] | (uint64_t {sgpr.value[3]} << 32u);
+	uint64_t        table  = 0;
+	uint64_t        source = 0;
+	uint32_t        vsharp[4] {};
+	if (!LibKernel::Memory::TryReadBacking(s01, &table, 8) ||
+	    !LibKernel::Memory::TryReadBacking(s01 + 8u, &source, 8) ||
+	    !LibKernel::Memory::TryReadBacking(s23, vsharp, 16)) {
+		return;
+	}
+	table &= 0xffffffffffffull;
+	source &= 0xffffffffffffull;
+	const uint64_t destination = vsharp[0] | (uint64_t {vsharp[1] & 0xffffu} << 32u);
+	auto&          buffers     = context.GetBufferCache();
+	for (uint32_t job = 0; job < 4u; job++) {
+		uint32_t entry[3] {};
+		if (!LibKernel::Memory::TryReadBacking(table + job * 16u, entry, 12)) break;
+		const auto count = std::min(entry[1], sgpr.value[4]);
+		if (count == 0u || count > 0x100000u) break;
+		const auto address = source + uint64_t {entry[0]} * 4u;
+		const bool gpu     = buffers.IsRegionGpuModified(address, uint64_t {count} * 4u);
+		if (resync) buffers.ForceCpuResync(address, uint64_t {count} * 4u);
+		if (logged >= 20000u) continue;
+		logged++;
+		std::array<uint32_t, 8> words {};
+		(void)LibKernel::Memory::TryReadBacking(address, words.data(), std::min(count, 8u) * 4u);
+		std::string text;
+		for (uint32_t i = 0; i < std::min(count, 8u); i++) text += fmt::format(" {:08x}", words[i]);
+		LOGF("CopyTrace: frame=%u job=%u n=%u src=0x%" PRIx64 "%s dst=0x%" PRIx64 "+%u:%s\n",
+		     static_cast<uint32_t>(context.GetGpu().GetFrameNum()), job, count, address,
+		     gpu ? "(gpu)" : "", destination, entry[2], text.c_str());
+	}
+}
+
+static void ProbeComputeData(RenderContext& context, const HW::CsStageRegisters& unused,
+                             const HW::UserSgprInfo& sgpr, uint64_t hash) {
+	(void)unused;
+	// KYTY_TRACE_ON_SHADER=<hex hash>[,<frames>]: arm one trace (default four frames) at that
+	// shader's first dispatch, for passes that run only for a moment at an unpredictable time.
+	static uint32_t       trace_frames = 4;
+	static const uint64_t trace_on     = [] {
+		const char* text = std::getenv("KYTY_TRACE_ON_SHADER");
+		if (text == nullptr) return 0ull;
+		char*      end   = nullptr;
+		const auto value = std::strtoull(text, &end, 16);
+		if (end != nullptr && *end == ',') {
+			trace_frames = std::clamp(static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 10)), 1u, 100000u);
+		}
+		return value;
+	}();
+	// KYTY_LOG_DISPATCH=<hex hash>[,<max>]: log every dispatch of that shader (first 3000 or max)
+	// with its user SGPRs, the 8 dwords at the pointer in s12:s13 and 12 dwords at s8:s9.
+	static uint32_t       log_dispatch_max = 3000;
+	static const uint64_t log_dispatch     = [] {
+		const char* text = std::getenv("KYTY_LOG_DISPATCH");
+		if (text == nullptr) return 0ull;
+		char*      end   = nullptr;
+		const auto value = std::strtoull(text, &end, 16);
+		if (end != nullptr && *end == ',') {
+			log_dispatch_max = static_cast<uint32_t>(std::strtoul(end + 1, nullptr, 10));
+		}
+		return value;
+	}();
+	static std::atomic_uint32_t log_dispatch_count = 0;
+	if (log_dispatch != 0 && hash == log_dispatch &&
+	    log_dispatch_count.fetch_add(1) < log_dispatch_max) {
+		std::string text;
+		for (uint32_t i = 0; i < 16; i++) text += fmt::format(" {:08x}", sgpr.value[i]);
+		std::array<uint32_t, 8>  table {};
+		std::array<uint32_t, 12> cb {};
+		const uint64_t table_addr = sgpr.value[12] | (uint64_t {sgpr.value[13] & 0xffffu} << 32u);
+		const uint64_t cb_addr    = sgpr.value[8] | (uint64_t {sgpr.value[9] & 0xffffu} << 32u);
+		(void)LibKernel::Memory::TryReadBacking(table_addr, table.data(), sizeof(table));
+		(void)LibKernel::Memory::TryReadBacking(cb_addr, cb.data(), sizeof(cb));
+		text += " |";
+		for (const auto word: table) text += fmt::format(" {:08x}", word);
+		text += " |";
+		for (const auto word: cb) text += fmt::format(" {:08x}", word);
+		LOGF("DispatchLog: frame=%u shader=%016" PRIx64 "%s\n",
+		     static_cast<uint32_t>(context.GetGpu().GetFrameNum()), hash, text.c_str());
+	}
+	static std::atomic_bool trace_armed = false;
+	if (trace_on != 0 && hash == trace_on && !trace_armed.exchange(true)) {
+		LOGF("Trace: arming %u frames at the first dispatch of %016" PRIx64 "\n", trace_frames, hash);
+		TextureCacheTraceFrames(trace_frames);
+	}
+	static const uint64_t copy_target = [] {
+		const char* text = std::getenv("KYTY_COPY_TRACE");
+		return text != nullptr ? std::strtoull(text, nullptr, 16) : 0ull;
+	}();
+	if (copy_target != 0 && hash == copy_target) TraceCopyKernel(context, sgpr);
+	ProbePaths(context, sgpr, hash);
+	static const uint64_t target = [] {
+		const char* text = std::getenv("KYTY_PROBE_CS");
+		return text != nullptr ? std::strtoull(text, nullptr, 16) : 0ull;
+	}();
+	if (target == 0 || hash != target) {
+		return;
+	}
+	const auto read64 = [](uint64_t address, uint64_t& value) {
+		return address != 0 && LibKernel::Memory::TryReadBacking(address, &value, 8);
+	};
+	const auto read_floats = [](uint64_t address, uint32_t count, std::array<uint32_t, 8>& out) {
+		return address != 0 && LibKernel::Memory::TryReadBacking(address, out.data(), count * 4u);
+	};
+	const uint64_t s01 = sgpr.value[0] | (uint64_t {sgpr.value[1]} << 32u);
+	const uint64_t s23 = sgpr.value[2] | (uint64_t {sgpr.value[3]} << 32u);
+	struct Field {
+		const char* name;
+		uint64_t    address;
+		uint32_t    count;
+	};
+	uint64_t p20 = 0, p12 = 0, p32 = 0;
+	std::array<uint32_t, 4> vsharp {};
+	(void)read64(s01 + 0x10, p20);
+	(void)read64(s01 + 0x00, p12);
+	(void)read64(s01 + 0x18, p32);
+	(void)LibKernel::Memory::TryReadBacking(s23 + 0x70, vsharp.data(), 16);
+	const uint64_t cb = (vsharp[0] | (uint64_t {vsharp[1]} << 32u)) & 0xffffffffffffull;
+	std::array<uint32_t, 4> vsharp0 {};
+	(void)LibKernel::Memory::TryReadBacking(s23 + 0x00, vsharp0.data(), 16);
+	const uint64_t cb0 = (vsharp0[0] | (uint64_t {vsharp0[1]} << 32u)) & 0xffffffffffffull;
+	const Field fields[] = {{"s20+2d0", p20 + 0x2d0, 2}, {"s12+70", p12 + 0x70, 8},
+	                        {"s12+9c", p12 + 0x9c, 1},  {"s32+18", p32 + 0x18, 1},
+	                        {"cb+3c", cb + 0x3c, 2},    {"cb0+0", cb0, 8}};
+	WatchAddressLog("read", cb0, 32, hash);
+	static uint32_t dispatches = 0;
+	static uint32_t logged     = 0;
+	dispatches++;
+	std::string text;
+	bool        nan = false;
+	for (const auto& field: fields) {
+		std::array<uint32_t, 8> bits {};
+		if (!read_floats(field.address, field.count, bits)) {
+			text += fmt::format(" {}=@{:#x}:unreadable", field.name, field.address);
+			continue;
+		}
+		const bool gpu = context.GetBufferCache().IsRegionGpuModified(field.address, field.count * 4u);
+		const bool reg = context.GetBufferCache().IsRegionRegistered(field.address, field.count * 4u);
+		text += fmt::format(" {}=@{:#x}{}{}:", field.name, field.address, gpu ? "(gpu)" : "",
+		                    reg ? "" : "(unregistered)");
+		for (uint32_t i = 0; i < field.count; i++) {
+			float value = 0;
+			std::memcpy(&value, &bits[i], 4);
+			nan = nan || std::isnan(value) || bits[i] == 0xffffffffu;
+			text += fmt::format(" {:08x}", bits[i]);
+		}
+	}
+	// KYTY_PROBE_CS_SYNC=1 re-uploads the memory the shader reads before each dispatch: if that
+	// removes the NaN, the GPU copy of CPU-written memory goes stale.
+	static const bool resync = [] {
+		const char* text = std::getenv("KYTY_PROBE_CS_SYNC");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	if (resync) {
+		auto& buffers = context.GetBufferCache();
+		buffers.ForceCpuResync(s01, 0x40);
+		buffers.ForceCpuResync(s23, 0xa0);
+		for (const auto& field: fields) {
+			if (field.address != 0) {
+				buffers.ForceCpuResync(field.address, field.count * 4u);
+			}
+		}
+	}
+	if ((nan && logged < 400) || dispatches <= 8) {
+		logged += nan ? 1 : 0;
+		LOGF("ProbeCS: dispatch=%u frame=%u nan=%d%s\n", dispatches,
+		     static_cast<uint32_t>(context.GetGpu().GetFrameNum()), nan ? 1 : 0, text.c_str());
+	}
 }
 
 // Recognized traversals trace the mirror of the TLAS whose header address the shader loads from
@@ -264,7 +973,7 @@ static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& inp
 	}
 	auto& cache = context.GetBufferCache();
 	if (indirect_args != 0) {
-		cache.ReadMemory(indirect_args, sizeof(vk::DispatchIndirectCommand));
+		cache.ReadMemory(indirect_args, sizeof(vk::DispatchIndirectCommand), false, "indirect-args");
 		std::memcpy(input.workgroup_counts, reinterpret_cast<const void*>(indirect_args),
 		            sizeof(input.workgroup_counts));
 	}
@@ -298,6 +1007,10 @@ static bool HasStorageWrites(const ShaderComputeInputInfo& input_info,
 void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x,
                                     uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode,
                                     bool async_compute) {
+	if (auto* spec_guard = m_context.GetBufferCache().GetSpecGuard(); spec_guard != nullptr) {
+		spec_guard->BeginWork();
+	}
+	KYTY_HOST_SCOPE("dispatch");
 	m_context.GetCommandScheduler().PopPendingOperations();
 	auto& sh_ctx = buffer.GetShaders();
 
@@ -357,7 +1070,24 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		}
 	}
 	m_context.GetImageHeap().BeginDraw();
-	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	bool program_found = false;
+	{
+		KYTY_HOST_SCOPE("dispatch.program");
+		program_found = m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info);
+	}
+	if (!program_found) return;
+	if (SkippingWork(input_info.stage.module->info.shader_hash)) return;
+	if (InspectingShader(input_info.stage.module->info.shader_hash)) {
+		LOGF("Inspect: dispatch shader=%016" PRIx64 " groups=%ux%ux%u indirect=0x%012" PRIx64 "\n",
+		     input_info.stage.module->info.shader_hash, input_info.workgroup_counts[0],
+		     input_info.workgroup_counts[1], input_info.workgroup_counts[2],
+		     static_cast<uint64_t>(input_info.indirect_args_address));
+	}
+	ProbeComputeData(m_context, cs_regs.cs_regs, cs_regs.cs_user_sgpr,
+	                 input_info.stage.module->info.shader_hash);
+	if (TextureCacheTraceActive()) {
+		TraceCapture::SetWorkShaders(input_info.stage.module->info.shader_hash, 0);
+	}
 	if (use_thread_dimensions) {
 		input_info.dispatch_threads_num[0]    = thread_group_x;
 		input_info.dispatch_threads_num[1]    = thread_group_y;
@@ -367,7 +1097,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	const auto& program   = input_info.stage.module->info;
 	const auto& resources = *input_info.stage.resources;
 	if (resources.specialization_reads.empty() &&
-	    (TryConsumeComputeMetaClear(input_info, buffer) ||
+	    (TryConsumeComputeMetaClear(input_info, buffer, cs_regs.cs_user_sgpr.value) ||
 	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
 	                           thread_group_z, mode))) {
 		ResetBindings();
@@ -380,7 +1110,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		thread_group_z = input_info.workgroup_counts[2];
 	}
 
+	BuildHtileFromDepth(buffer, input_info.stage);
 	buffer.EndRendering();
+	KYTY_HOST_SCOPE("dispatch.bind");
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
@@ -402,10 +1134,20 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	BindSharedMemory(m_context, input_info, bindings);
 	RebindBuffers(bindings);
 
+	auto* spec_guard = m_context.GetBufferCache().GetSpecGuard();
+	if (spec_guard != nullptr && spec_guard->HasGuard()) {
+		spec_guard->EmitGuard(buffer, m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream));
+	}
 	const auto vk_buffer = buffer.Handle();
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
-	if (HasStorageWrites(input_info, bindings)) {
+	const bool guest_sync = GuestBarriers() && !async_compute;
+	if (guest_sync) {
+		if (TakeGuestBarrier()) {
+			m_context.GetCommandScheduler().ProfileMark("guest-barrier");
+			DebugFullBarrier(vk_buffer);
+		}
+	} else if (HasStorageWrites(input_info, bindings)) {
 		// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
 		// while allowing the queue to execute asynchronously.
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
@@ -474,11 +1216,17 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	m_context.GetCommandScheduler().TraceGpuWork("dispatch", program.shader_hash, mode,
 	                                             thread_group_x, thread_group_y, thread_group_z);
+	if (DebugFullBarriers()) {
+		DebugFullBarrier(vk_buffer);
+	}
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
 	const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
 	                                   std::max(input_info.threads_num[1], 1u) *
 	                                   std::max(input_info.threads_num[2], 1u);
+	if (spec_guard != nullptr) {
+		spec_guard->BeginCondition(vk_buffer);
+	}
 	if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
 	    group_threads <= input_info.wave_size && !input_info.lds_storage) {
 		// A single guest wave per group can run in launch order without a device-wide
@@ -496,21 +1244,38 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	} else {
 		vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 	}
+	if (spec_guard != nullptr) {
+		spec_guard->EndCondition(vk_buffer);
+	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 
 	// The removed host fence also ordered read-only dispatches before later writers.
-	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	if (!guest_sync) {
+		ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	}
 	ResetBindings();
+	NoteHtileTileClears(buffer, input_info.stage);
+	if (m_context.GetBufferCache().TakeEagerFlush()) {
+		m_context.GetCommandScheduler().Flush();
+	}
 }
 
 void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
                                       bool async_compute) {
+	if (auto* spec_guard = m_context.GetBufferCache().GetSpecGuard(); spec_guard != nullptr) {
+		spec_guard->BeginWork();
+	}
 	EXIT_IF(args_addr == 0 || (args_addr & 3u) != 0 ||
 	        (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0);
 	m_context.GetCommandScheduler().PopPendingOperations();
 	Common::LockGuard lock(m_context.GetMutex());
 	vk::DispatchIndirectCommand args {};
-	if (!m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
+	// KYTY_INDIRECT_SKIP=0: never skip an indirect dispatch from the CPU copy of its arguments.
+	static const bool indirect_skip = [] {
+		const char* text = std::getenv("KYTY_INDIRECT_SKIP");
+		return text == nullptr || *text != '0';
+	}();
+	if (indirect_skip && !m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
 	    LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args)) &&
 	    (args.x == 0 || args.y == 0 || args.z == 0)) {
 		return;
@@ -523,7 +1288,25 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	input_info.async_compute = async_compute;
 	input_info.indirect_args_address = args_addr;
 	m_context.GetImageHeap().BeginDraw();
-	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	bool program_found = false;
+	{
+		KYTY_HOST_SCOPE("dispatch.program");
+		program_found = m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info);
+	}
+	if (!program_found) return;
+	if (SkippingWork(input_info.stage.module->info.shader_hash)) return;
+	if (InspectingShader(input_info.stage.module->info.shader_hash)) {
+		LOGF("Inspect: dispatch shader=%016" PRIx64 " groups=%ux%ux%u indirect=0x%012" PRIx64 "\n",
+		     input_info.stage.module->info.shader_hash, input_info.workgroup_counts[0],
+		     input_info.workgroup_counts[1], input_info.workgroup_counts[2],
+		     static_cast<uint64_t>(input_info.indirect_args_address));
+	}
+	ProbeComputeData(m_context, cs_regs.cs_regs, cs_regs.cs_user_sgpr,
+	                 input_info.stage.module->info.shader_hash);
+	if (TextureCacheTraceActive()) {
+		TraceCapture::SetWorkShaders(input_info.stage.module->info.shader_hash, 0);
+	}
+	BuildHtileFromDepth(buffer, input_info.stage);
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
@@ -546,19 +1329,79 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	    args_addr, sizeof(vk::DispatchIndirectCommand), false);
 	EXIT_IF((args_offset & 3u) != 0);
 	RebindBuffers(bindings);
+	auto* spec_guard = m_context.GetBufferCache().GetSpecGuard();
+	if (spec_guard != nullptr && spec_guard->HasGuard()) {
+		spec_guard->EmitGuard(buffer, m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream));
+	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
-	const auto vk_buffer = buffer.Handle();
-	if (HasStorageWrites(input_info, bindings)) {
+	const auto vk_buffer  = buffer.Handle();
+	const bool guest_sync = GuestBarriers() && !async_compute;
+	if (guest_sync) {
+		if (TakeGuestBarrier()) {
+			m_context.GetCommandScheduler().ProfileMark("guest-barrier");
+			DebugFullBarrier(vk_buffer);
+		}
+	} else if (HasStorageWrites(input_info, bindings)) {
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
+	if (DebugFullBarriers()) {
+		DebugFullBarrier(vk_buffer);
+	}
+	{
+		// The arguments are read at the draw-indirect stage, which the shader-write hazard
+		// barrier above does not reach: earlier GPU writes of them (a compute pass counting the
+		// work) must be visible to the indirect read, or the dispatch uses a stale group count.
+		const vk::MemoryBarrier args_barrier {
+		    .srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+		    .dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead};
+		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+		                          vk::PipelineStageFlagBits::eDrawIndirect, vk::DependencyFlags {}, 1,
+		                          &args_barrier, 0, nullptr, 0, nullptr);
+	}
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	// With KYTY_INDIRECT_ARGS_TRACE: b = 1 when the arguments hold GPU writes not yet in guest
+	// memory, | 2 when the guest copy was read, z << 32; c = the guest copy's x | y << 32.
+	uint64_t trace_b = 0;
+	uint64_t trace_c = 0;
+	if (CommandScheduler::IndirectArgsTraceEnabled()) {
+		vk::DispatchIndirectCommand guest {};
+		trace_b = m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(guest)) ? 1u : 0u;
+		if (LibKernel::Memory::TryReadBacking(args_addr, &guest, sizeof(guest))) {
+			trace_b |= 2u | (uint64_t {guest.z} << 32u);
+			trace_c = guest.x | (uint64_t {guest.y} << 32u);
+		}
+		// With KYTY_WATCH_ADDR over the arguments: the tracker state of their page (bit 0 CPU-dirty,
+		// bit 1 GPU-dirty), bits 2-4 = x, y, z recorded as GPU-written, and the buffer holding them.
+		if (WatchAddressHit(args_addr, sizeof(guest))) {
+			auto&      cache = m_context.GetBufferCache();
+			uint64_t   state = (cache.IsRegionCpuModified(args_addr, sizeof(guest)) ? 1u : 0u) |
+			                 (cache.IsRegionGpuModified(args_addr, sizeof(guest)) ? 2u : 0u);
+			for (uint32_t i = 0; i < 3; i++) {
+				state |= cache.HasGpuDirtyBytes(args_addr + i * 4u, 4u) ? (4u << i) : 0u;
+			}
+			WatchAddressLog("args-state", args_addr, sizeof(guest), state);
+			WatchAddressLog("args-buffer", args_buffer->CpuAddress(), args_buffer->Size(), args_offset);
+		}
+	}
 	m_context.GetCommandScheduler().TraceGpuWork("dispatch-indirect", program.shader_hash, mode,
-	                                             args_addr, 0, 0);
+	                                             args_addr, trace_b, trace_c);
+	m_context.GetCommandScheduler().TraceIndirectArgs(vk_buffer, args_buffer->Handle(), args_offset);
+	if (spec_guard != nullptr) {
+		spec_guard->BeginCondition(vk_buffer);
+	}
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
+	if (spec_guard != nullptr) {
+		spec_guard->EndCondition(vk_buffer);
+	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
-	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	if (!guest_sync) {
+		ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	}
 	ResetBindings();
+	if (m_context.GetBufferCache().TakeEagerFlush()) {
+		m_context.GetCommandScheduler().Flush();
+	}
 }
 
 } // namespace Libs::Graphics

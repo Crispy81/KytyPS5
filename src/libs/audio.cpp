@@ -16,8 +16,12 @@
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <magic_enum.hpp>
+#include <string>
 #include <vector>
 
 namespace Libs::Audio {
@@ -30,6 +34,35 @@ constexpr uint64_t AUDIO_OUT_TARGET_LATENCY_US      = 40000;
 
 constexpr int      AUDIO_IN_SILENT_STATE_DEVICE_NONE = 0x1;
 constexpr uint32_t AUDIO_IN_GRAIN_MAX_ASYNC          = 384;
+
+// KYTY_AUDIO_CUSHION_MS: sound kept queued ahead of the device, for titles whose mixer thread runs
+// late now and then. 0 (the default) keeps the normal depth. Read once, at the first output.
+uint64_t CushionMicros() {
+	static const uint64_t value = [] {
+		const char* text = std::getenv("KYTY_AUDIO_CUSHION_MS");
+		return text != nullptr ? std::min<uint64_t>(std::strtoul(text, nullptr, 10), 200) * 1000 : 0;
+	}();
+	return value;
+}
+
+// KYTY_AUDIO_LOG=1: logs each stream's queue depth and the longest wait between pushes every second.
+bool AudioLogEnabled() {
+	static const bool value = [] {
+		const char* text = std::getenv("KYTY_AUDIO_LOG");
+		return text != nullptr && *text == '1';
+	}();
+	return value;
+}
+
+// KYTY_AUDIO_DUMP=<seconds>: writes what each stream hands to the device, up to that many seconds, to
+// _audio_<n>_<rate>hz_<channels>ch.<f32|s16> in the working directory (raw samples, SDL order).
+uint64_t AudioDumpSeconds() {
+	static const uint64_t value = [] {
+		const char* text = std::getenv("KYTY_AUDIO_DUMP");
+		return text != nullptr ? std::min<uint64_t>(std::strtoul(text, nullptr, 10), 3600) : 0;
+	}();
+	return value;
+}
 
 struct OutputClock {
 	uint64_t next_time = 0;
@@ -123,6 +156,23 @@ private:
 
 		SDL_AudioStream*                      stream  = nullptr;
 		Controller::DualSenseHaptics::Stream* haptics = nullptr;
+		bool                                  playback_started = false;
+
+		// KYTY_AUDIO_LOG: the current second.
+		struct {
+			uint64_t window_start = 0;
+			uint64_t last_put     = 0;
+			uint64_t max_gap      = 0;
+			uint32_t puts         = 0;
+			uint32_t blocking     = 0;
+			uint32_t empty        = 0;
+			int      min_queued   = 0;
+			int      max_queued   = 0;
+			float    min_gain     = 0.0f;
+			float    max_gain     = 0.0f;
+		} diag;
+		std::FILE* dump       = nullptr;
+		uint64_t   dump_bytes = 0;
 	};
 
 	struct PortIn {
@@ -291,7 +341,12 @@ void Audio::CloseSdlDevice(PortOut* port) {
 	EXIT_IF(port == nullptr);
 	Controller::DualSenseHaptics::Close(port->haptics);
 	port->haptics = nullptr;
+	port->dump_bytes = 0;
 
+	if (port->dump != nullptr) {
+		std::fclose(port->dump);
+		port->dump = nullptr;
+	}
 	if (port->stream != nullptr) {
 		SDL_DestroyAudioStream(port->stream);
 		SDL_QuitSubSystem(SDL_INIT_AUDIO);
@@ -382,15 +437,18 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 	uint32_t min_queued_size = 0;
 	if (blocking) {
 		const auto buffer_us = port->freq != 0 ? (1000000ULL * port->samples_num) / port->freq : 0;
+		const auto target_us = std::max(AUDIO_OUT_TARGET_LATENCY_US, CushionMicros());
 		const auto buffers =
 		    buffer_us != 0
-		        ? static_cast<uint32_t>((AUDIO_OUT_TARGET_LATENCY_US + buffer_us - 1) / buffer_us)
+		        ? static_cast<uint32_t>((target_us + buffer_us - 1) / buffer_us)
 		        : 2u;
 		min_queued_size           = prepared_size * std::clamp(buffers, 2u, 16u);
 		const auto wait_start      = LibKernel::KernelGetProcessTime();
 		auto       queued          = SDL_GetAudioStreamQueued(port->stream);
 		while (queued > static_cast<int>(min_queued_size)) {
 			if (LibKernel::KernelGetProcessTime() - wait_start > 200000) {
+				LOGF("AudioOut: SDL queue did not drain for 200 ms; dropping %d queued bytes\n",
+				     queued);
 				SDL_ClearAudioStream(port->stream);
 				port->queue_primed = false;
 				break;
@@ -405,6 +463,91 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 			port->queue_primed = false;
 		}
 	}
+
+	// An empty SDL queue before a put after playback started is an audible gap. Blocking puts count
+	// it above; count non-blocking ones here.
+	if (!blocking && port->playback_started && SDL_GetAudioStreamQueued(port->stream) == 0) {
+		Common::DebugCounters::Add(Common::DebugCounters::Counter::AudioUnderruns);
+	}
+	if (AudioLogEnabled()) {
+		auto&      diag   = port->diag;
+		const int  queued = SDL_GetAudioStreamQueued(port->stream);
+		const auto now    = LibKernel::KernelGetProcessTime();
+		if (diag.puts == 0) {
+			diag.window_start = now;
+			diag.min_queued   = queued;
+			diag.max_queued   = queued;
+			diag.min_gain     = 1.0e9f;
+			diag.max_gain     = 0.0f;
+		}
+		for (int ch = 0; ch < port->channels_num; ch++) {
+			const float scale = (static_cast<float>(port->volume[ch]) / 32768.0f) * gain *
+			                    (gains != nullptr ? gains[ch] : 1.0f);
+			diag.min_gain     = std::min(diag.min_gain, scale);
+			diag.max_gain     = std::max(diag.max_gain, scale);
+		}
+		if (diag.last_put != 0) {
+			diag.max_gap = std::max(diag.max_gap, now - diag.last_put);
+		}
+		diag.last_put = now;
+		diag.puts++;
+		diag.blocking += blocking ? 1u : 0u;
+		diag.empty += port->playback_started && queued == 0 ? 1u : 0u;
+		diag.min_queued = std::min(diag.min_queued, queued);
+		diag.max_queued = std::max(diag.max_queued, queued);
+		if (now - diag.window_start >= 1000000) {
+			const double bytes_per_ms =
+			    static_cast<double>(BytesPerSample(port->format) * output_channels) * port->freq /
+			    1000.0;
+			LOGF("AudioLog: t=%.1f stream=%04x type=%d ch=%d grain=%u puts=%u blocking=%u empty=%u "
+			     "queued_ms min=%.1f max=%.1f longest_gap_ms=%.1f window_ms=%.0f "
+			     "gain=%.3f..%.3f\n",
+			     static_cast<double>(now) / 1000000.0,
+			     static_cast<unsigned>(reinterpret_cast<uintptr_t>(port->stream) & 0xffffu),
+			     port->type, port->channels_num, port->samples_num, diag.puts, diag.blocking,
+			     diag.empty, diag.min_queued / bytes_per_ms, diag.max_queued / bytes_per_ms,
+			     static_cast<double>(diag.max_gap) / 1000.0,
+			     static_cast<double>(now - diag.window_start) / 1000.0,
+			     static_cast<double>(diag.min_gain), static_cast<double>(diag.max_gain));
+			diag          = {};
+			diag.last_put = now;
+		}
+	}
+	if (const auto seconds = AudioDumpSeconds(); seconds != 0) {
+		const uint64_t limit =
+		    seconds * port->freq * BytesPerSample(port->format) * output_channels;
+		if (port->dump == nullptr && port->dump_bytes == 0) {
+			static std::atomic<uint32_t> next {0};
+			const auto                   index = next.fetch_add(1);
+			const auto name = "_audio_" + std::to_string(index) + "_" + std::to_string(port->freq) +
+			                  "hz_" + std::to_string(output_channels) + "ch." +
+			                  (FormatIsFloat(port->format) ? "f32" : "s16");
+			port->dump = std::fopen(name.c_str(), "wb");
+			LOGF("AudioDump: stream=%04x -> %s at t=%.3f grain=%u%s\n",
+			     static_cast<unsigned>(reinterpret_cast<uintptr_t>(port->stream) & 0xffffu),
+			     name.c_str(), static_cast<double>(LibKernel::KernelGetProcessTime()) / 1000000.0,
+			     port->samples_num, port->dump == nullptr ? " (cannot open)" : "");
+			port->dump_bytes = 1;
+		}
+		if (port->dump != nullptr) {
+			(void)std::fwrite(prepared_data, 1, prepared_size, port->dump);
+			port->dump_bytes += prepared_size;
+			if (port->dump_bytes > limit) {
+				std::fclose(port->dump);
+				port->dump = nullptr;
+			}
+		}
+	}
+	// A guest that paces itself never gets ahead of the device, so every late push is heard. Start
+	// from a short silence: later pushes then have that long to arrive.
+	if (!blocking && CushionMicros() != 0 && SDL_GetAudioStreamQueued(port->stream) == 0) {
+		const std::vector<uint8_t> silence(static_cast<size_t>(CushionMicros() * port->freq / 1000000) *
+		                                   BytesPerSample(port->format) * output_channels);
+		if (!silence.empty()) {
+			(void)SDL_PutAudioStreamData(port->stream, silence.data(), static_cast<int>(silence.size()));
+		}
+	}
+	port->playback_started = true;
 
 	if (!SDL_PutAudioStreamData(port->stream, prepared_data, static_cast<int>(prepared_size))) {
 		LOGF("AudioOut: SDL_PutAudioStreamData failed: %s\n", SDL_GetError());

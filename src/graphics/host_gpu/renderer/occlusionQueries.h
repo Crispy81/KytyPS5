@@ -78,6 +78,7 @@ private:
 	uint64_t                 m_read      = 0;
 	uint64_t                 m_samples   = 0;
 	uint64_t                 m_uncounted = 0;
+	uint32_t                 m_unavailable_logged = 0;
 };
 
 } // namespace Libs::Graphics

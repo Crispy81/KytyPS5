@@ -1,0 +1,55 @@
+#version 450 core
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Builds the HTile of a depth image from its depth: one dword per 8x8 tile, at the address
+// Prospero's HTile swizzle gives it, holding the tile's nearest and farthest depth.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2DArray depth_image;
+layout(std430, binding = 1) writeonly buffer Htile {
+	uint words[];
+} htile;
+layout(push_constant) uniform Parameters {
+	uvec2 extent;       // pixels
+	uint  base_word;    // first dword of the HTile in the bound range
+	uint  pitch_blocks; // 32 KiB blocks of 1024x512 pixels in a row
+	uint  slice_words;  // dwords of one array slice
+	uint  stencil;      // nonzero: the layout with stencil (ZBASE, ZDELTA)
+} parameters;
+
+// Byte offset of the tile at pixel (x, y) in its block, as the game's own shaders compute it.
+uint TileOffset(uint x, uint y) {
+	uint offset = ((y << 5) & 0x2f00u) | ((y >> 1) & 0x28u) | (y & 0x80u) |
+	              ((x >> 1) & 0x44u) | ((x >> 2) & 0x10u);
+	return offset ^ ((x << 5) & 0x4300u) ^ ((x << 4) & 0x1400u) ^ ((x << 6) & 0x800u);
+}
+
+// The slice's low bits swizzle the address too.
+uint LayerSwizzle(uint layer) {
+	return ((layer << 5) & 0x100u) | ((layer << 7) & 0x200u) | ((layer << 9) & 0x400u) |
+	       ((layer << 11) & 0x800u);
+}
+
+void main() {
+	const uvec2 origin = gl_GlobalInvocationID.xy * 8u;
+	const uint  layer  = gl_GlobalInvocationID.z;
+	if (any(greaterThanEqual(origin, parameters.extent))) return;
+	float lowest  = 1.0;
+	float highest     = 0.0;
+	for (uint y = 0; y < 8u; ++y) {
+		for (uint x = 0; x < 8u; ++x) {
+			const uvec2 pixel = min(origin + uvec2(x, y), parameters.extent - 1u);
+			const float depth = clamp(texelFetch(depth_image, ivec3(pixel, layer), 0).r, 0.0, 1.0);
+			lowest = min(lowest, depth);
+			highest     = max(highest, depth);
+		}
+	}
+	const uint min_z = uint(floor(lowest * 16383.0));
+	const uint max_z = min(uint(ceil(highest * 16383.0)), 16383u);
+	// ZMASK 15: the tile is expanded, its depth is in the image. With stencil, the widest ZDELTA
+	// below ZBASE and stencil state unknown.
+	const uint word = parameters.stencil != 0u ? (max_z << 18) | 0x3f3ffu
+	                                           : (max_z << 18) | (min_z << 4) | 0xfu;
+	const uint block = (origin.x >> 10) + parameters.pitch_blocks * (origin.y >> 9);
+	htile.words[parameters.base_word + layer * parameters.slice_words + block * 8192u +
+	            ((TileOffset(origin.x, origin.y) ^ LayerSwizzle(layer)) >> 2)] = word;
+}

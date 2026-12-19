@@ -1,0 +1,137 @@
+--- a/include/zarchive/zarchivewriter.h
++++ b/include/zarchive/zarchivewriter.h
+@@ -4,6 +4,7 @@
+ #include <vector>
+ #include <string_view>
+ #include <unordered_map>
++#include <string>
+ 
+ #include "zarchivecommon.h"
+ 
+@@ -48,6 +49,7 @@
+ 	uint64_t GetCurrentOutputOffset() const;
+ 
+ 	void StoreBlock(const uint8_t* uncompressedData);
++	void FlushBlocks(); // compresses the queued blocks on all cores and writes them in order
+ 
+ 	void WriteOffsetRecords();
+ 	void WriteNameTable();
+@@ -71,6 +73,7 @@
+ 	// writes and compression
+ 	std::vector<uint8_t> m_currentWriteBuffer;
+ 	std::vector<uint8_t> m_compressionBuffer;
++	std::vector<uint8_t> m_pendingBlocks; // uncompressed blocks waiting for FlushBlocks
+ 	uint64_t m_currentCompressedWriteIndex{ 0 }; // output file write index
+ 	uint64_t m_currentInputOffset{ 0 }; // current offset within uncompressed file data
+ 	// uncompressed-to-compressed offset records
+--- a/src/zarchivewriter.cpp
++++ b/src/zarchivewriter.cpp
+@@ -4,6 +4,8 @@
+ #include <string>
+ #include <string_view>
+ #include <queue>
++#include <atomic>
++#include <thread>
+ 
+ #include <zstd.h>
+ 
+@@ -134,28 +136,73 @@
+ 	return m_currentCompressedWriteIndex;
+ }
+ 
++// Blocks are compressed independently, so a batch is compressed in parallel at zstd's maximum
++// level and written in input order. The archive format is unchanged.
++static unsigned ZArchiveThreadCount()
++{
++	const unsigned n = std::thread::hardware_concurrency();
++	return n == 0 ? 1 : n;
++}
++
+ void ZArchiveWriter::StoreBlock(const uint8_t* uncompressedData)
+ {
+-	// compress and store
+-	uint64_t compressedWriteOffset = GetCurrentOutputOffset();
+-	m_compressionBuffer.resize(ZSTD_compressBound(_ZARCHIVE::COMPRESSED_BLOCK_SIZE));
+-	size_t outputSize = ZSTD_compress(m_compressionBuffer.data(), m_compressionBuffer.size(), uncompressedData, _ZARCHIVE::COMPRESSED_BLOCK_SIZE, 6);
+-	assert(outputSize >= 0);
+-	if (outputSize >= _ZARCHIVE::COMPRESSED_BLOCK_SIZE)
+-	{
+-		// store block uncompressed if it is equal or larger than the input after compression
+-		outputSize = _ZARCHIVE::COMPRESSED_BLOCK_SIZE;
+-		OutputData(uncompressedData, _ZARCHIVE::COMPRESSED_BLOCK_SIZE);
+-	}
+-	else
++	const size_t batchBlocks = (size_t)ZArchiveThreadCount() * 16;
++	if (m_pendingBlocks.empty())
++		m_pendingBlocks.reserve(batchBlocks * _ZARCHIVE::COMPRESSED_BLOCK_SIZE);
++	m_pendingBlocks.insert(m_pendingBlocks.end(), uncompressedData, uncompressedData + _ZARCHIVE::COMPRESSED_BLOCK_SIZE);
++	if (m_pendingBlocks.size() >= batchBlocks * _ZARCHIVE::COMPRESSED_BLOCK_SIZE)
++		FlushBlocks();
++}
++
++void ZArchiveWriter::FlushBlocks()
++{
++	const size_t blockSize = _ZARCHIVE::COMPRESSED_BLOCK_SIZE;
++	const size_t count = m_pendingBlocks.size() / blockSize;
++	if (count == 0)
++		return;
++	const size_t bound = ZSTD_compressBound(blockSize);
++	const int level = ZSTD_maxCLevel();
++	m_compressionBuffer.resize(count * bound);
++	std::vector<size_t> sizes(count);
++	std::atomic<size_t> next{ 0 };
++	auto worker = [&]()
+ 	{
+-		OutputData(m_compressionBuffer.data(), outputSize);
++		ZSTD_CCtx* cctx = ZSTD_createCCtx();
++		for (size_t i = next.fetch_add(1); i < count; i = next.fetch_add(1))
++		{
++			sizes[i] = cctx ? ZSTD_compressCCtx(cctx, m_compressionBuffer.data() + i * bound, bound, m_pendingBlocks.data() + i * blockSize, blockSize, level) : blockSize;
++		}
++		ZSTD_freeCCtx(cctx);
++	};
++	const size_t threadCount = std::min<size_t>(ZArchiveThreadCount(), count);
++	std::vector<std::thread> threads;
++	threads.reserve(threadCount - 1);
++	for (size_t t = 1; t < threadCount; t++)
++		threads.emplace_back(worker);
++	worker();
++	for (auto& t : threads)
++		t.join();
++	for (size_t i = 0; i < count; i++)
++	{
++		uint64_t compressedWriteOffset = GetCurrentOutputOffset();
++		size_t outputSize = sizes[i];
++		if (ZSTD_isError(outputSize) || outputSize >= blockSize)
++		{
++			// store block uncompressed if it is equal or larger than the input after compression
++			outputSize = blockSize;
++			OutputData(m_pendingBlocks.data() + i * blockSize, blockSize);
++		}
++		else
++		{
++			OutputData(m_compressionBuffer.data() + i * bound, outputSize);
++		}
++		// add offset translation record
++		if ((m_numWrittenOffsetRecords % _ZARCHIVE::ENTRIES_PER_OFFSETRECORD) == 0)
++			m_compressionOffsetRecord.emplace_back().baseOffset = compressedWriteOffset;
++		m_compressionOffsetRecord.back().size[m_numWrittenOffsetRecords % _ZARCHIVE::ENTRIES_PER_OFFSETRECORD] = (uint16_t)(outputSize - 1);
++		m_numWrittenOffsetRecords++;
+ 	}
+-	// add offset translation record
+-	if ((m_numWrittenOffsetRecords % _ZARCHIVE::ENTRIES_PER_OFFSETRECORD) == 0)
+-		m_compressionOffsetRecord.emplace_back().baseOffset = compressedWriteOffset;
+-	m_compressionOffsetRecord.back().size[m_numWrittenOffsetRecords % _ZARCHIVE::ENTRIES_PER_OFFSETRECORD] = (uint16_t)outputSize - 1;
+-	m_numWrittenOffsetRecords++;
++	m_pendingBlocks.clear();
+ }
+ 
+ void ZArchiveWriter::AppendData(const void* data, size_t size)
+@@ -199,6 +246,7 @@
+ 		padBuffer.resize(_ZARCHIVE::COMPRESSED_BLOCK_SIZE - m_currentWriteBuffer.size());
+ 		AppendData(padBuffer.data(), padBuffer.size());
+ 	}
++	FlushBlocks();
+ 	m_footer.sectionCompressedData.offset = 0;
+ 	m_footer.sectionCompressedData.size = GetCurrentOutputOffset();
+ 	// pad to 8 byte

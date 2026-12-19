@@ -1,6 +1,7 @@
 #ifndef EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_RECOMPILER_RESOURCEMATERIALIZATION_H_
 #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_RECOMPILER_RESOURCEMATERIALIZATION_H_
 
+#include <string_view>
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -75,6 +76,9 @@ uint32_t ImageHeapKind(const ImageResource& root, DescriptorValue& value);
 // The sampled resource that root resolves entries of kind as; kind 0 gives the identity of
 // root's view of a heap.
 ImageResource ImageHeapResource(const ImageResource& root, uint32_t kind);
+
+// Receives each resource specialization failure message (the emulator logs them).
+void SetSpecializationFailureSink(void (*sink)(std::string_view message));
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR
 
