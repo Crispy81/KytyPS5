@@ -14,8 +14,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -1076,6 +1078,51 @@ int KYTY_SYSV_ABI AjmBatchJobRun(AjmBatchInfo* info, uint32_t instance, uint64_t
 	return AjmAppendJob(info, AJM_JOB_RUN_SIZE, "run");
 }
 
+// KYTY_AJM_LOG=1: one line per split decode of a multichannel stream, with each buffer's address,
+// size and first bytes and what the decoder returned. Stops after 30000 lines.
+static void AjmLogRunSplit(uint32_t instance, uint64_t flags, const AjmBuffer* input_buffers,
+                           size_t input_buffers_num, const AjmBuffer* output_buffers,
+                           size_t output_buffers_num, size_t sideband_size,
+                           const AjmDecodeResult& result) {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_AJM_LOG");
+		return text != nullptr && *text == '1';
+	}();
+	static std::atomic_uint32_t lines {0};
+	if (!enabled || result.format.channel_num < 2 ||
+	    lines.fetch_add(1, std::memory_order_relaxed) >= 30000) {
+		return;
+	}
+	static const auto start = std::chrono::steady_clock::now();
+	const auto        ms    = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - start).count();
+	char text[512] {};
+	int  used = 0;
+	for (size_t i = 0; i < std::min<size_t>(input_buffers_num, 4) && input_buffers != nullptr; i++) {
+		uint8_t head[8] {};
+		if (input_buffers[i].address != nullptr) {
+			std::memcpy(head, input_buffers[i].address,
+			            std::min(sizeof(head), input_buffers[i].size));
+		}
+		used += std::snprintf(text + used, sizeof(text) - static_cast<size_t>(used),
+		                      " in=0x%" PRIx64 "+%zu:%02x%02x%02x%02x%02x%02x%02x%02x",
+		                      reinterpret_cast<uint64_t>(input_buffers[i].address),
+		                      input_buffers[i].size, head[0], head[1], head[2], head[3], head[4],
+		                      head[5], head[6], head[7]);
+	}
+	for (size_t i = 0; i < std::min<size_t>(output_buffers_num, 4) && output_buffers != nullptr;
+	     i++) {
+		used += std::snprintf(text + used, sizeof(text) - static_cast<size_t>(used), " out=0x%" PRIx64 "+%zu",
+		                      reinterpret_cast<uint64_t>(output_buffers[i].address),
+		                      output_buffers[i].size);
+	}
+	LOGF("AjmLog: ms=%.1f inst=0x%" PRIx32 " flags=0x%" PRIx64 " n=%zu/%zu%s sb=%zu -> res=0x%" PRIx32
+	     " int=0x%" PRIx32 " used=%zu made=%zu frames=%" PRIu32 " total=%" PRIu64 "\n",
+	     ms, instance, flags, input_buffers_num, output_buffers_num, text, sideband_size,
+	     static_cast<uint32_t>(result.result), static_cast<uint32_t>(result.internal_result),
+	     result.input_consumed, result.output_written, result.frames, result.total_decoded_samples);
+}
+
 int KYTY_SYSV_ABI AjmBatchJobRunSplit(AjmBatchInfo* info, uint32_t instance, uint64_t flags,
                                       const AjmBuffer* input_buffers, size_t input_buffers_num,
                                       const AjmBuffer* output_buffers, size_t output_buffers_num,
@@ -1090,6 +1137,8 @@ int KYTY_SYSV_ABI AjmBatchJobRunSplit(AjmBatchInfo* info, uint32_t instance, uin
 	AjmGaplessState* gapless = nullptr;
 	(void)AjmGetInstanceFormat(instance, nullptr, &decoder, &gapless);
 	AjmWriteSideband(flags, sideband_output, sideband_output_size, decoder, gapless, decode_result);
+	AjmLogRunSplit(instance, flags, input_buffers, input_buffers_num, output_buffers,
+	               output_buffers_num, sideband_output_size, decode_result);
 
 	return AjmAppendJob(info, 16 * (input_buffers_num + output_buffers_num) + 32, "run-split");
 }

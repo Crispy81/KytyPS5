@@ -1104,13 +1104,16 @@ static size_t AprWorkers() {
 
 // KYTY_APR_LOG=1: once a second, per priority, how many submissions read how much, the longest wait
 // before one started, the longest time to finish, and the slowest one's file, size and offset.
-static bool AprLogEnabled() {
-	static const bool value = [] {
+// KYTY_APR_LOG=2 adds a line for each finished read of up to 64 KB.
+static int AprLogLevel() {
+	static const int value = [] {
 		const char* text = std::getenv("KYTY_APR_LOG");
-		return text != nullptr && *text == '1';
+		return text != nullptr ? std::atoi(text) : 0;
 	}();
 	return value;
 }
+
+static bool AprLogEnabled() { return AprLogLevel() > 0; }
 
 static bool IsWaitSatisfied(const CommandBufferState::WaitCommand& wait) {
 	const uint64_t value = wait.is_counter
@@ -1180,6 +1183,11 @@ private:
 					offset = read->file_offset;
 				}
 				bytes += read->size;
+				if (AprLogLevel() > 1 && read->size <= 65536) {
+					LOGF("AprRead: prio=%zu offset=0x%" PRIx64 " size=%" PRIu64 " to=0x%" PRIx64 "\n",
+					     priority, static_cast<uint64_t>(read->file_offset),
+					     static_cast<uint64_t>(read->size), static_cast<uint64_t>(read->destination));
+				}
 			}
 		}
 		auto&      stats = m_stats[priority];
