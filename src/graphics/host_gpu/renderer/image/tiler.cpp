@@ -2,6 +2,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "gpu_tiler_shaders/gpu_tiler_demote_d16_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_depth_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_promote_d16_spv.h"
@@ -22,7 +23,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <cinttypes>
 #include <cstring>
 #include <limits>
 
@@ -313,6 +316,20 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 	                        &barriers[1], 0, nullptr);
 }
 
+// Names the texture behind a very large conversion buffer; a wrong descriptor shows up here too.
+static void LogLargeConversion(const char* kind, const ImageInfo& info, uint64_t linear_size) {
+	static std::atomic<uint32_t> logged {0};
+	if (linear_size < 256ull * 1024 * 1024 ||
+	    logged.fetch_add(1, std::memory_order_relaxed) >= 64) {
+		return;
+	}
+	LOGF("Large texture %s: addr=0x%016" PRIx64 " size=0x%" PRIx64 " linear=0x%" PRIx64
+	     " %s %ux%ux%u mips=%u layers=%u\n",
+	     kind, info.data.address, info.data.size, linear_size,
+	     vk::to_string(info.pixel_format).c_str(), info.extent.width, info.extent.height,
+	     info.extent.depth, info.resources.levels, info.resources.layers);
+}
+
 TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
                                         const ImageInfo& info) {
 	if (!info.IsTiled()) {
@@ -322,6 +339,7 @@ TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
 		           : TransformColor(source, info.GetColorTransform(), true);
 	}
 	const auto linear_capacity = info.LinearSize();
+	LogLargeConversion("upload", info, linear_capacity);
 	const auto tiling  = Prepare(false, info.data.size, linear_capacity, info, 0, tiled_offset, 0);
 	auto scratch = GetScratchBuffer(linear_capacity, tiled);
 	Record(tiled, tiled_offset, info.data.size, scratch.buffer, 0, scratch.size, tiling);
@@ -341,6 +359,7 @@ void TileManager::TileImage(Image& image, std::span<const vk::BufferImageCopy> r
                             uint32_t levels) {
 	EXIT_IF(regions.empty());
 	const auto linear_capacity = image.info.LinearSize(levels);
+	LogLargeConversion("write-back", image.info, linear_capacity);
 	// Reserve stream parameters before recording the image download.
 	const auto tiling =
 	    Prepare(true, tiled_capacity, linear_capacity, image.info, levels, 0, tiled_offset);

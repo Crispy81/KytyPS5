@@ -121,6 +121,20 @@ bool HeapHasRoom(const GraphicContext& graphics, uint32_t type_index, uint64_t s
 	return budget.heapBudget[heap] == 0 || budget.heapUsage[heap] + size <= budget.heapBudget[heap];
 }
 
+// One-off copies of large textures wait in system memory until the GPU has read them. Several in one
+// frame filled the heap, and with it full the driver refused video memory too (Uncharted: Legacy of
+// Thieves, ull_22).
+constexpr uint64_t LargeUploadSize = 64ull * 1024 * 1024;
+
+// True when the heap VMA would pick for `allocation` keeps the reserve free after `size` more bytes.
+bool KeepsHeapReserve(const GraphicContext& graphics, const VkBufferCreateInfo& buffer,
+                      const VmaAllocationCreateInfo& allocation, uint64_t size) {
+	uint32_t type_index = 0;
+	return vmaFindMemoryTypeIndexForBufferInfo(graphics.allocator, &buffer, &allocation,
+	                                           &type_index) == VK_SUCCESS &&
+	       HeapHasRoom(graphics, type_index, size + ImportHeapReserve);
+}
+
 struct ImportedChunk {
 	vk::DeviceMemory memory      = nullptr;
 	uint32_t         type_bits   = 0;
@@ -425,6 +439,27 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 			     count + 1);
 		}
 	}
+	if (usage == MemoryUsage::Upload && size >= LargeUploadSize &&
+	    !KeepsHeapReserve(graphics, static_cast<const VkBufferCreateInfo&>(buffer_info),
+	                      allocation_info, size)) {
+		// System memory is nearly full: mappable video memory, where the device has it to spare.
+		auto device_info          = allocation_info;
+		device_info.usage         = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+		device_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+		                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+		if (KeepsHeapReserve(graphics, static_cast<const VkBufferCreateInfo&>(buffer_info),
+		                     device_info, size)) {
+			result = static_cast<vk::Result>(vmaCreateBuffer(
+			    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
+			    &device_info, &native_buffer, &m_allocation, &allocation_result));
+		}
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+			LOGF("Large upload: size=0x%" PRIx64 " with system memory nearly full, %s\n", size,
+			     result == vk::Result::eSuccess ? "placed in video memory"
+			                                    : "no video memory to spare");
+		}
+	}
 	if (result != vk::Result::eSuccess) {
 		native_buffer = VK_NULL_HANDLE;
 		result        = static_cast<vk::Result>(vmaCreateBuffer(
@@ -447,8 +482,8 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		const bool                   log = logged.fetch_add(1, std::memory_order_relaxed) < 8;
 		if (log) {
 			LOGF("Buffer allocation past the memory budget: guest 0x%016" PRIx64 " size=0x%" PRIx64
-			     " usage=%d\n",
-			     cpu_address, size, static_cast<int>(usage));
+			     " usage=%d result=%d\n",
+			     cpu_address, size, static_cast<int>(usage), static_cast<int>(result));
 			graphics.LogMemoryBudget();
 		}
 		allocation_info.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
