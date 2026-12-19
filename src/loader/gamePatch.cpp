@@ -165,6 +165,12 @@ bool IsZero(const std::vector<uint8_t>& bytes) {
 	return std::all_of(bytes.begin(), bytes.end(), [](uint8_t byte) { return byte == 0; });
 }
 
+// Cheat files describe a code cave either with zero off bytes or with the same bytes for on and
+// off. Neither says what the module holds, so neither can be matched against it.
+bool IsCaveWrite(const Write& write) {
+	return IsZero(write.off) || write.off == write.on;
+}
+
 bool Equals(uint64_t address, const std::vector<uint8_t>& bytes) {
 	return std::memcmp(reinterpret_cast<const void*>(address), bytes.data(), bytes.size()) == 0;
 }
@@ -173,8 +179,11 @@ bool Equals(uint64_t address, const std::vector<uint8_t>& bytes) {
 bool TranslateMod(Mod* mod, const Program& program, uint64_t source_base) {
 	for (auto& write: mod->writes) {
 		write.target_address = Translate(program, source_base, write.source_address);
-		if (!IsZero(write.off) && (!IsInsideProgram(program, write.target_address, write.off.size()) ||
-		                           !Equals(write.target_address, write.off))) {
+		const bool inside = IsInsideProgram(program, write.target_address, write.off.size());
+		if (!inside && IsCaveWrite(write)) {
+			continue;
+		}
+		if (!IsZero(write.off) && (!inside || !Equals(write.target_address, write.off))) {
 			return false;
 		}
 	}
@@ -201,7 +210,7 @@ bool Matches(Plan* plan, const Program& program, uint64_t* source_base) {
 				continue;
 			}
 			for (const auto& write: mod.writes) {
-				if (anchor == nullptr && !IsZero(write.off)) {
+				if (anchor == nullptr && !IsCaveWrite(write)) {
 					anchor = &write;
 				}
 			}
@@ -277,7 +286,7 @@ bool AllocateCaves(const Mod& mod, const Program& program, std::vector<uint64_t>
 		if (IsInsideProgram(program, write.target_address, write.off.size())) {
 			continue;
 		}
-		if (!IsZero(write.off)) {
+		if (!IsCaveWrite(write)) {
 			return Fail(error, "non-zero write is outside the matched module");
 		}
 		const auto write_end = write.target_address + write.off.size();
