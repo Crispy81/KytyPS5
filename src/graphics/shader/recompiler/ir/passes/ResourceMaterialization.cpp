@@ -1212,8 +1212,23 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		if (resource_count < 2u || exemplar == ImageResource::NoIndirectImage) {
 			return SpecializationFail("indirect image specialization has no typed candidate");
 		}
-		const auto& image_class = specialization.images[exemplar];
 		const auto& base = program.info.images[root_index];
+		// A shader that samples cubes never picks the 2D array entries of a mixed table. They are
+		// stray or unrelated T#s (Uncharted: Legacy of Thieves, ull_27 to ull_29: 1280x720 with 8065
+		// layers, 512x512 with 1581), and creating their images stopped the emulator.
+		const bool only_cubes = base.cube && base.resource_class != ImageResourceClass::Storage &&
+		                        NullMismatchedIndirectImages();
+		if (only_cubes) {
+			for (uint32_t resource = 0; resource < specialization.images.size(); resource++) {
+				if (specialization.images[resource].indirect_root == root_index &&
+				    !NullImageDescriptor(snapshot.images[resource]) &&
+				    DescriptorIsCube(snapshot.images[resource])) {
+					exemplar = resource;
+					break;
+				}
+			}
+		}
+		const auto& image_class = specialization.images[exemplar];
 		const bool storage_swizzle = base.unfiltered_access_only &&
 		    base.resource_class == ImageResourceClass::Storage;
 		const auto is_2d = [](Decoder::ImageDimension dimension) {
@@ -1265,7 +1280,10 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			    is_1d_or_2d(image_class.dimension);
 			const bool prefix_coordinates =
 			    leading_coordinates && leading(image.dimension, snapshot.images[candidate]);
-			if ((!same_coordinates && !(is_2d(image.dimension) && is_2d(image_class.dimension)) &&
+			const bool not_a_cube = only_cubes && !NullImageDescriptor(snapshot.images[candidate]) &&
+			                        !DescriptorIsCube(snapshot.images[candidate]);
+			if (not_a_cube ||
+			    (!same_coordinates && !(is_2d(image.dimension) && is_2d(image_class.dimension)) &&
 			     !unfiltered_coordinates && !prefix_coordinates) ||
 			    image.conversion_format != image_class.conversion_format ||
 			    (!storage_swizzle && image.shader_swizzle != image_class.shader_swizzle)) {
