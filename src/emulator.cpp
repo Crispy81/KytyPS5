@@ -351,8 +351,9 @@ static void ApplyTitleDefaults() {
 	}
 	// Uncharted (PPSA05389): its sun shadow map went from four cascades to three, starting one layer further on. Kyty found
 	// the new array inside the old image and drew all three cascades into the same layer, so a large
-	// shadow moved along with the player (ull_25, 2026-12-20).
-	if (title_id == "PPSA05389") {
+	// shadow moved along with the player (ull_25, 2026-12-20). The Last of Us Part I (PPSA03396) and
+	// Part II (PPSA15508) run on the same engine.
+	if (title_id == "PPSA05389" || title_id == "PPSA03396" || title_id == "PPSA15508") {
 		Config::ForceArrayViewOffset();
 		Log::WriteToConsoleAndLog("Title defaults: array views keep their layer inside a larger image for " + title_id + "\n");
 	}
