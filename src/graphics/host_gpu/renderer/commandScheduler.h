@@ -90,7 +90,6 @@ private:
 		vk::CommandBuffer Commit();
 
 	private:
-	uint64_t m_guest_work = 1;
 		static constexpr size_t GrowStep = 4;
 
 		size_t Grow();
@@ -122,6 +121,7 @@ private:
 	void QueueOperation(Common::UniqueFunction<void>&& operation, bool priority);
 	void RunOperation(Common::UniqueFunction<void>&& operation);
 
+	uint64_t                     m_guest_work = 1;
 	MasterSemaphore              m_master;
 	RenderContext&               m_context;
 	GraphicContext&              m_graphics;
