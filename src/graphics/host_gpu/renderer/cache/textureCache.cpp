@@ -2310,6 +2310,27 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			} else if (resolved.info.resources < desc.info.resources) {
 				FreeImage(result);
 				result = {};
+			} else if (view_mip < 0 && !resolved.info.IsVolume() && !desc.info.IsVolume() &&
+			           desc.view_info.base_layer + desc.view_info.layer_count >
+			               resolved.info.resources.layers) {
+				// The comparison above orders by levels first, so an image with more levels but
+				// fewer layers passes it (Uncharted PPSA05389 reuses the address of a 14-level,
+				// 2-layer image for a 3-layer array). No view of it can hold the requested layers:
+				// start a new image and leave the old one to its remaining users.
+				static std::atomic<uint32_t> logged {0};
+				if (logged.fetch_add(1, std::memory_order_relaxed) < 16u) {
+					LOGF("TextureCache: image %u at 0x%010" PRIx64 " %ux%u has %u levels and %u "
+					     "layers, new image for %ux%u with %u levels and %u layers at 0x%010" PRIx64
+					     " view=%u+%u gpu=%d\n",
+					     static_cast<uint32_t>(result.index), resolved.info.data.address,
+					     resolved.info.extent.width, resolved.info.extent.height,
+					     resolved.info.resources.levels, resolved.info.resources.layers,
+					     desc.info.extent.width, desc.info.extent.height,
+					     desc.info.resources.levels, desc.info.resources.layers,
+					     desc.info.data.address, desc.view_info.base_layer,
+					     desc.view_info.layer_count, resolved.IsGpuModified() ? 1 : 0);
+				}
+				result = {};
 			}
 		}
 		if (!result) {
