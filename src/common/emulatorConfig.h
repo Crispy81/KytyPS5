@@ -174,6 +174,7 @@ uint32_t GetDlssPreset();
 const std::filesystem::path& GetFsrFolder();
 bool     AmdCpuEnabled();
 bool     GuestTscEnabled();
+double   GuestTimeScale();
 bool     IsNetworkConnected();
 bool     PsnEmulationEnabled();
 uint32_t GetVblankFrequency();

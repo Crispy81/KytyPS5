@@ -171,8 +171,16 @@ static uint64_t KernelHostTscFrequency() {
 static constexpr uint64_t GUEST_TSC_FREQUENCY = 1600000000;
 
 uint64_t KernelGuestTscMultiplier() {
-	static const uint64_t multiplier =
-	    ((GUEST_TSC_FREQUENCY << 32u) + KernelHostTscFrequency() / 2) / KernelHostTscFrequency();
+	static const uint64_t multiplier = [] {
+		const auto exact = ((GUEST_TSC_FREQUENCY << 32u) + KernelHostTscFrequency() / 2) /
+		                   KernelHostTscFrequency();
+		const auto scale = Config::GuestTimeScale();
+		if (scale == 1.0) {
+			return exact;
+		}
+		LOGF("Guest time scale: %g\n", scale);
+		return static_cast<uint64_t>(static_cast<double>(exact) * scale);
+	}();
 	return multiplier;
 }
 

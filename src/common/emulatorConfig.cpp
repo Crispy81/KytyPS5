@@ -148,7 +148,20 @@ bool AmdCpuEnabled() {
 }
 
 bool GuestTscEnabled() {
-	return g_config->guest_tsc_enabled;
+	// The time scale works on the presented counter, so it needs the guest RDTSC rewrite too.
+	return g_config->guest_tsc_enabled || GuestTimeScale() != 1.0;
+}
+
+// KYTY_GUEST_TIME_SCALE=0.25: the guest's counters advance at a quarter of real time while their
+// reported rate stays the same. A game at 13 fps then sees the frame times of 52 fps, in slow
+// motion, which tells faults caused by a low frame rate from others. A test switch; 1 is off.
+double GuestTimeScale() {
+	static const double scale = [] {
+		const char*  text  = std::getenv("KYTY_GUEST_TIME_SCALE");
+		const double value = text != nullptr ? std::strtod(text, nullptr) : 1.0;
+		return value >= 0.05 && value <= 4.0 ? value : 1.0;
+	}();
+	return scale;
 }
 
 uint32_t GetVblankFrequency() {
