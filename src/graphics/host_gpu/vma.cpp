@@ -51,6 +51,15 @@ bool GraphicContext::CreateAllocator() {
 		info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
 	}
 
+	// KYTY_VMA_BLOCK_MB: size of the shared memory blocks (256 MiB by default). Smaller ones are
+	// given back sooner as textures come and go.
+	if (const char* text = std::getenv("KYTY_VMA_BLOCK_MB"); text != nullptr) {
+		if (const auto mib = std::strtoull(text, nullptr, 10); mib >= 16 && mib <= 1024) {
+			info.preferredLargeHeapBlockSize = VkDeviceSize {mib} << 20u;
+			LOGF("Video memory blocks of %llu MiB\n", static_cast<unsigned long long>(mib));
+		}
+	}
+
 	const auto result = static_cast<vk::Result>(vmaCreateAllocator(&info, &allocator));
 	if (result != vk::Result::eSuccess) {
 		LOGF("vmaCreateAllocator failed: %s\n", vk::to_string(result).c_str());

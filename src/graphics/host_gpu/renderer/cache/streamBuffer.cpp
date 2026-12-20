@@ -353,6 +353,31 @@ vk::DeviceAddress BackingDeviceAddress(GraphicContext& graphics, uint64_t alias)
 	return view.address == 0 ? 0 : view.address + (alias - chunk_base);
 }
 
+bool GuestBufferFits(GraphicContext& graphics, uint64_t size) {
+	if (!graphics.CanReportMemoryUsage() ||
+	    graphics.GetDeviceMemoryUsage() + size <= graphics.GetTotalMemoryBudget()) {
+		return true;
+	}
+	vk::BufferCreateInfo buffer_info {};
+	buffer_info.size  = size;
+	buffer_info.usage = AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress;
+	VmaAllocationCreateInfo allocation_info {};
+	allocation_info.usage         = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	allocation_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+
+	const auto fits = [&] {
+		VkBuffer      buffer     = VK_NULL_HANDLE;
+		VmaAllocation allocation = nullptr;
+		if (vmaCreateBuffer(graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
+		                    &allocation_info, &buffer, &allocation, nullptr) != VK_SUCCESS) {
+			return false;
+		}
+		vmaDestroyBuffer(graphics.allocator, buffer, allocation);
+		return true;
+	};
+	return fits() || (graphics.FreePooledImages() && fits());
+}
+
 Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
                uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size, bool host_cached,
                uint64_t zero_copy_alias)
@@ -530,6 +555,17 @@ Buffer::~Buffer() {
 	if (m_buffer != nullptr) {
 		vmaDestroyBuffer(m_graphics->allocator, m_buffer, m_allocation);
 	}
+}
+
+void Buffer::ReleaseMemory() {
+	EXIT_IF(IsZeroCopy());
+	if (m_buffer != nullptr) {
+		vmaDestroyBuffer(m_graphics->allocator, m_buffer, m_allocation);
+	}
+	m_buffer         = nullptr;
+	m_allocation     = nullptr;
+	m_device_address = 0;
+	m_mapped         = {};
 }
 
 void Buffer::Flush(uint64_t offset, uint64_t size) {

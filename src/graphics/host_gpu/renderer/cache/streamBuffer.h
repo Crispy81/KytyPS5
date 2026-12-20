@@ -41,6 +41,10 @@ enum class MemoryUsage : uint8_t {
 // KYTY_BDA_FALLBACK=1 (needs VK_EXT_external_memory_host): BDA pages that no buffer backs read the
 // guest's bytes through imported backing-store memory instead of zeros.
 [[nodiscard]] bool BdaFallbackRequested();
+
+// Whether a guest buffer of `size` bytes fits in video memory now, past the budget if need be.
+// Near the limit it makes one to find out: only the driver knows.
+[[nodiscard]] bool GuestBufferFits(GraphicContext& graphics, uint64_t size);
 // KYTY_BDA_FALLBACK: the device address of the guest bytes at host alias `alias`, or zero.
 [[nodiscard]] vk::DeviceAddress BackingDeviceAddress(GraphicContext& graphics, uint64_t alias);
 
@@ -90,6 +94,8 @@ public:
 	void CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t source_offset,
 	              uint64_t destination_offset, uint64_t size);
 	void Fill(uint64_t offset, uint64_t size, uint32_t value);
+	// Gives the memory back at once. The caller knows that no GPU work uses the buffer.
+	void ReleaseMemory();
 
 	// BufferCache state lives directly on the resource.
 	bool   is_deleted   = false;
@@ -102,6 +108,8 @@ public:
 	// The last tick whose commands may write the buffer; write_pending until that work records.
 	uint64_t gpu_write_tick = 0;
 	bool     write_pending  = false;
+	// The guest draw or dispatch that last obtained it (CommandScheduler::GuestWork).
+	uint64_t guest_work = 0;
 	// Readbacks since the last garbage collection (KYTY_HOT_SYSMEM).
 	uint32_t readbacks = 0;
 

@@ -56,6 +56,12 @@ public:
 	void                      Shutdown();
 	void                      Wait(uint64_t tick);
 	void                      PopPendingOperations();
+	// A guest draw or dispatch starts: nothing prepared for earlier ones is held any more.
+	void BeginGuestWork() {
+		m_guest_work++;
+		PopPendingOperations();
+	}
+	[[nodiscard]] uint64_t    GuestWork() const noexcept { return m_guest_work; }
 	void                      DrainPriorityOperations();
 	void                      WaitPriorityOperations(uint64_t tick);
 	// Guest-memory completions use the priority queue; normal callbacks maintain GPU resources.
@@ -84,6 +90,7 @@ private:
 		vk::CommandBuffer Commit();
 
 	private:
+	uint64_t m_guest_work = 1;
 		static constexpr size_t GrowStep = 4;
 
 		size_t Grow();

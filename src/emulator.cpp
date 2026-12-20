@@ -209,6 +209,16 @@ static void ApplyTitleDefaults() {
 #endif
 		Log::WriteToConsoleAndLog("Title defaults: mismatched indirect image entries bound as null for " + title_id + "\n");
 	}
+	// Uncharted: Legacy of Thieves Collection (PPSA05389) ran out of video memory with 3.3 GB of it
+	// free inside half-empty 256 MiB blocks (ull_32, 2026-12-21).
+	if (title_id == "PPSA05389" && std::getenv("KYTY_VMA_BLOCK_MB") == nullptr) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		_putenv_s("KYTY_VMA_BLOCK_MB", "64");
+#else
+		setenv("KYTY_VMA_BLOCK_MB", "64", 0);
+#endif
+		Log::WriteToConsoleAndLog("Title defaults: 64 MiB video memory blocks for " + title_id + "\n");
+	}
 	// Uncharted: Legacy of Thieves Collection (PPSA05389) froze underwater: its HUD jobs waited for
 	// the one worker that was spinning on a lock held until they finish (ull_21, 2026-12-19).
 	if (title_id == "PPSA05389" && std::getenv("KYTY_UNPIN_FLASH_JOBS") == nullptr) {

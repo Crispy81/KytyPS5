@@ -1012,7 +1012,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		spec_guard->BeginWork();
 	}
 	KYTY_HOST_SCOPE("dispatch");
-	m_context.GetCommandScheduler().PopPendingOperations();
+	m_context.GetCommandScheduler().BeginGuestWork();
 	auto& sh_ctx = buffer.GetShaders();
 
 	if (thread_group_x == 0 || thread_group_y == 0 || thread_group_z == 0) {
@@ -1268,7 +1268,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	}
 	EXIT_IF(args_addr == 0 || (args_addr & 3u) != 0 ||
 	        (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0);
-	m_context.GetCommandScheduler().PopPendingOperations();
+	m_context.GetCommandScheduler().BeginGuestWork();
 	Common::LockGuard lock(m_context.GetMutex());
 	vk::DispatchIndirectCommand args {};
 	// KYTY_INDIRECT_SKIP=0: never skip an indirect dispatch from the CPU copy of its arguments.

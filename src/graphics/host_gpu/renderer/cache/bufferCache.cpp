@@ -375,8 +375,9 @@ void BufferCache::ChangeRegister(BufferId id) {
 	}
 }
 
-void BufferCache::TouchBuffer(const Buffer& buffer) {
+void BufferCache::TouchBuffer(Buffer& buffer) {
 	m_lru_cache.Touch(buffer.lru_id, m_gc_tick);
+	buffer.guest_work = m_scheduler.GuestWork();
 }
 
 void BufferCache::DeleteBuffer(BufferId id) {
@@ -1556,7 +1557,9 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 		new_buffer.IncreaseStreamScore(overlap.StreamScore() + 1);
 	}
 	new_buffer.bda_pinned = new_buffer.bda_pinned || overlap.bda_pinned;
-	if (!new_buffer.IsZeroCopy() || !overlap.IsZeroCopy()) {
+	if (!overlap.Handle()) {
+		// MakeRoomForJoin took its bytes back to guest memory, which the new buffer uploads.
+	} else if (!new_buffer.IsZeroCopy() || !overlap.IsZeroCopy()) {
 		new_buffer.CopyFrom(m_scheduler.Current(), overlap, 0,
 		                    overlap.CpuAddress() - new_buffer.CpuAddress(), overlap.Size());
 	} else {
@@ -1572,6 +1575,59 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 		}
 	}
 	DeleteBuffer(overlap_id);
+}
+
+void BufferCache::MakeRoomForJoin(const OverlapResult& overlap) {
+	static constexpr uint64_t MinSize = 256 * MiB;
+	// Parts small enough for the download ring.
+	static constexpr uint64_t DownloadPart = 16 * MiB;
+
+	const auto size = overlap.end - overlap.begin;
+	if (size < MinSize || overlap.first == overlap.last || CommandScheduler::InDeferredOperation() ||
+	    GuestBufferFits(m_graphics, size)) {
+		return;
+	}
+	uint64_t old_size = 0;
+	bool     in_use   = false;
+	for (auto it = overlap.first; it != overlap.last; ++it) {
+		const auto& buffer = m_slot_buffers[it->second];
+		if (buffer.IsZeroCopy()) {
+			return;
+		}
+		in_use |= buffer.guest_work == m_scheduler.GuestWork();
+		old_size += buffer.Size();
+	}
+	static std::atomic<uint32_t> logged {0};
+	if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+		LOGF("Buffer join: 0x%016" PRIx64 " size=0x%" PRIx64 " does not fit beside the old 0x%" PRIx64
+		     " bytes, %s\n",
+		     overlap.begin, size, old_size,
+		     in_use ? "which are in use" : "which go back to guest memory first");
+		m_graphics.LogMemoryBudget();
+	}
+	if (in_use) {
+		return;
+	}
+	for (auto it = overlap.first; it != overlap.last; ++it) {
+		auto&      buffer = m_slot_buffers[it->second];
+		const auto end    = buffer.CpuAddress() + buffer.Size();
+		for (auto part = buffer.CpuAddress(); part < end; part += DownloadPart) {
+			const auto bytes = std::min(DownloadPart, end - part);
+			if (m_memory_tracker.IsRegionGpuModified(part, bytes)) {
+				(void)DownloadBufferMemory<true>(buffer, part, bytes);
+			}
+		}
+	}
+	const auto tick = m_scheduler.CurrentTick();
+	m_scheduler.Wait(tick);
+	m_scheduler.WaitPriorityOperations(tick);
+	for (auto it = overlap.first; it != overlap.last; ++it) {
+		auto& buffer = m_slot_buffers[it->second];
+		m_memory_tracker.UnmarkRegionAsGpuModified(buffer.CpuAddress(), buffer.Size());
+		m_memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddress(), buffer.Size());
+		std::unique_lock lifetime(m_readback_lifetime_mutex);
+		buffer.ReleaseMemory();
+	}
 }
 
 BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
@@ -1597,6 +1653,9 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 			zero_copy_alias = LibKernel::Memory::ContiguousBackingAlias(overlap.begin,
 			                                                            overlap.end - overlap.begin);
 		}
+	}
+	if (zero_copy_alias == 0) {
+		MakeRoomForJoin(overlap);
 	}
 	const auto create_start = std::chrono::steady_clock::now();
 	const auto id = m_slot_buffers.insert(
@@ -2496,7 +2555,41 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 			}
 		});
 	});
-	UploadCopies(uploads, copies, total_size);
+	if (total_size <= m_staging_buffer.Size()) {
+		UploadCopies(uploads, copies, total_size);
+		return;
+	}
+	// More than the staging ring holds: in parts, instead of one temporary copy of all of it.
+	constexpr uint64_t          PartSize = 128 * MiB;
+	std::vector<vk::BufferCopy> part_copies;
+	std::vector<BufferUpload>   part_uploads;
+	uint64_t                    part_size = 0;
+	const auto                  flush     = [&] {
+		UploadCopies(part_uploads, part_copies, part_size);
+		part_copies.clear();
+		part_uploads.clear();
+		part_size = 0;
+	};
+	size_t next = 0;
+	for (const auto& upload: uploads) {
+		for (; next < upload.end; ++next) {
+			const auto& copy = copies[next];
+			for (uint64_t done = 0; done < copy.size;) {
+				const auto bytes = std::min<uint64_t>(copy.size - done, PartSize - part_size);
+				if (part_uploads.empty() || part_uploads.back().buffer != upload.buffer) {
+					part_uploads.push_back({upload.buffer, 0});
+				}
+				part_copies.emplace_back(part_size, copy.dstOffset + done, bytes);
+				part_uploads.back().end = part_copies.size();
+				part_size += bytes;
+				done += bytes;
+				if (part_size == PartSize) {
+					flush();
+				}
+			}
+		}
+	}
+	flush();
 }
 
 namespace {
