@@ -16,6 +16,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <cstddef>
 #include <filesystem>
 #include <atomic>
@@ -220,7 +221,9 @@ private:
 		ShaderRecompiler::IR::ResourcePlan           resource_plan;
 		ShaderRecompiler::IR::ResourceSnapshot       resources;
 		ShaderRecompiler::IR::ResourceSpecialization specialization;
-		std::vector<ShaderModule>                    modules;
+		// A draw points at its modules while later stages are looked up, which adds modules workers
+		// finished; a deque never moves them (a vector left a dangling pixel module, ull_30).
+		std::deque<ShaderModule>                     modules;
 		bool                                         skip_dispatch = false;
 		// The last resource materialization failed: the work is skipped, not compiled.
 		bool                                         materialize_failed = false;
