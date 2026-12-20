@@ -795,6 +795,14 @@ TextureBinding RenderExecutor::ResolveTextureUncached(
 		}
 		return {.layout = vk::ImageLayout::eGeneral};
 	}
+	// A stray T# can have a valid layout and an absurd size (Uncharted: Legacy of Thieves: 1280x720
+	// with 8065 layers, about 40 GB), and creating its image stops the emulator. A texture this big
+	// whose memory the game never mapped in full is not a real one.
+	constexpr uint64_t MaxUnmappedTextureSize = uint64_t {256} << 20u;
+	if (desc.info.data.size > MaxUnmappedTextureSize &&
+	    !m_context.IsMapped(address, desc.info.data.size)) {
+		return unsupported("larger than its mapped memory");
+	}
 	if (storage) {
 		ValidateStorageTexture(resource, descriptor, desc.info.data.size);
 	}
