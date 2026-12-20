@@ -1047,6 +1047,10 @@ static bool CanCopyAspectToColor(vk::Format depth, vk::Format color) {
 }
 
 void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
+	if (m_slot_images[source_id].backing.image == nullptr) {
+		CopyImageMip(destination_id, source_id, 0, 0);
+		return;
+	}
 	RefreshCopySource(source_id);
 	auto& destination = m_slot_images[destination_id];
 	auto& source      = m_slot_images[source_id];
@@ -1093,6 +1097,65 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 
 void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint32_t mip,
                                 uint32_t layer) {
+	if (m_slot_images[source_id].backing.image == nullptr) {
+		// A stencil association has no image of its own: its texels are the stencil aspect of the
+		// depth image that owns it (Uncharted PPSA05389 recycles such an address for a texture).
+		// Only contents the GPU wrote need a copy, the destination already holds guest memory.
+		if (m_slot_images[destination_id].IsBufferModified()) {
+			RefreshImage(destination_id);
+		}
+		auto& destination = m_slot_images[destination_id];
+		auto& plane       = m_slot_images[source_id];
+		bool  copied      = false;
+		if (plane.SafeToDownload() && IsRawStencilPlane(plane) &&
+		    destination.backing.image != nullptr && destination.backing.samples == 1 &&
+		    destination.backing.image_type == vk::ImageType::e2D && !destination.info.IsDepth() &&
+		    vk::blockSize(destination.backing.format) == 1) {
+			const auto linear = m_tiler.GetScratchBuffer(plane.info.LinearSize());
+			auto       reads  = plane.info.BufferCopies(linear.offset);
+			std::vector<vk::BufferImageCopy> writes;
+			for (auto& read: reads) {
+				auto write                        = read;
+				write.imageSubresource.aspectMask = vk::ImageAspectFlagBits::eColor;
+				write.imageSubresource.mipLevel += mip;
+				write.imageSubresource.baseArrayLayer += layer;
+				read.imageSubresource.aspectMask = vk::ImageAspectFlagBits::eStencil;
+				read.imageSubresource.baseArrayLayer += plane.stencil_subresources.base_layer;
+				const auto level = write.imageSubresource.mipLevel;
+				if (level >= destination.backing.mip_levels ||
+				    write.imageSubresource.baseArrayLayer + write.imageSubresource.layerCount >
+				        destination.backing.layers) {
+					continue;
+				}
+				write.imageExtent.width =
+				    std::min(write.imageExtent.width,
+				             std::max(destination.backing.extent.width >> level, 1u));
+				write.imageExtent.height =
+				    std::min(write.imageExtent.height,
+				             std::max(destination.backing.extent.height >> level, 1u));
+				writes.push_back(write);
+			}
+			if (!writes.empty()) {
+				m_slot_images[plane.depth_id].Download(reads, linear.buffer, linear.offset,
+				                                       linear.size);
+				destination.Upload(writes, linear.buffer, linear.offset, linear.size);
+				destination.RefreshComplete();
+				destination.MarkGpuModified();
+				copied = true;
+			}
+		}
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 16u) {
+			LOGF("TextureCache: image at 0x%010" PRIx64 " %ux%u %s replaces the stencil plane at "
+			     "0x%010" PRIx64 " %ux%u gpu=%d copied=%d\n",
+			     destination.info.data.address, destination.info.extent.width,
+			     destination.info.extent.height,
+			     vk::to_string(destination.info.pixel_format).c_str(), plane.info.data.address,
+			     plane.info.extent.width, plane.info.extent.height, plane.IsGpuModified() ? 1 : 0,
+			     copied ? 1 : 0);
+		}
+		return;
+	}
 	RefreshCopySource(source_id);
 	if (m_slot_images[destination_id].IsBufferModified()) {
 		RefreshImage(destination_id);
@@ -1455,7 +1518,9 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 }
 
 ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
-	RefreshCopySource(source_id);
+	if (m_slot_images[source_id].backing.image != nullptr) {
+		RefreshCopySource(source_id);
+	}
 	const auto expanded_id = InsertImage(info);
 	auto&      source      = m_slot_images[source_id];
 	if (source.info.IsBlock() != info.IsBlock()) {
