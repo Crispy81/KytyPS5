@@ -490,7 +490,19 @@ bool Apply(const std::filesystem::path& plan_path, Program* main_program,
            const std::vector<Program*>& programs) {
 	Plan        plan;
 	std::string error;
-	if (!LoadPlan(plan_path, &plan, &error) || !ValidateGame(plan, main_program, &error)) {
+	if (!LoadPlan(plan_path, &plan, &error)) {
+		::printf("Game cheat error: %s\n", error.c_str());
+		return false;
+	}
+	// One package can hold several games (Uncharted 4 and Lost Legacy): a cheat file written
+	// for another executable of the package is left out instead of stopping the game.
+	if (main_program != nullptr &&
+	    !Common::EqualNoCase(main_program->file_name.filename().string(), plan.process)) {
+		::printf("Game cheat: skipped, the cheat file is for %s, not %s\n", plan.process.c_str(),
+		         main_program->file_name.filename().string().c_str());
+		return true;
+	}
+	if (!ValidateGame(plan, main_program, &error)) {
 		::printf("Game cheat error: %s\n", error.c_str());
 		return false;
 	}
