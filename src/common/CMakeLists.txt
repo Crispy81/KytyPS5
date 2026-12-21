@@ -43,6 +43,10 @@ target_link_libraries(common
 		ZArchive::zarchive
 		nlohmann_json::nlohmann_json
 )
+if(KYTY_PKG_ENABLED)
+	target_link_libraries(common PRIVATE kyty_kraken_lib)
+	target_compile_definitions(common PUBLIC KYTY_ENABLE_PKG=1)
+endif()
 if(APPLE)
 	# hostStats.cpp reads GPU utilization from the IOAccelerator registry entries.
 	target_link_libraries(common PRIVATE "-framework CoreFoundation" "-framework IOKit")

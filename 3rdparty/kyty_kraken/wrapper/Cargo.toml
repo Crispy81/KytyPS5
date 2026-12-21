@@ -1,0 +1,16 @@
+[package]
+name = "kyty_kraken"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["staticlib"]
+name = "kyty_kraken"
+
+[dependencies]
+oozextract = { path = "../oozextract", default-features = false, features = ["verbose_errors"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"
