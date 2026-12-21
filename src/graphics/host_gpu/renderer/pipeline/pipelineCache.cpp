@@ -740,16 +740,92 @@ bool SrtMemoEnabled() {
 // the table walk reads. Indirect descriptor tables (image heaps, selector keys, material tables)
 // read more memory after the walk, and their image heap has state of its own: those always
 // materialize in full.
-bool SrtMemoEligible(const ShaderRecompiler::IR::ResourcePlan& plan) {
-	if (!plan.resource_tracking_complete || !plan.srt_plan_complete ||
-	    plan.capture_specialization_reads || !plan.source_reads.empty() ||
-	    !plan.selector_keys.empty()) {
-		return false;
-	}
-	return std::ranges::none_of(plan.descriptor_sources, [](const auto& source) {
+int8_t SrtMemoEligible(const ShaderRecompiler::IR::ResourcePlan& plan) {
+	if (!plan.resource_tracking_complete) return 1;
+	if (!plan.srt_plan_complete) return 2;
+	if (plan.capture_specialization_reads) return 3;
+	if (!plan.source_reads.empty()) return 4;
+	if (!plan.selector_keys.empty()) return 5;
+	const bool indirect = std::ranges::any_of(plan.descriptor_sources, [](const auto& source) {
 		return source.indirect_descriptor.has_value();
 	});
+	return indirect ? 6 : 0;
 }
+
+// Why a memo lookup did not reuse the last result, logged every 5 s (KYTY_SRT_MEMO=1).
+enum MemoOutcome : uint32_t {
+	MemoHit, MemoCalls, MemoIndirectArgs, MemoNotTracked, MemoPlanIncomplete, MemoCaptureReads,
+	MemoSourceReads, MemoSelectorKeys, MemoIndirectTable, MemoFirst, MemoBase, MemoUserData,
+	MemoWorkgroups, MemoWalkFailed, MemoWalkDiffers, MemoOutcomeCount
+};
+constexpr const char* kMemoOutcomeNames[MemoOutcomeCount] = {
+	"hit", "calls", "indirect-args", "not-tracked", "plan-incomplete", "capture-reads",
+	"source-reads", "selector-keys", "indirect-table", "first", "shader-base", "user-data",
+	"workgroups", "walk-failed", "walk-differs"};
+constexpr size_t kMemoWords = 128;
+
+struct MemoStats {
+	std::atomic<uint64_t> outcomes[MemoOutcomeCount] {};
+	std::atomic<uint64_t> first_word[kMemoWords] {};  // First user-data word that changed.
+	std::atomic<uint64_t> changed_words[kMemoWords] {}; // How many words changed (capped).
+	std::atomic<uint64_t> since_check {};
+	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+	std::mutex mutex;
+
+	void Note(MemoOutcome outcome) {
+		outcomes[outcome].fetch_add(1, std::memory_order_relaxed);
+		if ((since_check.fetch_add(1, std::memory_order_relaxed) & 1023u) == 0u) Report();
+	}
+	void NoteUserData(std::span<const uint32_t> now, std::span<const uint32_t> before) {
+		size_t first = kMemoWords - 1, changed = 0;
+		for (size_t i = 0; i < std::min(now.size(), before.size()); i++) {
+			if (now[i] != before[i]) {
+				if (changed++ == 0) first = std::min(i, kMemoWords - 1);
+			}
+		}
+		if (now.size() != before.size()) changed++;
+		first_word[first].fetch_add(1, std::memory_order_relaxed);
+		changed_words[std::min(changed, kMemoWords - 1)].fetch_add(1, std::memory_order_relaxed);
+	}
+	void Report() {
+		std::unique_lock lock(mutex, std::try_to_lock);
+		if (!lock.owns_lock()) return;
+		const auto now     = std::chrono::steady_clock::now();
+		const auto seconds = std::chrono::duration<double>(now - last).count();
+		if (seconds < 5.0) return;
+		last = now;
+		uint64_t total = 0, counts[MemoOutcomeCount];
+		for (size_t i = 0; i < MemoOutcomeCount; i++) {
+			counts[i] = outcomes[i].exchange(0, std::memory_order_relaxed);
+			total += counts[i];
+		}
+		std::string text;
+		for (size_t i = 0; i < MemoOutcomeCount; i++) {
+			if (counts[i] != 0) {
+				text += fmt::format(" {}={:.0f}/s({:.1f}%)", kMemoOutcomeNames[i],
+				                    static_cast<double>(counts[i]) / seconds,
+				                    100.0 * static_cast<double>(counts[i]) / static_cast<double>(total));
+			}
+		}
+		const auto top = [&](std::atomic<uint64_t>* array, const char* name) {
+			std::vector<std::pair<uint64_t, size_t>> items;
+			for (size_t i = 0; i < kMemoWords; i++) {
+				if (const auto n = array[i].exchange(0, std::memory_order_relaxed); n != 0) items.emplace_back(n, i);
+			}
+			std::ranges::sort(items, std::greater<>());
+			std::string out = fmt::format(" {}:", name);
+			for (size_t i = 0; i < items.size() && i < 8u; i++) {
+				out += fmt::format(" [{}]={:.0f}/s", items[i].second,
+				                   static_cast<double>(items[i].first) / seconds);
+			}
+			return out;
+		};
+		LOGF("SrtMemo: %.0f lookups/s%s\n", static_cast<double>(total) / seconds, text.c_str());
+		LOGF("SrtMemo: user-data misses%s%s\n", top(first_word, "first changed word").c_str(),
+		     top(changed_words, "words changed").c_str());
+	}
+};
+MemoStats g_memo_stats;
 } // namespace
 
 template <bool HasCalls>
@@ -758,22 +834,44 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 	{
 		KYTY_HOST_SCOPE("prog.materialize");
 		bool memo = false;
-		if constexpr (!HasCalls) {
-			if (SrtMemoEnabled() && runtime.indirect_args_address == 0u) {
-				if (memo_eligible < 0) {
-					memo_eligible = SrtMemoEligible(resource_plan) ? 1 : 0;
-				}
-				memo = memo_eligible == 1;
-			}
-		}
 		bool reuse = false;
-		if (memo && memo_valid && runtime.shader_base == memo_base &&
-		    std::ranges::equal(runtime.user_data, memo_user_data) &&
-		    std::ranges::equal(runtime.workgroup_counts, memo_workgroups)) {
-			KYTY_HOST_SCOPE("prog.memo-walk");
-			// The walk's addresses follow from what it read, so equal words mean an equal walk.
-			reuse = ShaderRecompiler::IR::WalkSrt(resource_plan, runtime, memo_flat, nullptr) &&
-			        memo_flat == resources.flattened_srt;
+		if (SrtMemoEnabled()) {
+			MemoOutcome outcome = MemoHit;
+			if constexpr (HasCalls) {
+				outcome = MemoCalls;
+			} else {
+				if (memo_eligible < 0) {
+					memo_eligible = SrtMemoEligible(resource_plan);
+				}
+				if (runtime.indirect_args_address != 0u) {
+					outcome = MemoIndirectArgs;
+				} else if (memo_eligible > 0) {
+					outcome = static_cast<MemoOutcome>(MemoNotTracked + memo_eligible - 1);
+				} else {
+					memo = true;
+					if (!memo_valid) {
+						outcome = MemoFirst;
+					} else if (runtime.shader_base != memo_base) {
+						outcome = MemoBase;
+					} else if (!std::ranges::equal(runtime.user_data, memo_user_data)) {
+						outcome = MemoUserData;
+						g_memo_stats.NoteUserData(runtime.user_data, memo_user_data);
+					} else if (!std::ranges::equal(runtime.workgroup_counts, memo_workgroups)) {
+						outcome = MemoWorkgroups;
+					} else {
+						KYTY_HOST_SCOPE("prog.memo-walk");
+						// The walk's addresses follow from what it read, so equal words mean an equal walk.
+						if (!ShaderRecompiler::IR::WalkSrt(resource_plan, runtime, memo_flat, nullptr)) {
+							outcome = MemoWalkFailed;
+						} else if (memo_flat != resources.flattened_srt) {
+							outcome = MemoWalkDiffers;
+						} else {
+							reuse = true;
+						}
+					}
+				}
+			}
+			g_memo_stats.Note(outcome);
 		}
 		if (reuse) {
 			KYTY_HOST_SCOPE("prog.memo-hit");

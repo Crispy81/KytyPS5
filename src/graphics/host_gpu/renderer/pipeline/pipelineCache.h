@@ -229,7 +229,7 @@ private:
 		bool                                         materialize_failed = false;
 		// KYTY_SRT_MEMO: inputs of the last successful materialization. When the user data, shader
 		// base and the words the table walk reads are unchanged, its result is reused.
-		int8_t                                       memo_eligible = -1; // -1 unknown, 0 no, 1 yes
+		int8_t                                       memo_eligible = -1; // -1 unknown, 0 yes, >0 why not
 		bool                                         memo_valid    = false;
 		uint64_t                                     memo_base     = 0;
 		std::vector<uint32_t>                        memo_user_data;
