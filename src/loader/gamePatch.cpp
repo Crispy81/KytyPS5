@@ -51,6 +51,7 @@ struct Write {
 // outside it fill code caves, which stay in place while the cheat is off.
 struct Mod {
 	std::string        name;
+	std::string        process; // The executable it is for; the file's own by default.
 	bool               enabled = false;
 	bool               usable  = true; // False when its bytes no longer match the game.
 	std::vector<Write> writes;
@@ -115,6 +116,7 @@ bool LoadPlan(const std::filesystem::path& path, Plan* plan, std::string* error)
 			Mod mod;
 			mod.name    = entry["name"].get<std::string>();
 			mod.enabled = entry.value("enabled", true);
+			mod.process = entry.value("process", plan->process);
 			for (const auto& memory: entry["memory"]) {
 				Write write;
 				write.source_address =
@@ -131,6 +133,23 @@ bool LoadPlan(const std::filesystem::path& path, Plan* plan, std::string* error)
 	} catch (const std::exception& e) {
 		return Fail(error, std::string("invalid cheat file: ") + e.what());
 	}
+	return true;
+}
+
+bool IsForProcess(const Mod& mod, const std::string& process) {
+	return Common::EqualNoCase(mod.process, process);
+}
+
+// One package can hold several games (Uncharted 4 and Lost Legacy), each its own executable: a
+// cheat names its executable with "process", and only those for the loaded one are kept.
+// False when the file has nothing for it.
+bool KeepProcess(Plan* plan, const std::string& process) {
+	const bool file_matches = Common::EqualNoCase(plan->process, process);
+	std::erase_if(plan->mods, [&](const Mod& mod) { return !IsForProcess(mod, process); });
+	if (!file_matches && plan->mods.empty()) {
+		return false;
+	}
+	plan->process = process;
 	return true;
 }
 
@@ -390,6 +409,7 @@ void ReloadUnlocked() {
 		::printf("Game cheat reload error: %s\n", error.c_str());
 		return;
 	}
+	(void)KeepProcess(&plan, g_program->file_name.filename().string());
 	auto&       active  = *g_active_plan;
 	const auto& program = *g_program;
 	std::vector<Mod> mods;
@@ -494,10 +514,10 @@ bool Apply(const std::filesystem::path& plan_path, Program* main_program,
 		::printf("Game cheat error: %s\n", error.c_str());
 		return false;
 	}
-	// One package can hold several games (Uncharted 4 and Lost Legacy): a cheat file written
-	// for another executable of the package is left out instead of stopping the game.
+	// A cheat file written for another executable of the package is left out instead of
+	// stopping the game.
 	if (main_program != nullptr &&
-	    !Common::EqualNoCase(main_program->file_name.filename().string(), plan.process)) {
+	    !KeepProcess(&plan, main_program->file_name.filename().string())) {
 		::printf("Game cheat: skipped, the cheat file is for %s, not %s\n", plan.process.c_str(),
 		         main_program->file_name.filename().string().c_str());
 		return true;
