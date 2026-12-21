@@ -35,6 +35,7 @@
 #include <cstring>
 #include <memory>
 #include <fmt/format.h>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <span>
@@ -631,8 +632,109 @@ void TextureCache::NoteImageOrigin(const char* kind, const uint32_t* words,
 	std::copy_n(words, t_image_origin.count, t_image_origin.words.begin());
 }
 
-ImageId TextureCache::InsertImage(const ImageInfo& info) {
+namespace {
+// KYTY_PERF_LOG=1: every 5 s, log the kinds of image created again soon after one like it was
+// freed at the same address, and why it was freed (speed project: 120-240 images/s are created
+// in steady gameplay in Survivor, Requiem and TLOU Part I).
+class ImageChurn final {
+public:
+	static bool Enabled() {
+		static const bool on = [] {
+			const char* text = std::getenv("KYTY_PERF_LOG");
+			return text != nullptr && *text != '\0' && *text != '0';
+		}();
+		return on;
+	}
+
+	void NoteFree(const ImageInfo& info, const char* why, uint64_t frame) {
+		std::scoped_lock lock(m_mutex);
+		m_freed[m_next++ % m_freed.size()] = {info.data.address, info.pixel_format,
+		                                      info.extent.width, info.extent.height,
+		                                      info.resources.layers, why, frame};
+		m_frees[why]++;
+	}
+
+	void NoteCreate(const ImageInfo& info, const char* path, uint64_t frame) {
+		std::scoped_lock lock(m_mutex);
+		const char* why     = "first";
+		uint64_t    age     = 0;
+		bool        same    = false;
+		for (auto& freed: m_freed) {
+			if (freed.why != nullptr && freed.address == info.data.address) {
+				same = freed.format == info.pixel_format && freed.width == info.extent.width &&
+				       freed.height == info.extent.height && freed.layers == info.resources.layers;
+				why  = freed.why;
+				age  = frame - freed.frame;
+				freed.why = nullptr;
+				break;
+			}
+		}
+		const auto key = fmt::format("{:<11} after {:<15} {:<4} {} {}x{}x{} age<={}", path, why,
+		                             same ? "same" : "diff", vk::to_string(info.pixel_format),
+		                             info.extent.width, info.extent.height, info.resources.layers,
+		                             age <= 1 ? 1 : age <= 10 ? 10 : 1000);
+		m_created[key]++;
+		m_total++;
+		Report();
+	}
+
+private:
+	struct Freed {
+		uint64_t    address = 0;
+		vk::Format  format  = vk::Format::eUndefined;
+		uint32_t    width = 0, height = 0, layers = 0;
+		const char* why   = nullptr;
+		uint64_t    frame = 0;
+	};
+
+	void Report() {
+		const auto now = std::chrono::steady_clock::now();
+		if (now - m_last < std::chrono::seconds(5)) {
+			return;
+		}
+		const double seconds = std::chrono::duration<double>(now - m_last).count();
+		m_last               = now;
+		std::vector<std::pair<uint64_t, std::string>> top;
+		top.reserve(m_created.size());
+		for (const auto& [key, count]: m_created) {
+			top.emplace_back(count, key);
+		}
+		std::sort(top.begin(), top.end(), std::greater<>());
+		LOGF("ImageChurn: %.0f images/s created\n", static_cast<double>(m_total) / seconds);
+		for (size_t i = 0; i < top.size() && i < 10; i++) {
+			LOGF("ImageChurn:   %6.1f/s %s\n", static_cast<double>(top[i].first) / seconds,
+			     top[i].second.c_str());
+		}
+		std::string frees;
+		for (const auto& [why, count]: m_frees) {
+			frees += fmt::format(" {}={:.1f}", why, static_cast<double>(count) / seconds);
+		}
+		LOGF("ImageChurn:   freed/s:%s\n", frees.c_str());
+		m_created.clear();
+		m_frees.clear();
+		m_total = 0;
+	}
+
+	std::mutex                                m_mutex;
+	std::array<Freed, 512>                    m_freed {};
+	size_t                                    m_next = 0;
+	std::map<std::string, uint64_t>           m_created;
+	std::map<std::string, uint64_t>           m_frees;
+	uint64_t                                  m_total = 0;
+	std::chrono::steady_clock::time_point     m_last = std::chrono::steady_clock::now();
+};
+
+ImageChurn& Churn() {
+	static ImageChurn churn;
+	return churn;
+}
+} // namespace
+
+ImageId TextureCache::InsertImage(const ImageInfo& info, const char* path) {
 	KYTY_HOST_SCOPE("tex.create-image");
+	if (ImageChurn::Enabled()) {
+		Churn().NoteCreate(info, path, m_gc_tick);
+	}
 	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info);
 	RegisterImage(id);
 	if (auto& backing = m_slot_images[id].backing; std::exchange(backing.recycled, false)) {
@@ -755,7 +857,7 @@ void TextureCache::DeleteImage(ImageId id) {
 	} else {
 		// Detach first: deleting each association also unlinks it from its depth owner.
 		for (const auto association: std::exchange(image.stencil_ids, {})) {
-			FreeImage(association);
+			FreeImage(association, "association");
 		}
 	}
 	m_download_images.erase(id);
@@ -781,7 +883,10 @@ void TextureCache::EraseReplacedImage(ImageId id) {
 	m_slot_images.erase(id);
 }
 
-void TextureCache::FreeImage(ImageId id) {
+void TextureCache::FreeImage(ImageId id, const char* why) {
+	if (ImageChurn::Enabled()) {
+		Churn().NoteFree(m_slot_images[id].info, why, m_gc_tick);
+	}
 	if (TextureTrace::Active()) {
 		TextureTrace::Log("free", "", m_gc_tick, id, m_slot_images[id]);
 	}
@@ -1257,7 +1362,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		info.metadata     = cached.info.metadata;
 	}
 	info.htile_initial_clear  = false;
-	const auto replacement_id = InsertImage(info);
+	const auto replacement_id = InsertImage(info, "replacement");
 	auto&      replacement    = m_slot_images[replacement_id];
 	replacement.usage         = cached.usage;
 	if (cached.binding.is_bound || cached.binding.is_target) {
@@ -1311,7 +1416,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 			}
 		}
 	}
-	FreeImage(cached_id);
+	FreeImage(cached_id, "depth-overlap");
 	return replacement_id;
 }
 
@@ -1358,7 +1463,7 @@ void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id) {
 		}
 	}
 	cached.binding.needs_rebind |= cached.binding.is_bound || cached.binding.is_target;
-	cache.FreeImage(cached_id);
+	cache.FreeImage(cached_id, "bc-alias");
 }
 
 } // namespace BcAlias
@@ -1407,7 +1512,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		                                 requested.mip_layout.begin() + shared_levels,
 		                                 cached.info.mip_layout.begin()))) {
 			if (safe_to_delete) {
-				FreeImage(cached_id);
+				FreeImage(cached_id, "overlap-mips");
 			}
 			return {merged_id};
 		}
@@ -1491,7 +1596,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 			     static_cast<uint32_t>(cached.info.tile_mode));
 		}
 		if (safe_to_delete) {
-			FreeImage(cached_id);
+			FreeImage(cached_id, "overlap-layout");
 		}
 		return {merged_id};
 	}
@@ -1508,11 +1613,11 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		m_slot_images[merged_id].binding.is_target |= cached.binding.is_target;
 		CopyImageMip(merged_id, cached_id, static_cast<uint32_t>(view.mip),
 		             static_cast<uint32_t>(view.layer));
-		FreeImage(cached_id);
+		FreeImage(cached_id, "overlap-merge");
 		return {merged_id};
 	}
 	if (requested.data.address >= cached.info.data.address && safe_to_delete) {
-		FreeImage(cached_id);
+		FreeImage(cached_id, "overlap-replace");
 	}
 	return {merged_id};
 }
@@ -1521,7 +1626,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 	if (m_slot_images[source_id].backing.image != nullptr) {
 		RefreshCopySource(source_id);
 	}
-	const auto expanded_id = InsertImage(info);
+	const auto expanded_id = InsertImage(info, "expand");
 	auto&      source      = m_slot_images[source_id];
 	if (source.info.IsBlock() != info.IsBlock()) {
 		// Block-compressed images trade contents with their integer storage stand-ins here.
@@ -1549,7 +1654,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 	} else {
 		CopyImage(expanded_id, source_id);
 	}
-	FreeImage(source_id);
+	FreeImage(source_id, "expand");
 	return expanded_id;
 }
 
@@ -2110,7 +2215,7 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 		ImageInfo info {};
 		info.data   = stencil;
 		info.extent = depth.info.extent;
-		association = InsertImage(info);
+		association = InsertImage(info, "stencil");
 	}
 	auto& record = m_slot_images[association];
 	TouchImage(record);
@@ -2308,7 +2413,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			if (needs_color || (exact_format && resolved.info.pixel_format != desc.info.pixel_format)) {
 				result = {};
 			} else if (resolved.info.resources < desc.info.resources) {
-				FreeImage(result);
+				FreeImage(result, "too-small");
 				result = {};
 			} else if (view_mip < 0 && !resolved.info.IsVolume() && !desc.info.IsVolume() &&
 			           desc.view_info.base_layer + desc.view_info.layer_count >
@@ -2335,7 +2440,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		}
 		if (!result) {
 			how            = "new";
-			result         = InsertImage(desc.info);
+			result         = InsertImage(desc.info, "new");
 			auto& inserted = m_slot_images[result];
 			if (m_buffer_cache.HasGpuDirtyBytes(inserted.info.data.address,
 			                                    inserted.info.data.size)) {
@@ -3118,7 +3223,7 @@ void TextureCache::FinishEvictions() {
 				// A guest write faults and waits for m_lock, so it lands after these bytes.
 				LibKernel::Memory::WriteBacking(eviction.range.address, eviction.data.data(),
 				                                eviction.range.size);
-				FreeImage(id);
+				FreeImage(id, "evict");
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
 			} else {
 				// The collector frees it without a write-back.
@@ -3639,7 +3744,7 @@ bool TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 				     owner->info.extent.height);
 			}
 		}
-		FreeImage(id);
+		FreeImage(id, "unmap");
 	}
 	return written_back;
 }
@@ -3827,7 +3932,7 @@ void TextureCache::RunGarbageCollector() {
 				if (superseded(*owner)) {
 					// Its guest memory now belongs to the newer images: nothing to write back.
 					--deletions;
-					FreeImage(id);
+					FreeImage(id, "gc-superseded");
 					Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
 					++m_superseded_frees;
 					continue;
@@ -3855,7 +3960,7 @@ void TextureCache::RunGarbageCollector() {
 						--deletions;
 					} else {
 						--deletions;
-						FreeImage(id);
+						FreeImage(id, "gc");
 						Common::DebugCounters::Add(
 						    Common::DebugCounters::Counter::TextureEvictions);
 					}
@@ -3867,7 +3972,7 @@ void TextureCache::RunGarbageCollector() {
 				continue;
 			}
 			--deletions;
-			FreeImage(id);
+			FreeImage(id, "gc-pressure");
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
 			if (m_total_used_memory < m_critical_gc_memory && aggressive) {
 				deletions >>= 2;

@@ -366,7 +366,7 @@ void PerfLog() {
 		const char* text = std::getenv("KYTY_PERF_LOG");
 		const bool  on   = text != nullptr && *text != '\0' && *text != '0';
 		if (on) {
-			Common::DebugCounters::SetEnabled(true);
+			Common::DebugCounters::SetPerfLogEnabled(true);
 		}
 		return on;
 	}();
