@@ -227,6 +227,14 @@ private:
 		bool                                         skip_dispatch = false;
 		// The last resource materialization failed: the work is skipped, not compiled.
 		bool                                         materialize_failed = false;
+		// KYTY_SRT_MEMO: inputs of the last successful materialization. When the user data, shader
+		// base and the words the table walk reads are unchanged, its result is reused.
+		int8_t                                       memo_eligible = -1; // -1 unknown, 0 no, 1 yes
+		bool                                         memo_valid    = false;
+		uint64_t                                     memo_base     = 0;
+		std::vector<uint32_t>                        memo_user_data;
+		std::vector<uint32_t>                        memo_workgroups;
+		std::vector<uint32_t>                        memo_flat; // Scratch for the checking walk.
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
 		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime);
@@ -280,6 +288,8 @@ private:
 	template <typename InputInfo>
 	const ShaderModule* GetProgram(const ShaderParams& params, InputInfo& input_info,
 	                               ShaderRecompiler::IR::PushData::Window& push_data);
+	// KYTY_PERF_LOG: when a shader gets another version, log how it differs from the closest one.
+	void          ReportShaderVersion(const ProgramKey& key, const ShaderModule& module) const;
 	ShaderModule& CompileModule(Program& program, const ProgramKey& key,
 	                            ShaderRecompiler::CompileOptions       options,
 	                            ShaderRecompiler::TranslateResult      translated,

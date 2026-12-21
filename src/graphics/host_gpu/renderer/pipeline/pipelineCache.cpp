@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
+#include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "graphics/shader/recompiler/Tessellation.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/shaderCompiler.h"
@@ -400,6 +401,143 @@ ShaderModule* PipelineCache::CompileModuleAsync(Program& program, const ProgramK
 	return nullptr;
 }
 
+namespace {
+using Specialization = ShaderRecompiler::IR::ResourceSpecialization;
+
+// The fields of two versions of one shader that differ, as "name a->b" items.
+void DiffSpecialization(const Specialization& a, const Specialization& b,
+                        std::vector<std::string>& out) {
+	const auto field = [&](std::string name, uint64_t x, uint64_t y) {
+		if (x != y) out.push_back(fmt::format("{} {:x}->{:x}", name, x, y));
+	};
+	const auto count = [&](const char* name, size_t x, size_t y) {
+		if (x != y) out.push_back(fmt::format("{}.size {}->{}", name, x, y));
+	};
+	count("buffers", a.buffers.size(), b.buffers.size());
+	for (size_t i = 0; i < std::min(a.buffers.size(), b.buffers.size()); i++) {
+		const auto& x = a.buffers[i];
+		const auto& y = b.buffers[i];
+		const auto  n = fmt::format("buffers[{}].", i);
+		field(n + "packed_stride", x.packed_stride, y.packed_stride);
+		field(n + "descriptor_format", static_cast<uint64_t>(x.descriptor_format),
+		      static_cast<uint64_t>(y.descriptor_format));
+		field(n + "descriptor_swizzle", x.descriptor_swizzle, y.descriptor_swizzle);
+		field(n + "zero_stride_oob", x.zero_stride_oob, y.zero_stride_oob);
+		field(n + "scalar_empty", x.scalar_empty, y.scalar_empty);
+		field(n + "indirect_root", x.indirect_root, y.indirect_root);
+		field(n + "indirect_mapping_offset", x.indirect_mapping_offset, y.indirect_mapping_offset);
+		field(n + "indirect_search_iterations", x.indirect_search_iterations,
+		      y.indirect_search_iterations);
+	}
+	count("images", a.images.size(), b.images.size());
+	for (size_t i = 0; i < std::min(a.images.size(), b.images.size()); i++) {
+		const auto& x = a.images[i];
+		const auto& y = b.images[i];
+		const auto  n = fmt::format("images[{}].", i);
+		field(n + "numeric_class", static_cast<uint64_t>(x.numeric_class),
+		      static_cast<uint64_t>(y.numeric_class));
+		field(n + "dimension", static_cast<uint64_t>(x.dimension), static_cast<uint64_t>(y.dimension));
+		field(n + "mip_count", x.mip_count, y.mip_count);
+		field(n + "conversion_format", static_cast<uint64_t>(x.conversion_format),
+		      static_cast<uint64_t>(y.conversion_format));
+		field(n + "shader_swizzle", x.shader_swizzle, y.shader_swizzle);
+		field(n + "srgb_decode", static_cast<uint64_t>(x.srgb_decode),
+		      static_cast<uint64_t>(y.srgb_decode));
+		field(n + "indirect_root", x.indirect_root, y.indirect_root);
+		field(n + "indirect_mapping_offset", x.indirect_mapping_offset, y.indirect_mapping_offset);
+		field(n + "indirect_search_iterations", x.indirect_search_iterations,
+		      y.indirect_search_iterations);
+		field(n + "cube", x.cube, y.cube);
+		field(n + "skip_degamma", x.skip_degamma, y.skip_degamma);
+		field(n + "fmask", x.fmask, y.fmask);
+		field(n + "heap", x.heap, y.heap);
+	}
+	count("samplers", a.samplers.size(), b.samplers.size());
+	for (size_t i = 0; i < std::min(a.samplers.size(), b.samplers.size()); i++) {
+		const auto& x = a.samplers[i];
+		const auto& y = b.samplers[i];
+		const auto  n = fmt::format("samplers[{}].", i);
+		field(n + "indirect_root", x.indirect_root, y.indirect_root);
+		field(n + "indirect_mapping_offset", x.indirect_mapping_offset, y.indirect_mapping_offset);
+		field(n + "indirect_search_iterations", x.indirect_search_iterations,
+		      y.indirect_search_iterations);
+	}
+}
+
+bool ShaderVersionReportEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_PERF_LOG");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+} // namespace
+
+void PipelineCache::ReportShaderVersion(const ProgramKey& key, const ShaderModule& module) const {
+	if (!ShaderVersionReportEnabled()) {
+		return;
+	}
+	static uint32_t logged = 0;
+	if (logged >= 4000u) {
+		return;
+	}
+	// Every other version of this shader: other static states are other programs in the bucket.
+	size_t                   versions = 0;
+	std::vector<std::string> best;
+	bool                     have_best = false;
+	const auto bucket = m_program_cache.bucket(key);
+	for (auto it = m_program_cache.begin(bucket); it != m_program_cache.end(bucket); ++it) {
+		const auto& [other_key, other] = *it;
+		if (other_key.hash != key.hash || other_key.stage != key.stage) {
+			continue;
+		}
+		for (const auto& candidate: other.modules) {
+			if (&candidate == &module) {
+				continue;
+			}
+			versions++;
+			std::vector<std::string> diff;
+			if (other_key.user_data_count != key.user_data_count) {
+				diff.push_back(fmt::format("user_data_count {}->{}", other_key.user_data_count,
+				                           key.user_data_count));
+			}
+			const auto& xs = other_key.static_state;
+			const auto& ys = key.static_state;
+			if (xs.size() != ys.size()) {
+				diff.push_back(fmt::format("static_state.size {}->{}", xs.size(), ys.size()));
+			}
+			for (size_t i = 0; i < std::min(xs.size(), ys.size()); i++) {
+				if (xs[i] != ys[i]) {
+					diff.push_back(fmt::format("static_state[{}] {:x}->{:x}", i, xs[i], ys[i]));
+				}
+			}
+			const auto px = candidate.info.bindings.push_data_start_dword;
+			const auto py = module.info.bindings.push_data_start_dword;
+			if (px != py) diff.push_back(fmt::format("push_data_start {}->{}", px, py));
+			if (candidate.function_code != module.function_code) diff.push_back("function_code");
+			DiffSpecialization(candidate.specialization, module.specialization, diff);
+			if (!have_best || diff.size() < best.size()) {
+				best      = std::move(diff);
+				have_best = true;
+			}
+		}
+	}
+	if (!have_best) {
+		return;
+	}
+	logged++;
+	std::string text;
+	for (size_t i = 0; i < best.size() && i < 12u; i++) {
+		text += (i == 0 ? "" : ", ") + best[i];
+	}
+	if (best.size() > 12u) {
+		text += fmt::format(", +{} more", best.size() - 12u);
+	}
+	LOGF("ShaderVersion: %s %016" PRIx64 " version %zu, closest differs in %zu: %s\n",
+	     ShaderRecompiler::StageName(key.stage), key.hash, versions + 1, best.size(),
+	     best.empty() ? "nothing (same inputs)" : text.c_str());
+}
+
 void PipelineCache::AdoptFinishedModules() {
 	if (m_finished_count.load(std::memory_order_acquire) == 0) {
 		return;
@@ -413,6 +551,7 @@ void PipelineCache::AdoptFinishedModules() {
 	for (auto& pending: finished) {
 		auto& program = *pending->program;
 		auto& module  = program.modules.emplace_back(std::move(pending->module));
+		ReportShaderVersion(pending->key, module);
 		m_compiled[static_cast<size_t>(pending->key.stage)]++;
 		if (program.call_source == nullptr) {
 			StoreModule(pending->key, program, module, pending->spirv);
@@ -586,17 +725,72 @@ void TraceSrtValues(uint64_t hash, const ShaderRecompiler::IR::ResourceSnapshot&
 
 } // namespace
 
+namespace {
+// KYTY_SRT_MEMO=1: reuse a program's last resource materialization when its inputs are unchanged
+// (speed project item 3a). Off by default until the fixed games are rechecked with it.
+bool SrtMemoEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_SRT_MEMO");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+
+// Only programs whose result depends on nothing but the user data, the shader base and the words
+// the table walk reads. Indirect descriptor tables (image heaps, selector keys, material tables)
+// read more memory after the walk, and their image heap has state of its own: those always
+// materialize in full.
+bool SrtMemoEligible(const ShaderRecompiler::IR::ResourcePlan& plan) {
+	if (!plan.resource_tracking_complete || !plan.srt_plan_complete ||
+	    plan.capture_specialization_reads || !plan.source_reads.empty() ||
+	    !plan.selector_keys.empty()) {
+		return false;
+	}
+	return std::ranges::none_of(plan.descriptor_sources, [](const auto& source) {
+		return source.indirect_descriptor.has_value();
+	});
+}
+} // namespace
+
 template <bool HasCalls>
 ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
                                                  ShaderRecompiler::IR::PushData::Window push_data) {
 	{
 		KYTY_HOST_SCOPE("prog.materialize");
-		// A resource table the walker cannot read (Uncharted: Legacy of Thieves) skips this work
-		// instead of stopping the emulator; the reason is logged by the materializer.
-		materialize_failed = !ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime,
-		                                                                 resources, specialization);
-		if (materialize_failed) {
-			return nullptr;
+		bool memo = false;
+		if constexpr (!HasCalls) {
+			if (SrtMemoEnabled() && runtime.indirect_args_address == 0u) {
+				if (memo_eligible < 0) {
+					memo_eligible = SrtMemoEligible(resource_plan) ? 1 : 0;
+				}
+				memo = memo_eligible == 1;
+			}
+		}
+		bool reuse = false;
+		if (memo && memo_valid && runtime.shader_base == memo_base &&
+		    std::ranges::equal(runtime.user_data, memo_user_data) &&
+		    std::ranges::equal(runtime.workgroup_counts, memo_workgroups)) {
+			KYTY_HOST_SCOPE("prog.memo-walk");
+			// The walk's addresses follow from what it read, so equal words mean an equal walk.
+			reuse = ShaderRecompiler::IR::WalkSrt(resource_plan, runtime, memo_flat, nullptr) &&
+			        memo_flat == resources.flattened_srt;
+		}
+		if (reuse) {
+			KYTY_HOST_SCOPE("prog.memo-hit");
+		} else {
+			// A resource table the walker cannot read (Uncharted: Legacy of Thieves) skips this work
+			// instead of stopping the emulator; the reason is logged by the materializer.
+			materialize_failed = !ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime,
+			                                                                 resources, specialization);
+			memo_valid = memo && !materialize_failed;
+			if (memo_valid) {
+				memo_base = runtime.shader_base;
+				memo_user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
+				memo_workgroups.assign(runtime.workgroup_counts.begin(), runtime.workgroup_counts.end());
+			}
+			if (materialize_failed) {
+				return nullptr;
+			}
 		}
 	}
 	KYTY_HOST_SCOPE("prog.match");
@@ -646,6 +840,7 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	    .specialization = program.specialization,
 	    .function_code  = {function_code.begin(), function_code.end()},
 	});
+	ReportShaderVersion(key, module);
 	m_compiled[static_cast<size_t>(key.stage)]++;
 	// Guest geometry shaders are compiled through the host mesh stage.
 	std::printf("Shaders: VS %u | PS %u | CS %u | GS %u | LS %u | HS %u | TES %u\n",
@@ -839,6 +1034,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		}
 	} else if (source_changed) {
 		entry->second.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+		entry->second.memo_eligible = -1;
+		entry->second.memo_valid    = false;
 		if (const auto* module = entry->second.FindModule<true>(runtime, push_data)) {
 			return bind(*module);
 		}
