@@ -373,16 +373,6 @@ static void ApplyTitleDefaults() {
 		Config::ForceAlphaViewReadsRed();
 		Log::WriteToConsoleAndLog("Title defaults: alpha-only views read one-channel textures for " + title_id + "\n");
 	}
-	// Its menu creates and frees about 45 full-screen targets a frame, a fifth of the GPU thread's
-	// time in driver memory calls (tlou2_30). Reuse them, cleared to zero.
-	if (title_id == "PPSA15508" && std::getenv("KYTY_TARGET_POOL") == nullptr) {
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		_putenv_s("KYTY_TARGET_POOL", "1");
-#else
-		setenv("KYTY_TARGET_POOL", "1", 0);
-#endif
-		Log::WriteToConsoleAndLog("Title defaults: deleted render targets reused for " + title_id + "\n");
-	}
 	// Copies its scene depth, stencil and HTile by compute, then draws water into the copy. When the
 	// copy's HTile moved to a new address the copied depth was cleared: unlit tiles (tlou2_23).
 	if (title_id == "PPSA15508") {

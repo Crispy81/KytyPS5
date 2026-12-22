@@ -175,14 +175,16 @@ bool ImagePoolEnabled() {
 	return enabled;
 }
 
-// KYTY_TARGET_POOL=1: the same for large render targets, depth and storage images. A game that
+// KYTY_TARGET_POOL (default on): the same for large render targets, depth and storage images. A game that
 // moves its targets through new memory every frame otherwise allocates and frees device memory for
 // each of them, each a driver call of hundreds of microseconds. The caller clears a recycled one,
-// so it starts from zeros like a new allocation.
+// so it starts from zeros like a new allocation. On by default for every title since the speed
+// project rechecked all fixed games with it (2026-12-22; Requiem +17%); KYTY_TARGET_POOL=0 turns
+// it off.
 bool TargetPoolEnabled() {
 	static const bool enabled = [] {
 		const char* text = std::getenv("KYTY_TARGET_POOL");
-		return text != nullptr && *text != '\0' && *text != '0';
+		return text == nullptr || *text == '\0' || *text != '0';
 	}();
 	return enabled;
 }
