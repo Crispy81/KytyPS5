@@ -474,6 +474,26 @@ static AjmDecodeResult AjmDecodeInstance(uint32_t instance, const void* input, s
 		return state->resampler.Decode(*state->decoder, state->flags, input, input_size, output,
 		                               output_size, multiple_frames, &state->gapless);
 	}
+
+	// KYTY_AJM_GAPLESS_RESTART=1: a stream that has played all its gapless samples starts over
+	// from the stored gapless settings (and a fresh codec) when more input arrives, the way the
+	// hardware moves on to the length a set-gapless job queued with reset=0. Without it the
+	// instance stays at its end and every later decode makes nothing, so music and ambient
+	// streams fall silent until the game recreates them (TLOU Part II, tlou2_audio1).
+	static const bool restart_at_end = [] {
+		const char* text = std::getenv("KYTY_AJM_GAPLESS_RESTART");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	if (restart_at_end && state->gapless.IsEnd() && input != nullptr && input_size != 0) {
+		static std::atomic_uint32_t logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+			LOGF("AjmGapless: instance 0x%08" PRIx32 " restarts after its end: total=%" PRIu32
+			     " skip=%" PRIu16 "\n",
+			     instance, state->gapless.init.total_samples, state->gapless.init.skip_samples);
+		}
+		state->gapless.Reset();
+		state->decoder->Reset();
+	}
 	return state->decoder->Decode(input, input_size, output, output_size, multiple_frames,
 	                              &state->gapless);
 }
