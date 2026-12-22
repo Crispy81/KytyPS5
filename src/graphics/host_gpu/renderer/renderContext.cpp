@@ -330,9 +330,17 @@ void RenderContext::ReportNanTrace() {
 		const auto  lanes     = data[1];
 		const auto  heartbeat = data[8];
 		auto&       reported  = m_nan_trace_reported[region];
-		// Log new origins, and the first time a traced shader reports at all.
-		if (lanes == reported.first && (heartbeat == 0 || reported.second != 0)) {
+		// Log new origins, the first time a traced shader reports at all, and NaN or infinite
+		// writes whenever their count doubles (a NaN read in from memory has no origin).
+		const auto special_exports = data[9] + data[11];
+		auto&      exports_logged  = m_nan_trace_exports_logged[region];
+		const bool exports_grew =
+		    special_exports != 0 && (exports_logged == 0 || special_exports / 2u >= exports_logged);
+		if (lanes == reported.first && (heartbeat == 0 || reported.second != 0) && !exports_grew) {
 			continue;
+		}
+		if (exports_grew) {
+			exports_logged = special_exports;
 		}
 		reported = {lanes, heartbeat};
 		const auto top = [&](uint32_t table) {

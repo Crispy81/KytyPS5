@@ -122,6 +122,7 @@ private:
 	std::unique_ptr<Buffer>                      m_nan_trace_buffer;
 	std::array<uint64_t, 8>                      m_nan_trace_targets {};
 	std::array<std::pair<uint32_t, uint32_t>, 8> m_nan_trace_reported {};
+	std::array<uint32_t, 8>                      m_nan_trace_exports_logged {};
 	uint32_t                                     m_nan_trace_count = 0;
 	std::unique_ptr<Buffer>                      m_export_watch_buffer;
 	std::vector<uint32_t>                        m_export_watch_reported;
