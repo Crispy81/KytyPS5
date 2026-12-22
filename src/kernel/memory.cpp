@@ -876,12 +876,17 @@ namespace {
 // KYTY_PERF_LOG: how SRT walker loads are served, logged every 5 s from the GPU thread.
 struct WalkerLoadStats {
 	enum Path : uint32_t {
-		CleanHit, CleanRefresh, StickyHit, StickyStale, Unhandled, Guess, Sync, Plain, Count
+		CleanHit, CleanRefresh, StickyHit, StickyStale, Unhandled, Guess, Sync, Plain, Direct, Zero, Count
 	};
 	static constexpr const char* kNames[Count] = {"clean", "clean-refresh", "sticky",
 	                                              "sticky-stale", "not-memo", "guess", "sync",
-	                                              "plain"};
+	                                              "plain", "direct", "zero"};
+	// Why a page the memo looked at was not clean (counted per page visit, not per load).
+	enum Unclean : uint32_t { NotGpu, Inflight, GpuWritten, NoAlias, UncleanCount };
+	static constexpr const char* kUncleanNames[UncleanCount] = {"not-gpu-range", "readback-inflight",
+	                                                            "gpu-written", "no-alias"};
 	uint64_t counts[Count] {};
+	uint64_t unclean[UncleanCount] {};
 	uint64_t calls      = 0;
 	uint64_t generation = 0;
 	uint64_t inline_hits = 0;
@@ -920,6 +925,14 @@ void NoteWalkerPath(WalkerLoadStats::Path path, uint64_t generation) {
 			                    static_cast<double>(stats.counts[i]) / seconds);
 		}
 	}
+	std::string pages;
+	for (uint32_t i = 0; i < WalkerLoadStats::UncleanCount; i++) {
+		if (stats.unclean[i] != 0) {
+			pages += fmt::format(" {}={:.0f}/s", WalkerLoadStats::kUncleanNames[i],
+			                     static_cast<double>(stats.unclean[i]) / seconds);
+		}
+	}
+	if (!pages.empty()) text += ", pages not clean:" + pages;
 	LOGF("WalkerLoads: %.0f/s%s, dirty generation +%.0f/s\n", static_cast<double>(total) / seconds,
 	     text.c_str(), static_cast<double>(generation - stats.generation) / seconds);
 	stats       = {};
@@ -1064,7 +1077,7 @@ void ForgetSpeculatedWalkerWord(uint64_t vaddr) {
 	}
 }
 
-bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value) {
+bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value, bool clean_only) {
 	// SRT walkers load a few hundred thousand words a second, mostly from pages without GPU
 	// writes. A page seen clean is read straight from the backing until the buffer cache's dirty
 	// generation moves (KYTY_WALKER_MEMO=0 turns this off).
@@ -1092,11 +1105,24 @@ bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value) {
 		constexpr uint64_t PageBytes = uint64_t {1} << PageBits;
 		// A page that needs the buffer path is remembered too (host zero), so its next words
 		// skip these checks.
-		const bool clean = IsGpuAddressRange(base, PageBytes) &&
-		                   !buffers.HasReadbackInflight(base, PageBytes) &&
-		                   !buffers.NeedsGpuSync(base, PageBytes);
-		entry = {page, generation, map_generation,
-		         clean ? g_guest_address_space->ContiguousAlias(base, PageBytes) : 0};
+		auto reason = WalkerLoadStats::UncleanCount;
+		if (!IsGpuAddressRange(base, PageBytes)) {
+			reason = WalkerLoadStats::NotGpu;
+		} else if (buffers.HasReadbackInflight(base, PageBytes)) {
+			reason = WalkerLoadStats::Inflight;
+		} else if (buffers.NeedsGpuSync(base, PageBytes)) {
+			reason = WalkerLoadStats::GpuWritten;
+		}
+		const auto host = reason == WalkerLoadStats::UncleanCount
+		                      ? g_guest_address_space->ContiguousAlias(base, PageBytes)
+		                      : uint64_t {0};
+		if (host == 0 && reason == WalkerLoadStats::UncleanCount) reason = WalkerLoadStats::NoAlias;
+		if (reason != WalkerLoadStats::UncleanCount && WalkerStatsEnabled()) t_walker_stats.unclean[reason]++;
+		entry = {page, generation, map_generation, host};
+	}
+	if (entry.host == 0 && clean_only) {
+		NoteWalkerPath(WalkerLoadStats::Unhandled, generation);
+		return false;
 	}
 	if (entry.host == 0) {
 		// The speculated-word table is large; look there only off the clean-page fast path.
@@ -1156,6 +1182,44 @@ Graphics::ShaderRecompiler::IR::SrtWalkerFastMemo* ProvideWalkerFastMemo() {
 
 [[maybe_unused]] const bool g_walker_fast_memo_registered = [] {
 	Graphics::ShaderRecompiler::IR::SetSrtWalkerFastMemoProvider(&ProvideWalkerFastMemo);
+	return true;
+}();
+
+// KYTY_WALKER_HOOK=1 (speed item 3c, off by default): in games without KYTY_SPEC_SRT, walker
+// loads call this instead of a plain load that faults on protected pages (TLOU1: ~100k faults/s,
+// each a host exception). It serves them as the fault handler does, without speculation: the
+// clean-page memo (KYTY_WALKER_INLINE), the buffer path, then guest memory itself; an address
+// with nothing mapped reads zero, like an unhandled walker fault.
+uint32_t PlainWalkerLoad(uint64_t address) {
+	uint32_t value = 0;
+	if (WalkerInlineEnabled() && TryReadWalkerWord(address, &value, true)) {
+		return value;
+	}
+	if (TryReadBufferBacking(address, &value, sizeof(value))) {
+		return value;
+	}
+	const bool gpu_thread = g_gpu_resources != nullptr && Graphics::GuestGpu::IsGpuThread();
+	const auto generation =
+	    gpu_thread ? GetGpuResources().GetBufferCache().DirtyGeneration() : uint64_t {0};
+	if ((address & 3u) != 0u || ClampRangeSize(address, sizeof(value), false) < sizeof(value)) {
+		if (gpu_thread) NoteWalkerPath(WalkerLoadStats::Zero, generation);
+		return 0;
+	}
+	if (gpu_thread) NoteWalkerPath(WalkerLoadStats::Direct, generation);
+	// A protected page faults here and is handled as any guest-memory read.
+	return *reinterpret_cast<const volatile uint32_t*>(address);
+}
+
+Graphics::ShaderRecompiler::IR::SrtWalkerLoadHook ResolveWalkerHook() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_WALKER_HOOK");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled ? &PlainWalkerLoad : nullptr;
+}
+
+[[maybe_unused]] const bool g_walker_hook_resolver_registered = [] {
+	Graphics::ShaderRecompiler::IR::SetSrtWalkerLoadHookResolver(&ResolveWalkerHook);
 	return true;
 }();
 } // namespace

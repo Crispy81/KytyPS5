@@ -149,10 +149,12 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size,
                           const char* reason = "gpu-thread-backing-read");
 // An SRT walker word from a page without GPU-written bytes, without locks on a repeat visit.
 // False when the page needs the TryReadBufferBacking path.
-bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value);
+// clean_only: serve only from the clean-page memo, never a speculated word (games without
+// KYTY_SPEC_SRT).
+bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value, bool clean_only = false);
 // KYTY_SPEC_SRT=3: drops a word from the GPU thread's table of words read without waiting.
 void ForgetSpeculatedWalkerWord(uint64_t vaddr);
-// KYTY_WALKER_INLINE=1: walker loads that fault serve from the clean-page memo first.
+// KYTY_WALKER_INLINE=1: generated walker code reads pages in the clean-page memo itself.
 [[nodiscard]] bool WalkerInlineEnabled();
 // Trace: logs which path serves each SRT walker word on this thread while set.
 void SetWalkerTrace(bool enabled) noexcept;

@@ -682,23 +682,21 @@ static std::string HostModuleTrace(const Common::HostException::ExceptionInfo& i
 
 namespace {
 // KYTY_PERF_LOG: SRT walker loads that fault (games without the walker hook, e.g. TLOU1), every 5 s.
-void NoteWalkerFault(bool memo) {
+void NoteWalkerFault() {
 	static const bool enabled = [] {
 		const char* text = std::getenv("KYTY_PERF_LOG");
 		return text != nullptr && *text != '\0' && *text != '0';
 	}();
 	if (!enabled) return;
-	thread_local uint64_t faults = 0, memo_entries = 0;
+	thread_local uint64_t faults = 0;
 	thread_local auto     last   = std::chrono::steady_clock::now();
 	faults++;
-	memo_entries += memo ? 1u : 0u;
 	if ((faults & 1023u) != 0u) return;
 	const auto now     = std::chrono::steady_clock::now();
 	const auto seconds = std::chrono::duration<double>(now - last).count();
 	if (seconds < 5.0) return;
-	LOGF("WalkerFaults: %.0f/s, served from the clean-page memo %.0f/s\n",
-	     static_cast<double>(faults) / seconds, static_cast<double>(memo_entries) / seconds);
-	faults = memo_entries = 0;
+	LOGF("WalkerFaults: %.0f/s\n", static_cast<double>(faults) / seconds);
+	faults = 0;
 	last   = now;
 }
 } // namespace
@@ -736,15 +734,7 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			// needs no readback. Otherwise the load retries once its fault is handled, or
 			// reads zero.
 			uint32_t value = 0;
-			// KYTY_WALKER_INLINE: a clean page enters the memo here, so the walker's next loads
-			// from it read the backing without faulting.
-			const bool memo = Libs::LibKernel::Memory::WalkerInlineEnabled() &&
-			                  Libs::LibKernel::Memory::TryReadWalkerWord(info->r10, &value);
-			NoteWalkerFault(memo);
-			if (memo) {
-				Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length, value);
-				return true;
-			}
+			NoteWalkerFault();
 			if (!Libs::LibKernel::Memory::TryReadBufferBacking(info->r10, &value, sizeof(value)) &&
 			    Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);

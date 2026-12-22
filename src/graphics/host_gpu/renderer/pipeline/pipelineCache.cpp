@@ -227,6 +227,28 @@ void LogSpecializationFailure(std::string_view message) {
 		LOGF("Warning: shader resource specialization failed: shader=%016" PRIx64 " %.*s\n",
 		     t_materialize_hash, static_cast<int>(message.size()), message.data());
 	}
+	// Only the first three of each are logged above: this counts every failure (each one skips
+	// work) and names the shaders that failed, every 5 s while failures continue.
+	static uint64_t                                  failures = 0;
+	static std::unordered_map<uint64_t, uint64_t>    by_shader;
+	static auto last = std::chrono::steady_clock::now();
+	failures++;
+	if (by_shader.size() < 4096) by_shader[t_materialize_hash]++;
+	const auto now     = std::chrono::steady_clock::now();
+	const auto seconds = std::chrono::duration<double>(now - last).count();
+	if (seconds >= 5.0) {
+		std::vector<std::pair<uint64_t, uint64_t>> top(by_shader.begin(), by_shader.end());
+		std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+		std::string names;
+		for (size_t i = 0; i < top.size() && i < 8; i++) {
+			names += fmt::format(" {:016x}={}", top[i].first, top[i].second);
+		}
+		LOGF("SpecFailures: %.1f/s over %.0f s from %zu shaders, top:%s\n",
+		     static_cast<double>(failures) / seconds, seconds, by_shader.size(), names.c_str());
+		failures = 0;
+		by_shader.clear();
+		last = now;
+	}
 }
 
 bool AsyncPipelinesEnabled() {

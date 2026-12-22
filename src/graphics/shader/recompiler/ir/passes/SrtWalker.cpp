@@ -420,6 +420,11 @@ private:
 // plain user data are folded at emission. Registers: rdi user data, rsi flat buffer, rdx scratch
 // plus m_bias, r8 capture cursor.
 SrtWalkerLoadHook g_load_hook = nullptr;
+SrtWalkerLoadHookResolver g_load_hook_resolver = nullptr;
+SrtWalkerLoadHook LoadHook() {
+	if (g_load_hook != nullptr) return g_load_hook;
+	return g_load_hook_resolver != nullptr ? g_load_hook_resolver() : nullptr;
+}
 SrtWalkerFastMemoProvider g_fast_memo_provider = nullptr;
 
 class WalkerCompiler {
@@ -1115,7 +1120,7 @@ void WalkerCompiler::EmitRead(const Node& node) {
 			c.pop(c.rcx);
 			c.L(slow);
 		}
-		if (g_load_hook != nullptr) {
+		if (const auto hook = LoadHook(); hook != nullptr) {
 			// eax = hook(r10), every register the walker may hold preserved, the stack aligned.
 			c.push(c.rcx);
 			c.push(c.rdx);
@@ -1135,7 +1140,7 @@ void WalkerCompiler::EmitRead(const Node& node) {
 #else
 			c.mov(c.rdi, c.r10);
 #endif
-			c.mov(c.rax, reinterpret_cast<uint64_t>(g_load_hook));
+			c.mov(c.rax, reinterpret_cast<uint64_t>(hook));
 			c.call(c.rax);
 			c.add(c.rsp, 40);
 			c.pop(c.rsp);
@@ -1653,6 +1658,10 @@ bool ValidateWaveUniformValue(const ResourcePlan& program, Value value) {
 
 void SetSrtWalkerLoadHook(SrtWalkerLoadHook hook) {
 	g_load_hook = hook;
+}
+
+void SetSrtWalkerLoadHookResolver(SrtWalkerLoadHookResolver resolver) {
+	g_load_hook_resolver = resolver;
 }
 
 void SetSrtWalkerFastMemoProvider(SrtWalkerFastMemoProvider provider) {

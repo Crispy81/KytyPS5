@@ -88,6 +88,10 @@ uint32_t SrtWalkerLoadLength(uint64_t rip);
 // directly, so loads of GPU-pending memory take no page fault (KYTY_SPEC_SRT).
 using SrtWalkerLoadHook = uint32_t (*)(uint64_t address);
 void SetSrtWalkerLoadHook(SrtWalkerLoadHook hook);
+// Asked when a walker compiles and no hook is set: a hook for games without KYTY_SPEC_SRT
+// (KYTY_WALKER_HOOK), or nullptr for the plain load that the fault handler completes.
+using SrtWalkerLoadHookResolver = SrtWalkerLoadHook (*)();
+void SetSrtWalkerLoadHookResolver(SrtWalkerLoadHookResolver resolver);
 // KYTY_WALKER_INLINE (speed item 3c): pages the GPU thread found clean are read by the walker code
 // itself from their backing alias, without the hook call or a page fault. Filled and owned by the
 // GPU thread (kernel memory); an entry holds while both generation counters hold. Layout is read
