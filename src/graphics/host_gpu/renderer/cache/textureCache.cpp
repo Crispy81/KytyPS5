@@ -817,6 +817,19 @@ ImageId TextureCache::InsertImage(const ImageInfo& info, const char* path) {
 	    !info.IsVolume() && !info.HasMetadata() && info.samples == 1) {
 		m_slot_images[id].zero_init = true;
 	}
+	// KYTY_STORAGE_ZERO_INIT=1: the same for every new image first seen as a storage target
+	// (any layer count, volumes too). Its guest memory holds stale CPU-side bytes, not what the
+	// GPU last wrote there, so anything the shader leaves unwritten is junk. TLOU Part II's fog
+	// volume (256x144x64) is only written up to the nearest surface in each tile; the far slices
+	// came up from guest memory full of NaN, which spread into the frame as black popping.
+	static const bool storage_zero_init = [] {
+		const char* text = std::getenv("KYTY_STORAGE_ZERO_INIT");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	if (storage_zero_init && std::strcmp(t_image_origin.kind, "storage") == 0 &&
+	    !info.IsBlock() && !info.IsDepth() && !info.HasMetadata() && info.samples == 1) {
+		m_slot_images[id].zero_init = true;
+	}
 	t_image_origin = {};
 	return id;
 }
@@ -1813,11 +1826,13 @@ void TextureCache::InitializeImage(ImageId id) {
 		image.ClearBufferModified();
 		image.RefreshComplete();
 		static std::atomic<uint32_t> logged {0};
-		if (logged.fetch_add(1, std::memory_order_relaxed) < 64u) {
-			LOGF("ZeroInit: frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " %s %ux%u layers=%u\n",
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 256u) {
+			LOGF("ZeroInit: frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " %s %ux%ux%u layers=%u "
+			     "tiled=%d\n",
 			     m_gc_tick, id.index, image.info.data.address,
 			     vk::to_string(image.info.pixel_format).c_str(), image.info.extent.width,
-			     image.info.extent.height, image.info.resources.layers);
+			     image.info.extent.height, image.info.extent.depth, image.info.resources.layers,
+			     image.info.IsTiled() ? 1 : 0);
 		}
 		return;
 	}
