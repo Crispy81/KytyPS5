@@ -462,6 +462,17 @@ void ForceSharedMemoryFences() {
 	g_config->shared_memory_fences = true;
 }
 
+bool GrowStencilDepthEnabled() {
+	// KYTY_GROW_STENCIL_DEPTH=1: a texture array that starts at a depth/stencil target grows the
+	// depth image to the whole array instead of moving it to a colour copy every draw (off by
+	// default; TLOU Part II rebuilt a 413 MB copy 15 times in one frame and ran out of memory).
+	static const bool on = [] {
+		const char* text = std::getenv("KYTY_GROW_STENCIL_DEPTH");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return on;
+}
+
 bool LiveBudgetEnabled() {
 	// KYTY_LIVE_BUDGET=1: cache collection levels follow the current driver budget (off by default).
 	static const bool on = [] {

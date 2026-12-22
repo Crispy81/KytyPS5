@@ -1353,9 +1353,23 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	// An image heap samples a whole depth array while a draw renders one of its slices. A view the
 	// depth format can be sampled as, with more layers or levels, grows the depth image instead
 	// of moving it to a color copy.
+	// PPSA15508 (KYTY_GROW_STENCIL_DEPTH): the same for a depth/stencil target that is the first
+	// slice of the array. The stencil plane stays the target's slice. A colour copy here was
+	// moved back to depth by the draw's own target, and every draw rebuilt a 413 MB copy.
+	const bool grow_stencil_depth =
+	    Config::GrowStencilDepthEnabled() && cached.info.HasStencil() &&
+	    cached.backing.samples == 1 && requested.samples == 1 && !requested.HasStencil() &&
+	    requested.pitch == cached.info.pitch &&
+	    requested.resources.levels == cached.info.resources.levels &&
+	    requested.resources.layers > cached.info.resources.layers &&
+	    requested.data.size % requested.resources.layers == 0 &&
+	    cached.info.data.size % cached.info.resources.layers == 0 &&
+	    requested.data.size / requested.resources.layers ==
+	        cached.info.data.size / cached.info.resources.layers;
 	const bool grow_depth =
-	    binding == BindingType::Texture && cached.info.IsDepth() && !cached.info.HasStencil() &&
-	    !requested.IsVolume() && requested.samples == cached.info.samples &&
+	    binding == BindingType::Texture && cached.info.IsDepth() &&
+	    (!cached.info.HasStencil() || grow_stencil_depth) && !requested.IsVolume() &&
+	    requested.samples == cached.info.samples &&
 	    IsSupportedSampledDepthFormat(cached.info.pixel_format, requested.pixel_format);
 	bool recreate = cached.info.resources < requested.resources ||
 	                requested.IsVolume() != cached.info.IsVolume();
@@ -1389,11 +1403,22 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		info.pixel_format = cached.info.pixel_format;
 		info.guest_format = cached.info.guest_format;
 		info.metadata     = cached.info.metadata;
+		info.stencil      = cached.info.stencil;
 	}
 	info.htile_initial_clear  = false;
 	const auto replacement_id = InsertImage(info, "replacement");
 	auto&      replacement    = m_slot_images[replacement_id];
 	replacement.usage         = cached.usage;
+	if (grow_depth && cached.info.HasStencil()) {
+		// Both start at the same address, so the target's slices are the same in the grown image.
+		replacement.stencil_subresources = cached.stencil_subresources;
+		static std::atomic<uint32_t> grown_logged {0};
+		if (grown_logged.fetch_add(1, std::memory_order_relaxed) < 16u) {
+			LOGF("TextureCache: depth/stencil at 0x%010" PRIx64 " grows to %u layers (%s view)\n",
+			     cached.info.data.address, info.resources.layers,
+			     vk::to_string(requested.pixel_format).c_str());
+		}
+	}
 	if (cached.binding.is_bound || cached.binding.is_target) {
 		cached.binding.needs_rebind = true;
 	}
