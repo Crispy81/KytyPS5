@@ -439,6 +439,8 @@ void CommandScheduler::GpuTimeCollect() {
 		LOGF("GpuTime: GPU busy %.1f ms/s over %.0f command buffers/s\n",
 		     static_cast<double>(m_gpu_time_busy_ns) / 1e6 / seconds,
 		     static_cast<double>(m_gpu_time_buffers) / seconds);
+		// Video memory trend every 5 s (TLOU Part II runs out of device memory after 4-6 minutes).
+		m_graphics.LogMemoryBudget();
 		m_gpu_time_busy_ns = 0;
 		m_gpu_time_buffers = 0;
 		m_gpu_time_start   = now;
