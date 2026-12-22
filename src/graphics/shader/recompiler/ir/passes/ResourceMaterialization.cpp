@@ -1,6 +1,7 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
 #include "common/assert.h"
+#include "common/hostProfile.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
@@ -19,6 +20,7 @@
 #include <fmt/format.h>
 #include <functional>
 #include <numeric>
+#include <optional>
 #include <unordered_set>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -1779,9 +1781,14 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	     std::ranges::any_of(program.descriptor_sources, uses_workgroup_count));
 	auto& reads = snapshot.specialization_reads;
 	reads = program.source_reads;
-	if (!WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr)) {
-		return SpecializationFail(fmt::format("SRT refresh complete={} reads={} user_data={}",
-		    program.srt_plan_complete, program.srt_reads.size(), runtime.user_data.size()));
+	{
+		static auto* const walk_slot    = Common::HostProfile::Register("mat.walk");
+		static auto* const capture_slot = Common::HostProfile::Register("mat.walk-capturing");
+		const Common::HostProfile::Scope walk_scope(capture_reads ? capture_slot : walk_slot);
+		if (!WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr)) {
+			return SpecializationFail(fmt::format("SRT refresh complete={} reads={} user_data={}",
+			    program.srt_plan_complete, program.srt_reads.size(), runtime.user_data.size()));
+		}
 	}
 	SrtReadCapture capture {runtime, reads};
 	auto observed = capture_reads ? capture.ObservedRuntime() : runtime;
@@ -1833,6 +1840,12 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		    kind, resource, source, candidates));
 	};
 	bool validate_buffer_keys = false;
+	std::optional<Common::HostProfile::Scope> phase;
+	static auto* const buffers_slot  = Common::HostProfile::Register("mat.buffers");
+	static auto* const images_slot   = Common::HostProfile::Register("mat.images");
+	static auto* const samplers_slot = Common::HostProfile::Register("mat.samplers");
+	static auto* const build_slot    = Common::HostProfile::Register("mat.build");
+	phase.emplace(buffers_slot);
 	snapshot.buffers.resize(program.info.buffers.size());
 	specialization.buffers.assign(program.info.buffers.size(), {});
 	for (uint32_t i = 0; i < snapshot.buffers.size(); ++i) {
@@ -1846,6 +1859,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			if (source->indirect_descriptor.has_value()) {
 				snapshot.buffers[i] = {.dword_count = 4u};
 				if (WalkedActive(program, base.source)) {
+					KYTY_HOST_SCOPE("mat.buffers.indirect");
 					if (!MaterializeIndirectDescriptor(
 					        program, base.source, i, 4u, 4u, observed, snapshot,
 					        snapshot.buffers, specialization.buffers,
@@ -1893,6 +1907,8 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 				return SpecializationFail("buffer write overlaps its descriptor selection");
 		}
 	}
+	phase.reset();
+	phase.emplace(images_slot);
 	snapshot.images.resize(program.info.images.size());
 	specialization.images.resize(program.info.images.size());
 	for (uint32_t i = 0; i < program.info.images.size(); ++i) {
@@ -1919,6 +1935,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			}
 			const auto& indirect = *source->indirect_descriptor;
 			const bool bounded_table = IsBoundedDescriptorTable(program, indirect);
+			KYTY_HOST_SCOPE("mat.images.indirect");
 			if (!MaterializeIndirectDescriptor(
 			        program, image.source, i, 8u, image.r128 ? 4u : 8u, observed, snapshot, snapshot.images,
 			        specialization.images, [&](DescriptorValue& value) {
@@ -1944,6 +1961,8 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			}
 		}
 	}
+	phase.reset();
+	phase.emplace(samplers_slot);
 	snapshot.samplers.resize(program.info.samplers.size());
 	specialization.samplers.assign(program.info.samplers.size(), {});
 	for (uint32_t i = 0; i < snapshot.samplers.size(); ++i) {
@@ -1981,6 +2000,8 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		}
 	}
 	snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
+	phase.reset();
+	phase.emplace(build_slot);
 	return BuildResourceSpecialization(program, snapshot, specialization);
 }
 
