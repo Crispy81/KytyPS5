@@ -38,7 +38,12 @@ inline constexpr Profile DefaultProfile {};
 // the IR instruction that first turns non-NaN float inputs into a NaN. Each target has its own
 // region of the buffer. Set before shaders compile.
 inline constexpr uint32_t NanTraceMaxTargets  = 8;
-inline constexpr uint32_t NanTraceHeaderWords = 24;
+// Header words 24..43: four samples of arithmetic that made a NaN from non-NaN inputs, 44..63:
+// four of arithmetic that made an infinity from finite inputs. Each sample is five words:
+// origin index + 1 (0 = free), three float operands, result. The host frees them after logging.
+inline constexpr uint32_t NanTraceHeaderWords      = 72;
+inline constexpr uint32_t NanTraceArithSampleWord  = 24;
+inline constexpr uint32_t NanTraceArithSampleSlots = 4;
 struct NanTraceTarget {
 	std::array<uint64_t, NanTraceMaxTargets> shader_hashes {};
 	uint64_t                                 buffer_address = 0;

@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <fmt/format.h>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -367,6 +368,43 @@ void RenderContext::ReportNanTrace() {
 		     as_float(data[4]), as_float(data[5]), as_float(data[6]), data[4], data[5], data[6],
 		     data[7], data[9], data[12], top(1).c_str(), top(2).c_str(), data[11], data[13],
 		     top(3).c_str(), data[19], data[14], as_float(data[18]), data[16], as_float(data[17]), top(4).c_str());
+	}
+	// Operand samples of arithmetic that made a NaN or an infinity; free each slot after logging so
+	// the next report samples again.
+	using ShaderRecompiler::Spirv::NanTraceArithSampleSlots;
+	using ShaderRecompiler::Spirv::NanTraceArithSampleWord;
+	auto*      writable = reinterpret_cast<uint32_t*>(m_nan_trace_buffer->Mapped().data());
+	bool       rearmed  = false;
+	const auto bits     = [](uint32_t v) { return std::bit_cast<float>(v); };
+	for (uint32_t region = 0; region < m_nan_trace_count; region++) {
+		auto* data = writable + region * region_words;
+		for (uint32_t table = 0; table < 2; table++) {
+			for (uint32_t slot = 0; slot < NanTraceArithSampleSlots; slot++) {
+				auto* sample =
+				    data + NanTraceArithSampleWord + (table * NanTraceArithSampleSlots + slot) * 5u;
+				if (sample[0] == 0) {
+					continue;
+				}
+				// At most 16 samples per origin, so a hot origin cannot flood the log.
+				static std::unordered_map<uint64_t, uint32_t> logged;
+				const uint64_t key = (uint64_t {region} << 40u) | (uint64_t {table} << 32u) | sample[0];
+				if (++logged[key] > 16u) {
+					sample[0] = 0;
+					rearmed   = true;
+					continue;
+				}
+				LOGF("NanTraceOperands: shader %016" PRIx64 " made=%s index=%u inputs=%.9g,%.9g,%.9g "
+				     "(0x%08x,0x%08x,0x%08x) result=0x%08x\n",
+				     m_nan_trace_targets[region], table == 0 ? "nan" : "inf", sample[0] - 1u,
+				     bits(sample[1]), bits(sample[2]), bits(sample[3]), sample[1], sample[2], sample[3],
+				     sample[4]);
+				sample[0] = 0;
+				rearmed   = true;
+			}
+		}
+	}
+	if (rearmed) {
+		m_nan_trace_buffer->Flush(0, m_nan_trace_buffer->Size());
 	}
 }
 

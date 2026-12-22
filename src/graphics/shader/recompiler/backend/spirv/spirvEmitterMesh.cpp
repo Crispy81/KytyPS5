@@ -1029,6 +1029,34 @@ void EmitNanTrace(ValueEmitContext& ctx, const IR::Inst& inst) {
 	state.builder.AddFunction(spv::OpLoad, u32, big_last, big_pointer);
 	state.builder.AddFunction(spv::OpStore, big_pointer,
 	                          Select(state, u32, created_big, ConstantU32(state, index), big_last));
+	// Arithmetic (float operands) that makes a NaN or an infinity: keep its operand values, one
+	// sample per slot (slot = origin index mod 4), so the cause shows (0 * inf, rcp of a denormal,
+	// inf - inf...). A texture read has no float operands and is not sampled here.
+	if (float_args != 0) {
+		const auto result_bits = Unary(state, spv::OpBitcast, u32, result);
+		for (uint32_t table = 0; table < 2; table++) {
+			EmitIfCondition(state, table == 0 ? created : created_inf, [&] {
+				const auto slot = index % NanTraceArithSampleSlots;
+				const auto word = NanTraceArithSampleWord +
+				                  (table * NanTraceArithSampleSlots + slot) * 5u;
+				const auto old  = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpAtomicCompareExchange, u32, old,
+				                          NanTracePointer(state, ConstantU32(state, word)),
+				                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u),
+				                          ConstantU32(state, 0u), ConstantU32(state, index + 1u),
+				                          ConstantU32(state, 0u));
+				EmitIfCondition(state, Binary(state, spv::OpIEqual, bool_t, old, ConstantU32(state, 0u)),
+				                [&] {
+					                for (uint32_t i = 0; i < 3; i++) {
+						                (void)NanTraceAtomic(state, spv::OpAtomicExchange,
+						                                     ConstantU32(state, word + 1u + i), operands[i]);
+					                }
+					                (void)NanTraceAtomic(state, spv::OpAtomicExchange,
+					                                     ConstantU32(state, word + 4u), result_bits);
+				                });
+			});
+		}
+	}
 	const std::array<uint32_t, 4> samples {operands[0], operands[1], operands[2],
 	                                       Unary(state, spv::OpBitcast, u32, result)};
 	for (uint32_t sample = 0; sample < samples.size(); sample++) {
