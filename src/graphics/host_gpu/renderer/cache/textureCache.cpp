@@ -771,6 +771,24 @@ ImageId TextureCache::InsertImage(const ImageInfo& info, const char* path) {
 		LOGF("AddrWatch: now watching image id=%u addr=0x%016" PRIx64 " size=0x%" PRIx64 "\n",
 		     id.index, info.data.address, info.data.size);
 	}
+	// Images of 256 MB or more, with the descriptor that asked for them (TLOU Part II creates a
+	// 2560x1440 R32 array of 28 layers again and again before it runs out of video memory).
+	if (info.data.size >= (uint64_t {256} << 20u)) {
+		static std::atomic<uint32_t> large_logged {0};
+		if (large_logged.fetch_add(1, std::memory_order_relaxed) < 128) {
+			std::string words;
+			for (uint32_t i = 0; i < t_image_origin.count; ++i) {
+				words += fmt::format("{}{:08x}", i == 0 ? "" : ",", t_image_origin.words[i]);
+			}
+			LOGF("LargeImage: frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " size=0x%" PRIx64
+			     " %s %ux%ux%u mips=%u layers=%u type=%u depth=%d tiled=%d path=%s from=%s words=%s\n",
+			     m_gc_tick, id.index, info.data.address, info.data.size,
+			     vk::to_string(info.pixel_format).c_str(), info.extent.width, info.extent.height,
+			     info.extent.depth, info.resources.levels, info.resources.layers,
+			     static_cast<uint32_t>(info.type), info.IsDepth() ? 1 : 0, info.IsTiled() ? 1 : 0,
+			     path, t_image_origin.kind, words.c_str());
+		}
+	}
 	// An image larger than the guest mapping it starts in covers unrelated allocations: CPU
 	// writes there re-upload it over GPU-written contents.
 	if (const auto extent = Libs::LibKernel::Memory::MappingExtent(info.data.address);
@@ -886,6 +904,16 @@ void TextureCache::EraseReplacedImage(ImageId id) {
 void TextureCache::FreeImage(ImageId id, const char* why) {
 	if (ImageChurn::Enabled()) {
 		Churn().NoteFree(m_slot_images[id].info, why, m_gc_tick);
+	}
+	if (const auto& freed = m_slot_images[id].info; freed.data.size >= (uint64_t {256} << 20u)) {
+		static std::atomic<uint32_t> large_freed {0};
+		if (large_freed.fetch_add(1, std::memory_order_relaxed) < 128) {
+			LOGF("LargeImage: frame=%" PRIu64 " id=%u freed (%s) addr=0x%016" PRIx64
+			     " %s %ux%u layers=%u\n",
+			     m_gc_tick, id.index, why, freed.data.address,
+			     vk::to_string(freed.pixel_format).c_str(), freed.extent.width,
+			     freed.extent.height, freed.resources.layers);
+		}
 	}
 	if (TextureTrace::Active()) {
 		TextureTrace::Log("free", "", m_gc_tick, id, m_slot_images[id]);
