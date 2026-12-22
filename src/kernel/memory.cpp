@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <fmt/format.h>
 #include <magic_enum.hpp>
 #include <map>
 #include <memory>
@@ -866,6 +867,54 @@ void NoteSpeculatedWalkerWord(Graphics::BufferCache& buffers, uint64_t vaddr);
 } // namespace
 
 namespace {
+// KYTY_PERF_LOG: how SRT walker loads are served, logged every 5 s from the GPU thread.
+struct WalkerLoadStats {
+	enum Path : uint32_t {
+		CleanHit, CleanRefresh, StickyHit, StickyStale, Unhandled, Guess, Sync, Plain, Count
+	};
+	static constexpr const char* kNames[Count] = {"clean", "clean-refresh", "sticky",
+	                                              "sticky-stale", "not-memo", "guess", "sync",
+	                                              "plain"};
+	uint64_t counts[Count] {};
+	uint64_t calls      = 0;
+	uint64_t generation = 0;
+	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+};
+thread_local WalkerLoadStats t_walker_stats;
+bool WalkerStatsEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_PERF_LOG");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+void NoteWalkerPath(WalkerLoadStats::Path path, uint64_t generation) {
+	if (!WalkerStatsEnabled()) return;
+	auto& stats = t_walker_stats;
+	stats.counts[path]++;
+	if ((++stats.calls & 4095u) != 0u) return;
+	const auto now     = std::chrono::steady_clock::now();
+	const auto seconds = std::chrono::duration<double>(now - stats.last).count();
+	if (seconds < 5.0) return;
+	std::string text;
+	// sticky-stale and not-memo loads go on to guess, sync or plain, so they are not added again.
+	uint64_t total = 0;
+	for (uint32_t i = 0; i < WalkerLoadStats::Count; i++) {
+		if (i != WalkerLoadStats::StickyStale && i != WalkerLoadStats::Unhandled) total += stats.counts[i];
+	}
+	for (uint32_t i = 0; i < WalkerLoadStats::Count; i++) {
+		if (stats.counts[i] != 0) {
+			text += fmt::format(" {}={:.0f}/s", WalkerLoadStats::kNames[i],
+			                    static_cast<double>(stats.counts[i]) / seconds);
+		}
+	}
+	LOGF("WalkerLoads: %.0f/s%s, dirty generation +%.0f/s\n", static_cast<double>(total) / seconds,
+	     text.c_str(), static_cast<double>(generation - stats.generation) / seconds);
+	stats       = {};
+	stats.last  = now;
+	stats.generation = generation;
+}
+
 thread_local bool t_trace_walker = false;
 void TraceWalk(uint64_t vaddr, const char* path, const void* data, uint64_t size) {
 	if (!t_trace_walker || size != sizeof(uint32_t)) return;
@@ -895,6 +944,7 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size, const char*
 			const bool dry = walker && Graphics::SpecGuard::DryRun();
 			const bool guessed = walker && buffers.TrySpeculateRead(vaddr, dry ? &guess : static_cast<uint32_t*>(data));
 			if (guessed && !dry) {
+				if (walker) NoteWalkerPath(WalkerLoadStats::Guess, buffers.DirtyGeneration());
 				TraceWalk(vaddr, "guess", data, size);
 				if (Graphics::SpecGuard::Unguarded()) {
 					buffers.QueueSpeculatedCheck(vaddr);
@@ -937,6 +987,7 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size, const char*
 				return text != nullptr && *text != '\0' && *text != '0';
 			}();
 			buffers.NoteGpuThreadWait(vaddr, size);
+			if (walker) NoteWalkerPath(WalkerLoadStats::Sync, buffers.DirtyGeneration());
 			if (relaxed && std::string_view {reason} == "gpu-thread-backing-read") {
 				buffers.ReadMemoryAsync(vaddr, size);
 			} else {
@@ -949,6 +1000,10 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size, const char*
 	}
 	const bool read = TryReadBacking(vaddr, data, size);
 	if (read) TraceWalk(vaddr, "plain", data, size);
+	if (g_gpu_resources != nullptr && size == sizeof(uint32_t) &&
+	    std::string_view {reason} == "gpu-thread-backing-read" && Graphics::GuestGpu::IsGpuThread()) {
+		NoteWalkerPath(WalkerLoadStats::Plain, GetGpuResources().GetBufferCache().DirtyGeneration());
+	}
 	return read;
 }
 
@@ -977,6 +1032,18 @@ void NoteSpeculatedWalkerWord(Graphics::BufferCache& buffers, uint64_t vaddr) {
 	}
 }
 } // namespace
+
+// KYTY_WALKER_STICKY=1 (speed item 3c): a speculated word stays in the table when the dirty
+// generation moves. Such a word is only taken out when its check finds it changed
+// (ForgetSpeculatedWalkerWord) or the mapping moves; the full path would speculate it again and
+// read the same backing, at about a microsecond a word.
+bool WalkerStickyKeep() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_WALKER_STICKY");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
 
 void ForgetSpeculatedWalkerWord(uint64_t vaddr) {
 	if (auto& word = SpeculatedSlot(vaddr); word.address == vaddr) {
@@ -1008,8 +1075,10 @@ bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value) {
 	auto&      entry          = memo[page % memo.size()];
 	const auto generation     = buffers.DirtyGeneration();
 	const auto map_generation = g_guest_address_space->MapGeneration();
+	bool refreshed = false;
 	if (entry.page != page || entry.generation != generation ||
 	    entry.map_generation != map_generation) {
+		refreshed = true;
 		const auto base = page << PageBits;
 		constexpr uint64_t PageBytes = uint64_t {1} << PageBits;
 		// A page that needs the buffer path is remembered too (host zero), so its next words
@@ -1022,8 +1091,16 @@ bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value) {
 	}
 	if (entry.host == 0) {
 		// The speculated-word table is large; look there only off the clean-page fast path.
-		if (auto& word = SpeculatedSlot(vaddr); word.address == vaddr &&
-		    word.generation == generation && word.map_generation == map_generation) {
+		auto& word = SpeculatedSlot(vaddr);
+		if (word.address == vaddr && word.map_generation == map_generation &&
+		    word.generation != generation) {
+			if (!WalkerStickyKeep()) {
+				NoteWalkerPath(WalkerLoadStats::StickyStale, generation);
+				return false;
+			}
+		}
+		if (word.address == vaddr && word.map_generation == map_generation) {
+			NoteWalkerPath(WalkerLoadStats::StickyHit, generation);
 			if (const auto epoch = buffers.SpeculatedCheckEpoch(); word.checked_epoch != epoch) {
 				word.checked_epoch = epoch;
 				buffers.QueueSpeculatedCheck(vaddr);
@@ -1032,8 +1109,10 @@ bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value) {
 			TraceWalk(vaddr, "sticky", value, sizeof(*value));
 			return true;
 		}
+		NoteWalkerPath(WalkerLoadStats::Unhandled, generation);
 		return false;
 	}
+	NoteWalkerPath(refreshed ? WalkerLoadStats::CleanRefresh : WalkerLoadStats::CleanHit, generation);
 	*value = *reinterpret_cast<const volatile uint32_t*>(entry.host + (vaddr & ((uint64_t {1} << PageBits) - 1u)));
 	TraceWalk(vaddr, "clean", value, sizeof(*value));
 	return true;
