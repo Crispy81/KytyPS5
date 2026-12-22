@@ -1077,6 +1077,11 @@ int KYTY_SYSV_ABI AjmBatchJobControl(AjmBatchInfo* info, uint32_t instance, uint
 	return AjmAppendJob(info, AJM_JOB_CONTROL_SIZE, "control");
 }
 
+static void AjmLogRunSplit(uint32_t instance, uint64_t flags, const AjmBuffer* input_buffers,
+                           size_t input_buffers_num, const AjmBuffer* output_buffers,
+                           size_t output_buffers_num, size_t sideband_size,
+                           const AjmDecodeResult& result);
+
 int KYTY_SYSV_ABI AjmBatchJobRun(AjmBatchInfo* info, uint32_t instance, uint64_t flags,
                                  const void* data_input, size_t data_input_size, void* data_output,
                                  size_t data_output_size, void* sideband_output,
@@ -1091,6 +1096,11 @@ int KYTY_SYSV_ABI AjmBatchJobRun(AjmBatchInfo* info, uint32_t instance, uint64_t
 	AjmGaplessState* gapless = nullptr;
 	(void)AjmGetInstanceFormat(instance, nullptr, &decoder, &gapless);
 	AjmWriteSideband(flags, sideband_output, sideband_output_size, decoder, gapless, decode_result);
+	{
+		const AjmBuffer input {const_cast<void*>(data_input), data_input_size};
+		const AjmBuffer output {data_output, data_output_size};
+		AjmLogRunSplit(instance, flags, &input, 1, &output, 1, sideband_output_size, decode_result);
+	}
 
 	LOGF("\t instance = 0x%08" PRIx32 ", flags = 0x%016" PRIx64 ", input = 0x%016" PRIx64
 	     ", input_size = 0x%016" PRIx64 ", output = 0x%016" PRIx64 ", output_size = 0x%016" PRIx64
@@ -1102,7 +1112,8 @@ int KYTY_SYSV_ABI AjmBatchJobRun(AjmBatchInfo* info, uint32_t instance, uint64_t
 }
 
 // KYTY_AJM_LOG=1: one line per split decode of a multichannel stream, with each buffer's address,
-// size and first bytes and what the decoder returned. Stops after 30000 lines.
+// size and first bytes and what the decoder returned (first 30000), and a summary per instance
+// every second for the whole run.
 static void AjmLogRunSplit(uint32_t instance, uint64_t flags, const AjmBuffer* input_buffers,
                            size_t input_buffers_num, const AjmBuffer* output_buffers,
                            size_t output_buffers_num, size_t sideband_size,
@@ -1112,13 +1123,50 @@ static void AjmLogRunSplit(uint32_t instance, uint64_t flags, const AjmBuffer* i
 		return text != nullptr && *text == '1';
 	}();
 	static std::atomic_uint32_t lines {0};
-	if (!enabled || result.format.channel_num < 2 ||
-	    lines.fetch_add(1, std::memory_order_relaxed) >= 30000) {
+	if (!enabled || result.format.channel_num < 2) {
 		return;
 	}
 	static const auto start = std::chrono::steady_clock::now();
 	const auto        ms    = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - start).count();
+	{
+		// One line per multichannel instance every second, for the whole run: decodes, bytes in and
+		// out, decodes that made nothing or failed, the flags seen. A music stream that stops being
+		// decoded, or decodes to nothing, shows here at the moment it drops out.
+		struct Window {
+			uint32_t decodes = 0, empty = 0, failed = 0, channels = 0;
+			uint64_t used = 0, made = 0, flags = 0, total = 0;
+			size_t   sideband = 0;
+		};
+		static std::mutex                             mutex;
+		static std::unordered_map<uint32_t, Window>   windows;
+		static double                                 window_start = 0.0;
+		std::scoped_lock                              lock(mutex);
+		auto&                                         w = windows[instance];
+		w.decodes++;
+		w.used += result.input_consumed;
+		w.made += result.output_written;
+		w.empty += result.output_written == 0 ? 1u : 0u;
+		w.failed += result.result != 0 ? 1u : 0u;
+		w.flags |= flags;
+		w.total    = result.total_decoded_samples;
+		w.channels = result.format.channel_num;
+		w.sideband = sideband_size;
+		if (ms - window_start >= 1000.0) {
+			for (const auto& [id, win]: windows) {
+				LOGF("AjmSummary: t=%.1f inst=0x%" PRIx32 " ch=%u decodes=%u used=%" PRIu64
+				     " made=%" PRIu64 " empty=%u failed=%u flags=0x%" PRIx64 " sb=%zu total=%" PRIu64
+				     "\n",
+				     ms / 1000.0, id, win.channels, win.decodes, win.used, win.made, win.empty,
+				     win.failed, win.flags, win.sideband, win.total);
+			}
+			windows.clear();
+			window_start = ms;
+		}
+	}
+	if (lines.fetch_add(1, std::memory_order_relaxed) >= 30000) {
+		return;
+	}
 	char text[512] {};
 	int  used = 0;
 	for (size_t i = 0; i < std::min<size_t>(input_buffers_num, 4) && input_buffers != nullptr; i++) {
