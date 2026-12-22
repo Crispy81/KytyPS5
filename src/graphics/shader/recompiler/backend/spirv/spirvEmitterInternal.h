@@ -168,6 +168,7 @@ struct EmitterState {
 	bool                                          nan_write_probe          = false;
 	uint32_t                                      nan_write_area           = 0;
 	uint32_t                                      nan_write_first_variable = 0;
+	uint32_t                                      nan_write_function       = 0;
 	std::array<NanWriteRun, 2>                    nan_write {};
 	// Pixel probe (diagnostics): whether this invocation is the probed pixel, and its hit number.
 	bool                                          pixel_probe         = false;
@@ -323,6 +324,7 @@ void               EmitNanTraceExport(EmitterState& state, uint32_t half, uint32
 void               EmitNanTrace(ValueEmitContext& ctx, const IR::Inst& inst);
 // Collects a translator write-probe run (ReferenceU32) and checks the write in active lanes.
 void               EmitNanWriteProbe(ValueEmitContext& ctx, const IR::Inst& inst);
+void               DefineNanWriteProbe(EmitterState& state);
 [[nodiscard]] bool PixelProbeSelected(const EmitterState& state);
 void               EmitPixelProbeComputeCoord(EmitterState& state, uint32_t x, uint32_t y);
 [[nodiscard]] bool PixelWritersMode();

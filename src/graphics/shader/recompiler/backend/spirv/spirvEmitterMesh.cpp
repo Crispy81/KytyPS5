@@ -1116,84 +1116,118 @@ void EmitNanWriteProbe(ValueEmitContext& ctx, const IR::Inst& inst) {
 		return;
 	}
 	run.stage = 0;
-	// ids: [0] EXEC bit, [1] written value, [2..4] source words.
+	if (state.nan_write_function == 0) {
+		return;
+	}
+	// One call per write: inlining the probe made a 3M-word shader the driver never finished.
+	const auto result = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpFunctionCall, TypeVoid(state), result, state.nan_write_function,
+	                          ConstantU32(state, run.pc_slot), ConstantU32(state, half), run.ids[0],
+	                          run.ids[1], run.ids[2], run.ids[3], run.ids[4]);
+}
+
+// nan_write_probe(pc_slot, half, exec, value, src0, src1, src2)
+void DefineNanWriteProbe(EmitterState& state) {
+	if (!state.nan_write_probe || state.nan_write_first_variable == 0) {
+		return;
+	}
 	const auto u32    = TypeU32(state);
 	const auto f32    = TypeF32(state);
 	const auto bool_t = TypeBool(state);
+	const auto function_type =
+	    state.builder.Type(spv::OpTypeFunction, TypeVoid(state), u32, u32, u32, u32, u32, u32, u32);
+	state.nan_write_function = state.builder.AllocateId();
+	std::array<uint32_t, 7> params {};
+	for (auto& id: params) {
+		id = state.builder.AllocateId();
+	}
+	state.builder.AddName(state.nan_write_function, "nan_write_probe");
+	state.builder.AddFunction(spv::OpFunction, TypeVoid(state), state.nan_write_function,
+	                          spv::FunctionControlMaskNone, function_type);
+	for (const auto id: params) {
+		state.builder.AddFunction(spv::OpFunctionParameter, u32, id);
+	}
+	EmitLabel(state, state.builder.AllocateId());
+	const auto pc_slot = params[0];
+	const auto half    = params[1];
+	const auto exec    = params[2];
+	const auto value   = params[3];
+	const std::array<uint32_t, 3> sources {params[4], params[5], params[6]};
+
+	const auto add    = [&](uint32_t a, uint32_t b) { return Binary(state, spv::OpIAdd, u32, a, b); };
+	const auto mul    = [&](uint32_t a, uint32_t b) { return Binary(state, spv::OpIMul, u32, a, b); };
+	const auto k      = [&](uint32_t v) { return ConstantU32(state, v); };
 	const auto as_f32 = [&](uint32_t v) { return Unary(state, spv::OpBitcast, f32, v); };
 	const auto is_nan = [&](uint32_t v) { return Unary(state, spv::OpIsNan, bool_t, as_f32(v)); };
 	const auto is_inf = [&](uint32_t v) { return Unary(state, spv::OpIsInf, bool_t, as_f32(v)); };
 	const auto both   = [&](uint32_t a, uint32_t b) { return Binary(state, spv::OpLogicalAnd, bool_t, a, b); };
 	const auto either = [&](uint32_t a, uint32_t b) { return Binary(state, spv::OpLogicalOr, bool_t, a, b); };
 	const auto none   = [&](uint32_t a) { return Unary(state, spv::OpLogicalNot, bool_t, a); };
-	const auto one    = [&](uint32_t c) {
-        return Select(state, u32, c, ConstantU32(state, 1u), ConstantU32(state, 0u));
-	};
-	const auto active = Binary(state, spv::OpINotEqual, bool_t, run.ids[0], ConstantU32(state, 0u));
-	const auto value  = run.ids[1];
+	const auto one    = [&](uint32_t c) { return Select(state, u32, c, k(1u), k(0u)); };
+
+	const auto active         = Binary(state, spv::OpINotEqual, bool_t, exec, k(0u));
 	auto       source_nan     = ConstantBool(state, false);
 	auto       source_special = ConstantBool(state, false);
-	for (uint32_t i = 2; i < NanWriteValues; i++) {
-		const auto nan = is_nan(run.ids[i]);
+	for (const auto source: sources) {
+		const auto nan = is_nan(source);
 		source_nan     = either(source_nan, nan);
-		source_special = either(source_special, either(nan, is_inf(run.ids[i])));
+		source_special = either(source_special, either(nan, is_inf(source)));
 	}
 	const auto nan      = both(active, is_nan(value));
 	const auto inf      = both(active, is_inf(value));
 	const auto made_nan = both(nan, none(source_nan));
 	const auto made_inf = both(inf, none(source_special));
 	const auto area     = state.nan_write_area;
-	const auto word     = [&](uint32_t w) { return ConstantU32(state, area + w); };
-	const auto table    = [&](uint32_t t) { return word(NanWriteHeaderWords + t * NanWritePcSlots + run.pc_slot); };
-	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, word(0), one(active));
-	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, word(1), one(nan));
-	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, word(2), one(inf));
+	const auto table    = [&](uint32_t t) { return add(k(area + NanWriteHeaderWords + t * NanWritePcSlots), pc_slot); };
+	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, k(area + 0u), one(active));
+	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, k(area + 1u), one(nan));
+	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, k(area + 2u), one(inf));
 	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, table(0), one(nan));
 	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, table(1), one(made_nan));
 	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, table(2), one(made_inf));
-	const auto first_pointer = MeshElement(state, state.nan_write_first_variable,
-	                                       spv::StorageClassPrivate, u32, ConstantU32(state, half));
+	const auto first_pointer =
+	    MeshElement(state, state.nan_write_first_variable, spv::StorageClassPrivate, u32, half);
 	const auto first = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpLoad, u32, first, first_pointer);
-	const auto take =
-	    both(made_nan, Binary(state, spv::OpIEqual, bool_t, first, ConstantU32(state, UINT32_MAX)));
-	state.builder.AddFunction(spv::OpStore, first_pointer,
-	                          Select(state, u32, take, ConstantU32(state, run.pc_slot), first));
+	const auto take = both(made_nan, Binary(state, spv::OpIEqual, bool_t, first, k(UINT32_MAX)));
+	state.builder.AddFunction(spv::OpStore, first_pointer, Select(state, u32, take, pc_slot, first));
 	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, table(3), one(take));
 	// One sample slot per (pc, kind); the host frees it after logging.
-	const auto ids = run.ids;
 	EmitIfCondition(state, either(made_nan, made_inf), [&] {
-		const auto samples = area + NanWriteHeaderWords + 4u * NanWritePcSlots;
-		const auto slot_word = [&](uint32_t kind) {
-			return samples + ((run.pc_slot * 2u + kind) % NanWriteSampleSlots) * NanWriteSampleWords;
-		};
-		const auto base = Select(state, u32, made_nan, ConstantU32(state, slot_word(0)),
-		                         ConstantU32(state, slot_word(1)));
+		const auto kind = Select(state, u32, made_nan, k(0u), k(1u));
+		const auto slot = Binary(state, spv::OpUMod, u32, add(mul(pc_slot, k(2u)), kind), k(NanWriteSampleSlots));
+		const auto base = add(k(area + NanWriteHeaderWords + 4u * NanWritePcSlots), mul(slot, k(NanWriteSampleWords)));
 		const auto old  = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpAtomicCompareExchange, u32, old, NanTracePointer(state, base),
-		                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u),
-		                          ConstantU32(state, 0u), ConstantU32(state, run.pc_slot + 1u),
-		                          ConstantU32(state, 0u));
-		EmitIfCondition(state, Binary(state, spv::OpIEqual, bool_t, old, ConstantU32(state, 0u)), [&] {
+		                          k(spv::ScopeDevice), k(0u), k(0u), add(pc_slot, k(1u)), k(0u));
+		EmitIfCondition(state, Binary(state, spv::OpIEqual, bool_t, old, k(0u)), [&] {
 			const auto put = [&](uint32_t offset, uint32_t v) {
-				(void)NanTraceAtomic(state, spv::OpAtomicExchange,
-				                     Binary(state, spv::OpIAdd, u32, base, ConstantU32(state, offset)), v);
+				(void)NanTraceAtomic(state, spv::OpAtomicExchange, add(base, k(offset)), v);
 			};
-			put(1u, Select(state, u32, made_nan, ConstantU32(state, 1u), ConstantU32(state, 2u)));
-			put(2u, ids[2]);
-			put(3u, ids[3]);
-			put(4u, ids[4]);
+			put(1u, add(kind, k(1u)));
+			put(2u, sources[0]);
+			put(3u, sources[1]);
+			put(4u, sources[2]);
 			put(5u, value);
 			const auto group_x = EmitInputComponentU32(state, IR::StageInputKind::WorkgroupId, 0);
 			const auto group_y = EmitInputComponentU32(state, IR::StageInputKind::WorkgroupId, 1);
 			put(6u, Binary(state, spv::OpBitwiseOr, u32,
-			               Binary(state, spv::OpBitwiseAnd, u32, group_x, ConstantU32(state, 0xffffu)),
-			               Binary(state, spv::OpShiftLeftLogical, u32, group_y, ConstantU32(state, 16u))));
-			put(7u, EmitLocalInvocationIndex(state));
-			put(8u, ConstantU32(state, half));
-			put(9u, ids[0]);
+			               Binary(state, spv::OpBitwiseAnd, u32, group_x, k(0xffffu)),
+			               Binary(state, spv::OpShiftLeftLogical, u32, group_y, k(16u))));
+			const auto saved_half = state.lane_half;
+			state.lane_half       = 0;
+			auto local            = EmitLocalInvocationIndex(state);
+			state.lane_half       = saved_half;
+			if (state.lane_count == 2) {
+				local = add(local, mul(half, k(32u)));
+			}
+			put(7u, local);
+			put(8u, half);
+			put(9u, exec);
 		});
 	});
+	state.builder.AddFunction(spv::OpReturn);
+	state.builder.AddFunction(spv::OpFunctionEnd);
 }
 
 
