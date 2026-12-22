@@ -1,10 +1,15 @@
 #include "common/assert.h"
+#include "common/logging/log.h"
+#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/frontend/translate/Translator.h"
 #include "graphics/shader/shader.h"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cinttypes>
+#include <mutex>
+#include <unordered_set>
 #include <unordered_map>
 #include <utility>
 
@@ -156,6 +161,57 @@ std::array<IR::U32, 2> Translator::VectorMask(IR::U1 value) {
 		mask = {ir.BitwiseAnd(mask[0], exec[0]), ir.BitwiseAnd(mask[1], exec[1])};
 	}
 	return mask;
+}
+
+void Translator::EnableNanWriteProbe() {
+	nan_write_probe = true;
+	probe_sources.fill(IR::U32(IR::Value(0u)));
+}
+
+// Raw words of the instruction's sources, read before it writes (a source may be its
+// destination). Memory instructions keep only VGPR sources (address words), never descriptors.
+void Translator::CaptureProbeSources(const Decoder::Instruction& inst) {
+	{
+		static std::mutex                   mutex;
+		static std::unordered_set<uint64_t> listed;
+		std::lock_guard                     lock(mutex);
+		if (listed.insert(program.shader_hash * 16411u ^ inst.pc).second) {
+			LOGF("NanWrite: shader %016" PRIx64 " pc=0x%x %s\n", program.shader_hash, inst.pc,
+			     Decoder::InstructionToString(inst).c_str());
+		}
+	}
+	const auto zero = IR::U32(IR::Value(0u));
+	const bool vector_family =
+	    inst.family == Decoder::Family::VOP1 || inst.family == Decoder::Family::VOP2 ||
+	    inst.family == Decoder::Family::VOP3 || inst.family == Decoder::Family::VOP3P ||
+	    inst.family == Decoder::Family::VOPC;
+	const auto read = [&](const Decoder::Operand& operand, uint32_t index) {
+		if (index >= inst.src_count || operand.kind == Decoder::OperandKind::Unknown) {
+			return zero;
+		}
+		if (operand.kind == Decoder::OperandKind::Vgpr) {
+			return operand.reg < IR::NumVectorRegs ? ReadRawU32(operand) : zero;
+		}
+		return vector_family ? ReadRawU32(operand) : zero;
+	};
+	if (inst.family == Decoder::Family::MIMG && inst.src0.kind == Decoder::OperandKind::Vgpr &&
+	    inst.src0.reg + 1u < IR::NumVectorRegs) {
+		auto next = inst.src0;
+		next.reg += 1u;
+		probe_sources = {ReadRawU32(inst.src0), ReadRawU32(next), zero};
+		return;
+	}
+	probe_sources = {read(inst.src0, 0), read(inst.src1, 1), read(inst.src2, 2)};
+}
+
+void Translator::EmitNanWriteProbe(IR::U32 value) {
+	const auto reference = [&](IR::U32 word) { ir.Emit(IR::ValueOpcode::ReferenceU32, {word}); };
+	reference(IR::U32(IR::Value(Spirv::NanWriteMarker | ((current_pc >> 2u) & 0xffffu))));
+	reference(ir.Select(ir.GetExec(), IR::U32(IR::Value(1u)), IR::U32(IR::Value(0u))));
+	reference(value);
+	for (const auto& source: probe_sources) {
+		reference(source);
+	}
 }
 
 IR::U32 Translator::ReadRawU32(const Decoder::Operand& operand) {
@@ -357,6 +413,9 @@ void Translator::WriteRawU32(const Decoder::Operand& operand, IR::U32 value) {
 				value = IR::U32(ir.Emit(IR::ValueOpcode::DppUpdateU32, {value, old, ir.GetExec()},
 				                        DppFlags(operand)));
 			} else {
+				if (nan_write_probe) {
+					EmitNanWriteProbe(value);
+				}
 				value = ir.Select(ir.GetExec(), value, old);
 			}
 			ir.SetVectorReg(reg, value);
@@ -1513,9 +1572,20 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			                            IR::StageInputKind::BaseInstance));
 		}
 	}
+	const bool nan_write_probe =
+	    (options.stage == ShaderType::Compute || options.stage == ShaderType::Pixel ||
+	     options.stage == ShaderType::Mesh) &&
+	    Spirv::NanTraceWritesSelected(options.shader_hash);
+	if (nan_write_probe) {
+		LOGF("NanWrite: shader %016" PRIx64 " translated with write probes, float_mode=0x%02x wave%u\n",
+		     options.shader_hash, static_cast<uint32_t>(float_mode), options.wave_size);
+	}
 	for (const auto& cfg_block: cfg.blocks) {
 		auto*      block = blocks_by_id.at(cfg_block.id);
 		Translator translator(result, block, vector_limit, lane_spills, float_mode);
+		if (nan_write_probe) {
+			translator.EnableNanWriteProbe();
+		}
 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {
 			const auto& instruction = decoded.instructions[index];
 			if (IsCodeTableLoad(cfg, instruction.pc)) {

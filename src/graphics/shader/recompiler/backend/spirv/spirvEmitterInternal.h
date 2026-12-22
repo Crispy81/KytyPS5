@@ -158,6 +158,17 @@ struct EmitterState {
 	uint32_t                                      big_last_variable  = 0;
 	std::array<uint32_t, 4>                       nan_sample_variables {};
 	std::unordered_map<const IR::Inst*, uint32_t> nan_trace_index;
+	// Write probe (diagnostics): runs of ReferenceU32 from the translator, one run per VGPR
+	// write, collected per lane half.
+	struct NanWriteRun {
+		uint32_t                                stage   = 0;
+		uint32_t                                pc_slot = 0;
+		std::array<uint32_t, NanWriteValues>    ids {};
+	};
+	bool                                          nan_write_probe          = false;
+	uint32_t                                      nan_write_area           = 0;
+	uint32_t                                      nan_write_first_variable = 0;
+	std::array<NanWriteRun, 2>                    nan_write {};
 	// Pixel probe (diagnostics): whether this invocation is the probed pixel, and its hit number.
 	bool                                          pixel_probe         = false;
 	uint64_t                                      pixel_probe_address = 0;
@@ -310,6 +321,8 @@ void               EmitNanTraceExport(EmitterState& state, uint32_t half, uint32
                                       uint32_t target);
 // Records whether this float instruction created a NaN.
 void               EmitNanTrace(ValueEmitContext& ctx, const IR::Inst& inst);
+// Collects a translator write-probe run (ReferenceU32) and checks the write in active lanes.
+void               EmitNanWriteProbe(ValueEmitContext& ctx, const IR::Inst& inst);
 [[nodiscard]] bool PixelProbeSelected(const EmitterState& state);
 void               EmitPixelProbeComputeCoord(EmitterState& state, uint32_t x, uint32_t y);
 [[nodiscard]] bool PixelWritersMode();

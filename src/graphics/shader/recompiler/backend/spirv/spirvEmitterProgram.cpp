@@ -242,6 +242,9 @@ void EmitDirectInstruction(ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (ctx.state.nan_trace) {
 		EmitNanTrace(ctx, inst);
 	}
+	if (ctx.state.nan_write_probe && inst.GetOpcode() == IR::ValueOpcode::ReferenceU32) {
+		EmitNanWriteProbe(ctx, inst);
+	}
 	if (ctx.state.pixel_probe) {
 		EmitPixelProbe(ctx, inst);
 	}

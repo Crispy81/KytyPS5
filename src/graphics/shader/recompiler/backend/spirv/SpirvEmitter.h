@@ -53,10 +53,33 @@ struct NanTraceTarget {
 // overflow): NaN origins, the latest NaN origin of each NaN colour export, its first NaN
 // origin, the latest infinity origin of each infinite colour export, and the latest origin of
 // a finite value above 64512 for each such colour export.
-[[nodiscard]] constexpr uint32_t NanTraceRegionWords(uint32_t capacity) {
+// Write probe (KYTY_NAN_TRACE_WRITES, on unless =0): every VGPR write of a traced shader is
+// checked in the lanes EXEC keeps, so values that switched-off lanes compute and throw away
+// (all lanes run every instruction here) never count. The translator emits, per write, a run
+// of ReferenceU32: marker | pc/4, EXEC bit, the written value, three source words.
+inline constexpr uint32_t NanWriteMarker      = 0x4e570000u;
+inline constexpr uint32_t NanWriteValues      = 5; // References after the marker.
+inline constexpr uint32_t NanWritePcSlots     = 16384; // pc/4; the last slot counts overflow.
+inline constexpr uint32_t NanWriteSampleSlots = 128;
+inline constexpr uint32_t NanWriteSampleWords = 10;
+inline constexpr uint32_t NanWriteHeaderWords = 8;
+// Area: header [0] probed writes in active lanes, [1] NaN writes, [2] infinite writes; then four
+// pc tables: NaN writes, NaN made from non-NaN sources, infinity made from finite sources, and
+// each lane's first made NaN; then samples of made NaN/infinity: [0] pc/4 + 1 (0 = free),
+// [1] kind (1 NaN, 2 infinity), [2..4] source words, [5] value, [6] workgroup x | y << 16,
+// [7] local invocation index, [8] lane half, [9] EXEC bit.
+[[nodiscard]] constexpr uint32_t NanWriteAreaWord(uint32_t capacity) {
 	return NanTraceHeaderWords + 5u * (capacity + 1u);
 }
+[[nodiscard]] constexpr uint32_t NanWriteAreaWords() {
+	return NanWriteHeaderWords + 4u * NanWritePcSlots + NanWriteSampleSlots * NanWriteSampleWords;
+}
+[[nodiscard]] constexpr uint32_t NanTraceRegionWords(uint32_t capacity) {
+	return NanWriteAreaWord(capacity) + NanWriteAreaWords();
+}
 void SetNanTraceTarget(const NanTraceTarget& target);
+// Whether the translator should emit write probes for this shader.
+[[nodiscard]] bool NanTraceWritesSelected(uint64_t shader_hash);
 
 // KYTY_PIXEL_PROBE=<x>,<y> (with KYTY_NAN_TRACE_SHADER): every traced pixel shader records the
 // F32, U32 and U1 results of its instructions at that render-target pixel. Words: [0] hits, then

@@ -37,6 +37,8 @@ public:
 	      float_mode(float_mode) {}
 
 	void TranslateInstruction(const Decoder::Instruction& inst);
+	// Diagnostics: every VGPR write also emits a write-probe run (see Spirv::NanWriteMarker).
+	void EnableNanWriteProbe();
 	void TranslateEmbeddedFetch(const Decoder::Instruction& inst, uint32_t attribute,
 	                            uint32_t component_count, const ShaderBufferResource& resource);
 	void AddBranchCondition(const CFG::Graph& graph, const CFG::BasicBlock& source,
@@ -275,6 +277,8 @@ private:
 	void EmitInterpolation(const Decoder::Instruction& inst);
 	void EmitMemory(const Decoder::Instruction& inst);
 	static void FailMissingTranslation(const Decoder::Instruction& inst);
+	void        CaptureProbeSources(const Decoder::Instruction& inst);
+	void        EmitNanWriteProbe(IR::U32 value);
 
 	IR::Program&      program;
 	IR::IREmitter     ir;
@@ -284,6 +288,8 @@ private:
 	uint32_t          current_vector_limit = 1;
 	const LaneSpills& lane_spills;
 	uint8_t           float_mode;
+	bool              nan_write_probe = false;
+	std::array<IR::U32, 3> probe_sources {};
 };
 
 } // namespace Libs::Graphics::ShaderRecompiler::Frontend

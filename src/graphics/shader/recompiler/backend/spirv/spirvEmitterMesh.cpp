@@ -38,6 +38,18 @@ void SetNanTraceTarget(const NanTraceTarget& target) {
 	g_nan_trace_target = target;
 }
 
+bool NanTraceWritesSelected(uint64_t shader_hash) {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_NAN_TRACE_WRITES");
+		return text == nullptr || std::strcmp(text, "0") != 0;
+	}();
+	if (!enabled || shader_hash == 0) {
+		return false;
+	}
+	return std::ranges::find(g_nan_trace_target.shader_hashes, shader_hash) !=
+	       g_nan_trace_target.shader_hashes.end();
+}
+
 namespace {
 PixelProbeTarget g_pixel_probe_target;
 } // namespace
@@ -317,6 +329,13 @@ void DefineNanTrace(EmitterState& state) {
 	    MeshArray(state, spv::StorageClassPrivate, TypeU32(state), state.lane_count);
 	for (auto& variable: state.nan_sample_variables) {
 		variable = MeshArray(state, spv::StorageClassPrivate, TypeU32(state), state.lane_count);
+	}
+	state.nan_write_probe = NanTraceWritesSelected(state.program.shader_hash);
+	if (state.nan_write_probe) {
+		state.nan_write_area = NanWriteAreaWord(target.capacity);
+		state.nan_write_first_variable =
+		    MeshArray(state, spv::StorageClassPrivate, TypeU32(state), state.lane_count);
+		LOGF("NanTrace: write probe on for shader %016" PRIx64 "\n", state.program.shader_hash);
 	}
 	if (PixelProbeSelected(state)) {
 		state.pixel_probe         = true;
@@ -801,6 +820,16 @@ void EmitNanTraceBegin(EmitterState& state) {
 			                                      TypeU32(state), ConstantU32(state, half)),
 			                          ConstantU32(state, UINT32_MAX));
 		}
+		if (state.nan_write_first_variable != 0) {
+			state.builder.AddFunction(spv::OpStore,
+			                          MeshElement(state, state.nan_write_first_variable,
+			                                      spv::StorageClassPrivate, TypeU32(state),
+			                                      ConstantU32(state, half)),
+			                          ConstantU32(state, UINT32_MAX));
+		}
+	}
+	for (auto& run: state.nan_write) {
+		run.stage = 0;
 	}
 	if (state.pixel_probe) {
 		EmitPixelProbeBegin(state);
@@ -1067,6 +1096,104 @@ void EmitNanTrace(ValueEmitContext& ctx, const IR::Inst& inst) {
 		state.builder.AddFunction(spv::OpStore, pointer,
 		                          Select(state, u32, take, samples[sample], old));
 	}
+}
+
+void EmitNanWriteProbe(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto&      state = ctx.state;
+	const auto half  = state.lane_half < state.nan_write.size() ? state.lane_half : 0u;
+	auto&      run   = state.nan_write[half];
+	const auto arg   = inst.Arg(0);
+	if (run.stage == 0) {
+		if (arg.IsImmediate() && arg.GetType() == IR::Type::U32 &&
+		    (arg.U32() & 0xffff0000u) == NanWriteMarker) {
+			run.stage   = 1;
+			run.pc_slot = std::min(arg.U32() & 0xffffu, NanWritePcSlots - 1u);
+		}
+		return;
+	}
+	run.ids[run.stage - 1] = ctx.Arg(inst, 0);
+	if (run.stage++ < NanWriteValues) {
+		return;
+	}
+	run.stage = 0;
+	// ids: [0] EXEC bit, [1] written value, [2..4] source words.
+	const auto u32    = TypeU32(state);
+	const auto f32    = TypeF32(state);
+	const auto bool_t = TypeBool(state);
+	const auto as_f32 = [&](uint32_t v) { return Unary(state, spv::OpBitcast, f32, v); };
+	const auto is_nan = [&](uint32_t v) { return Unary(state, spv::OpIsNan, bool_t, as_f32(v)); };
+	const auto is_inf = [&](uint32_t v) { return Unary(state, spv::OpIsInf, bool_t, as_f32(v)); };
+	const auto both   = [&](uint32_t a, uint32_t b) { return Binary(state, spv::OpLogicalAnd, bool_t, a, b); };
+	const auto either = [&](uint32_t a, uint32_t b) { return Binary(state, spv::OpLogicalOr, bool_t, a, b); };
+	const auto none   = [&](uint32_t a) { return Unary(state, spv::OpLogicalNot, bool_t, a); };
+	const auto one    = [&](uint32_t c) {
+        return Select(state, u32, c, ConstantU32(state, 1u), ConstantU32(state, 0u));
+	};
+	const auto active = Binary(state, spv::OpINotEqual, bool_t, run.ids[0], ConstantU32(state, 0u));
+	const auto value  = run.ids[1];
+	auto       source_nan     = ConstantBool(state, false);
+	auto       source_special = ConstantBool(state, false);
+	for (uint32_t i = 2; i < NanWriteValues; i++) {
+		const auto nan = is_nan(run.ids[i]);
+		source_nan     = either(source_nan, nan);
+		source_special = either(source_special, either(nan, is_inf(run.ids[i])));
+	}
+	const auto nan      = both(active, is_nan(value));
+	const auto inf      = both(active, is_inf(value));
+	const auto made_nan = both(nan, none(source_nan));
+	const auto made_inf = both(inf, none(source_special));
+	const auto area     = state.nan_write_area;
+	const auto word     = [&](uint32_t w) { return ConstantU32(state, area + w); };
+	const auto table    = [&](uint32_t t) { return word(NanWriteHeaderWords + t * NanWritePcSlots + run.pc_slot); };
+	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, word(0), one(active));
+	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, word(1), one(nan));
+	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, word(2), one(inf));
+	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, table(0), one(nan));
+	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, table(1), one(made_nan));
+	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, table(2), one(made_inf));
+	const auto first_pointer = MeshElement(state, state.nan_write_first_variable,
+	                                       spv::StorageClassPrivate, u32, ConstantU32(state, half));
+	const auto first = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, u32, first, first_pointer);
+	const auto take =
+	    both(made_nan, Binary(state, spv::OpIEqual, bool_t, first, ConstantU32(state, UINT32_MAX)));
+	state.builder.AddFunction(spv::OpStore, first_pointer,
+	                          Select(state, u32, take, ConstantU32(state, run.pc_slot), first));
+	(void)NanTraceAtomic(state, spv::OpAtomicIAdd, table(3), one(take));
+	// One sample slot per (pc, kind); the host frees it after logging.
+	const auto ids = run.ids;
+	EmitIfCondition(state, either(made_nan, made_inf), [&] {
+		const auto samples = area + NanWriteHeaderWords + 4u * NanWritePcSlots;
+		const auto slot_word = [&](uint32_t kind) {
+			return samples + ((run.pc_slot * 2u + kind) % NanWriteSampleSlots) * NanWriteSampleWords;
+		};
+		const auto base = Select(state, u32, made_nan, ConstantU32(state, slot_word(0)),
+		                         ConstantU32(state, slot_word(1)));
+		const auto old  = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAtomicCompareExchange, u32, old, NanTracePointer(state, base),
+		                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u),
+		                          ConstantU32(state, 0u), ConstantU32(state, run.pc_slot + 1u),
+		                          ConstantU32(state, 0u));
+		EmitIfCondition(state, Binary(state, spv::OpIEqual, bool_t, old, ConstantU32(state, 0u)), [&] {
+			const auto put = [&](uint32_t offset, uint32_t v) {
+				(void)NanTraceAtomic(state, spv::OpAtomicExchange,
+				                     Binary(state, spv::OpIAdd, u32, base, ConstantU32(state, offset)), v);
+			};
+			put(1u, Select(state, u32, made_nan, ConstantU32(state, 1u), ConstantU32(state, 2u)));
+			put(2u, ids[2]);
+			put(3u, ids[3]);
+			put(4u, ids[4]);
+			put(5u, value);
+			const auto group_x = EmitInputComponentU32(state, IR::StageInputKind::WorkgroupId, 0);
+			const auto group_y = EmitInputComponentU32(state, IR::StageInputKind::WorkgroupId, 1);
+			put(6u, Binary(state, spv::OpBitwiseOr, u32,
+			               Binary(state, spv::OpBitwiseAnd, u32, group_x, ConstantU32(state, 0xffffu)),
+			               Binary(state, spv::OpShiftLeftLogical, u32, group_y, ConstantU32(state, 16u))));
+			put(7u, EmitLocalInvocationIndex(state));
+			put(8u, ConstantU32(state, half));
+			put(9u, ids[0]);
+		});
+	});
 }
 
 

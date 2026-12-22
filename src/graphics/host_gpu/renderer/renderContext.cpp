@@ -12,6 +12,9 @@
 #include "libs/errno.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <limits>
 #include <atomic>
 #include <bit>
 #include <cinttypes>
@@ -398,6 +401,76 @@ void RenderContext::ReportNanTrace() {
 				     m_nan_trace_targets[region], table == 0 ? "nan" : "inf", sample[0] - 1u,
 				     bits(sample[1]), bits(sample[2]), bits(sample[3]), sample[1], sample[2], sample[3],
 				     sample[4]);
+				sample[0] = 0;
+				rearmed   = true;
+			}
+		}
+	}
+	// Write probe: VGPR writes in active lanes only. Log the pc tables when the NaN or infinite
+	// write count doubles, and every sample (at most 16 per pc and kind).
+	{
+		using namespace ShaderRecompiler::Spirv;
+		const auto half_to_float = [](uint32_t h) {
+			const uint32_t sign = (h >> 15u) & 1u, exp = (h >> 10u) & 0x1fu, mant = h & 0x3ffu;
+			float v = 0.0f;
+			if (exp == 0) {
+				v = std::ldexp(static_cast<float>(mant), -24);
+			} else if (exp == 31) {
+				v = mant != 0 ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+			} else {
+				v = std::ldexp(static_cast<float>(mant | 0x400u), static_cast<int>(exp) - 25);
+			}
+			return sign != 0 ? -v : v;
+		};
+		static std::array<uint32_t, NanTraceMaxTargets> logged_special {};
+		static std::array<bool, NanTraceMaxTargets>     logged_once {};
+		const auto area_word = NanWriteAreaWord(capacity);
+		for (uint32_t region = 0; region < m_nan_trace_count; region++) {
+			auto*      area    = writable + region * region_words + area_word;
+			const auto special = area[1] + area[2];
+			const bool grew    = special != 0 && (logged_special[region] == 0 || special / 2u >= logged_special[region]);
+			if ((area[0] != 0 && !logged_once[region]) || grew) {
+				logged_once[region] = true;
+				if (special != 0) logged_special[region] = special;
+				const auto top = [&](uint32_t t) {
+					std::vector<std::pair<uint32_t, uint32_t>> histogram;
+					const auto* slots = area + NanWriteHeaderWords + t * NanWritePcSlots;
+					for (uint32_t slot = 0; slot < NanWritePcSlots; slot++) {
+						if (slots[slot] != 0) histogram.emplace_back(slots[slot], slot);
+					}
+					std::sort(histogram.rbegin(), histogram.rend());
+					std::string text;
+					for (size_t i = 0; i < std::min<size_t>(histogram.size(), 16); i++) {
+						text += fmt::format(" 0x{:x}x{}", histogram[i].second * 4u, histogram[i].first);
+					}
+					return text;
+				};
+				LOGF("NanWrites: shader %016" PRIx64 " active_writes=%u nan_writes=%u inf_writes=%u | nan_by_pc:%s | "
+				     "made_nan_by_pc:%s | made_inf_by_pc:%s | first_made_nan_by_pc:%s\n",
+				     m_nan_trace_targets[region], area[0], area[1], area[2], top(0).c_str(), top(1).c_str(),
+				     top(2).c_str(), top(3).c_str());
+			}
+			auto* samples = area + NanWriteHeaderWords + 4u * NanWritePcSlots;
+			for (uint32_t slot = 0; slot < NanWriteSampleSlots; slot++) {
+				auto* sample = samples + slot * NanWriteSampleWords;
+				if (sample[0] == 0) {
+					continue;
+				}
+				static std::unordered_map<uint64_t, uint32_t> write_logged;
+				const uint64_t key = (uint64_t {region} << 40u) | (uint64_t {sample[1]} << 32u) | sample[0];
+				if (++write_logged[key] <= 16u) {
+					const auto f = [](uint32_t v) { return static_cast<double>(std::bit_cast<float>(v)); };
+					const auto h = [&](uint32_t v, uint32_t shift) {
+						return static_cast<double>(half_to_float((v >> shift) & 0xffffu));
+					};
+					LOGF("NanWriteSample: shader %016" PRIx64 " pc=0x%x made=%s sources=0x%08x,0x%08x,0x%08x "
+					     "(f32 %.9g,%.9g,%.9g; src0 f16 lo %.6g hi %.6g) value=0x%08x (f32 %.9g; f16 lo %.6g hi %.6g) "
+					     "group=%u,%u local=%u half=%u exec=%u\n",
+					     m_nan_trace_targets[region], (sample[0] - 1u) * 4u, sample[1] == 1 ? "nan" : "inf",
+					     sample[2], sample[3], sample[4], f(sample[2]), f(sample[3]), f(sample[4]), h(sample[2], 0),
+					     h(sample[2], 16), sample[5], f(sample[5]), h(sample[5], 0), h(sample[5], 16),
+					     sample[6] & 0xffffu, sample[6] >> 16u, sample[7], sample[8], sample[9]);
+				}
 				sample[0] = 0;
 				rearmed   = true;
 			}
