@@ -11,6 +11,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "loader/systemContent.h"
@@ -867,6 +868,11 @@ void NoteSpeculatedWalkerWord(Graphics::BufferCache& buffers, uint64_t vaddr);
 } // namespace
 
 namespace {
+// GPU-thread clean-page memo; generated walker code reads it too (KYTY_WALKER_INLINE).
+Graphics::ShaderRecompiler::IR::SrtWalkerFastMemo g_walker_fast_memo;
+} // namespace
+
+namespace {
 // KYTY_PERF_LOG: how SRT walker loads are served, logged every 5 s from the GPU thread.
 struct WalkerLoadStats {
 	enum Path : uint32_t {
@@ -878,6 +884,7 @@ struct WalkerLoadStats {
 	uint64_t counts[Count] {};
 	uint64_t calls      = 0;
 	uint64_t generation = 0;
+	uint64_t inline_hits = 0;
 	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
 };
 thread_local WalkerLoadStats t_walker_stats;
@@ -902,6 +909,11 @@ void NoteWalkerPath(WalkerLoadStats::Path path, uint64_t generation) {
 	for (uint32_t i = 0; i < WalkerLoadStats::Count; i++) {
 		if (i != WalkerLoadStats::StickyStale && i != WalkerLoadStats::Unhandled) total += stats.counts[i];
 	}
+	const auto inline_hits = g_walker_fast_memo.hits - stats.inline_hits;
+	total += inline_hits;
+	if (inline_hits != 0) {
+		text += fmt::format(" inline={:.0f}/s", static_cast<double>(inline_hits) / seconds);
+	}
 	for (uint32_t i = 0; i < WalkerLoadStats::Count; i++) {
 		if (stats.counts[i] != 0) {
 			text += fmt::format(" {}={:.0f}/s", WalkerLoadStats::kNames[i],
@@ -913,6 +925,7 @@ void NoteWalkerPath(WalkerLoadStats::Path path, uint64_t generation) {
 	stats       = {};
 	stats.last  = now;
 	stats.generation = generation;
+	stats.inline_hits = g_walker_fast_memo.hits;
 }
 
 thread_local bool t_trace_walker = false;
@@ -1033,14 +1046,14 @@ void NoteSpeculatedWalkerWord(Graphics::BufferCache& buffers, uint64_t vaddr) {
 }
 } // namespace
 
-// KYTY_WALKER_STICKY=1 (speed item 3c): a speculated word stays in the table when the dirty
+// KYTY_WALKER_STICKY (speed item 3c, default on; 0 for the old way): a speculated word stays in the table when the dirty
 // generation moves. Such a word is only taken out when its check finds it changed
 // (ForgetSpeculatedWalkerWord) or the mapping moves; the full path would speculate it again and
 // read the same backing, at about a microsecond a word.
 bool WalkerStickyKeep() {
 	static const bool enabled = [] {
 		const char* text = std::getenv("KYTY_WALKER_STICKY");
-		return text != nullptr && *text != '\0' && *text != '0';
+		return text == nullptr || *text == '\0' || *text != '0';
 	}();
 	return enabled;
 }
@@ -1064,15 +1077,11 @@ bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value) {
 	if (buffers.ZeroCopyEnabled() || !Graphics::GuestGpu::IsGpuThread()) {
 		return false;
 	}
-	struct Entry {
-		uint64_t page           = UINT64_MAX;
-		uint64_t generation     = 0;
-		uint64_t map_generation = 0;
-		uint64_t host           = 0; // The page's backing alias.
-	};
-	thread_local std::array<Entry, 1024> memo {};
+	// The memo is the GPU thread's (only it gets here); generated walker code reads the same
+	// entries (KYTY_WALKER_INLINE).
+	auto&      memo           = g_walker_fast_memo.entries;
 	const auto page           = vaddr >> PageBits;
-	auto&      entry          = memo[page % memo.size()];
+	auto&      entry          = memo[page % std::size(memo)];
 	const auto generation     = buffers.DirtyGeneration();
 	const auto map_generation = g_guest_address_space->MapGeneration();
 	bool refreshed = false;
@@ -1117,6 +1126,39 @@ bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value) {
 	TraceWalk(vaddr, "clean", value, sizeof(*value));
 	return true;
 }
+
+bool WalkerInlineEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_WALKER_INLINE");
+		return text != nullptr && *text != '\0' && *text != '0' &&
+		       Graphics::BufferCache::WalkerMemoLevel() >= 1;
+	}();
+	return enabled;
+}
+
+namespace {
+static_assert(sizeof(std::atomic<uint64_t>) == sizeof(uint64_t) && std::atomic<uint64_t>::is_always_lock_free);
+
+Graphics::ShaderRecompiler::IR::SrtWalkerFastMemo* ProvideWalkerFastMemo() {
+	if (!WalkerInlineEnabled() || g_gpu_resources == nullptr || !Graphics::GuestGpu::IsGpuThread()) {
+		return nullptr;
+	}
+	auto& buffers = GetGpuResources().GetBufferCache();
+	if (buffers.ZeroCopyEnabled()) {
+		return nullptr;
+	}
+	g_walker_fast_memo.dirty_generation =
+	    reinterpret_cast<const uint64_t*>(&buffers.DirtyGenerationCounter());
+	g_walker_fast_memo.map_generation =
+	    reinterpret_cast<const uint64_t*>(&g_guest_address_space->MapGenerationCounter());
+	return &g_walker_fast_memo;
+}
+
+[[maybe_unused]] const bool g_walker_fast_memo_registered = [] {
+	Graphics::ShaderRecompiler::IR::SetSrtWalkerFastMemoProvider(&ProvideWalkerFastMemo);
+	return true;
+}();
+} // namespace
 
 void ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size) {
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size) ||

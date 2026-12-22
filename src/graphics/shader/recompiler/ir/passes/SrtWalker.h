@@ -88,6 +88,27 @@ uint32_t SrtWalkerLoadLength(uint64_t rip);
 // directly, so loads of GPU-pending memory take no page fault (KYTY_SPEC_SRT).
 using SrtWalkerLoadHook = uint32_t (*)(uint64_t address);
 void SetSrtWalkerLoadHook(SrtWalkerLoadHook hook);
+// KYTY_WALKER_INLINE (speed item 3c): pages the GPU thread found clean are read by the walker code
+// itself from their backing alias, without the hook call or a page fault. Filled and owned by the
+// GPU thread (kernel memory); an entry holds while both generation counters hold. Layout is read
+// by generated code: keep the offsets.
+struct SrtWalkerFastMemo {
+	struct Entry {
+		uint64_t page           = UINT64_MAX;
+		uint64_t generation     = 0;
+		uint64_t map_generation = 0;
+		uint64_t host           = 0; // Backing alias of the page; 0 means take the slow path.
+	};
+	static constexpr uint32_t Entries = 1024; // Power of two.
+	const uint64_t*           dirty_generation = nullptr; // offset 0
+	const uint64_t*           map_generation   = nullptr; // offset 8
+	uint64_t                  hits             = 0;       // offset 16
+	uint64_t                  reserved         = 0;
+	Entry                     entries[Entries] {};        // offset 32, 32 bytes each
+};
+// Returns the memo for a walk on this thread, or nullptr for the old path.
+using SrtWalkerFastMemoProvider = SrtWalkerFastMemo* (*)();
+void SetSrtWalkerFastMemoProvider(SrtWalkerFastMemoProvider provider);
 
 // Nonnegative affine coefficients: element zero is constant, remaining elements are
 // caller-selected leaves. Runtime range proofs must additionally exclude U32 wrap.

@@ -117,6 +117,7 @@ public:
 	[[nodiscard]] uint64_t MapGeneration() const {
 		return m_map_generation.load(std::memory_order_acquire);
 	}
+	[[nodiscard]] const std::atomic<uint64_t>& MapGenerationCounter() const { return m_map_generation; }
 
 	void ZeroRange(uint64_t backing_offset, uint64_t size) {
 		std::memset(m_backing_base + backing_offset, 0, size);
@@ -526,6 +527,9 @@ public:
 	[[nodiscard]] uint64_t GetGranularity() const { return m_granularity; }
 	[[nodiscard]] uint64_t GetBackingBase() const { return m_backing->GetBackingBase(); }
 	[[nodiscard]] uint64_t MapGeneration() const { return m_backing->MapGeneration(); }
+	[[nodiscard]] const std::atomic<uint64_t>& MapGenerationCounter() const {
+		return m_backing->MapGenerationCounter();
+	}
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_backing->GetBackingSize(); }
 
 	void ZeroBacking(uint64_t backing_offset, uint64_t size) {

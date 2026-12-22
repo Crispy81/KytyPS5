@@ -179,6 +179,7 @@ public:
 	// Changes whenever a range gains GPU-written bytes, so a range seen clean (no NeedsGpuSync, no
 	// readback in flight) stays clean while it holds: readbacks only start over GPU-written
 	// bytes, and their windows publish only those.
+	[[nodiscard]] const std::atomic<uint64_t>& DirtyGenerationCounter() const { return m_dirty_generation; }
 	[[nodiscard]] uint64_t DirtyGeneration() const {
 		return m_dirty_generation.load(std::memory_order_acquire);
 	}
@@ -188,13 +189,13 @@ public:
 	[[nodiscard]] static bool EagerFlushEnabled();
 	void NoteGpuThreadWait(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool TakeEagerFlush() { return std::exchange(m_eager_flush_pending, false); }
-	// KYTY_WALKER_MEMO: 0 off; 1 (default) page memo, any write binding or readback start moves
-	// the dirty generation; 2 only new GPU-written bytes move it, and speculated words are
-	// memoized too (measured no faster than 1).
+	// KYTY_WALKER_MEMO: 0 off; 1 page memo, any write binding or readback start moves the dirty
+	// generation; 2 (default since speed item 3c) only new GPU-written bytes move it, and
+	// speculated words are memoized too (with KYTY_WALKER_STICKY: Requiem lowest fps 10 -> 13).
 	[[nodiscard]] static int WalkerMemoLevel() {
 		static const int level = [] {
 			const char* text = std::getenv("KYTY_WALKER_MEMO");
-			return text == nullptr || *text == '\0' ? 1 : std::clamp(std::atoi(text), 0, 2);
+			return text == nullptr || *text == '\0' ? 2 : std::clamp(std::atoi(text), 0, 2);
 		}();
 		return level;
 	}

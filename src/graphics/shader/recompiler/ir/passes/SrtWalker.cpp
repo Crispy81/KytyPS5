@@ -5,6 +5,7 @@
 #include "common/assert.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
+#include <cstddef>
 #include <xbyak/xbyak.h>
 
 #include <algorithm>
@@ -419,6 +420,7 @@ private:
 // plain user data are folded at emission. Registers: rdi user data, rsi flat buffer, rdx scratch
 // plus m_bias, r8 capture cursor.
 SrtWalkerLoadHook g_load_hook = nullptr;
+SrtWalkerFastMemoProvider g_fast_memo_provider = nullptr;
 
 class WalkerCompiler {
 public:
@@ -778,6 +780,8 @@ void WalkerCompiler::Layout() {
 		slot = offset;
 		offset += 8u;
 	}
+	m_plan.srt_fast_memo = offset;
+	offset += 8u;
 	// Captured addresses come last; EmitRead counts them.
 	m_plan.srt_captures = offset;
 }
@@ -1069,6 +1073,48 @@ void WalkerCompiler::EmitRead(const Node& node) {
 			c.cmp(c.r11, c.rcx);
 			c.ja(zero, Near);
 		}
+		Xbyak::Label loaded;
+		if (g_fast_memo_provider != nullptr) {
+			// Fast memo hit: eax = [entry.host + page offset]; rax, rcx and r11 come back unchanged
+			// on a miss except rax, which the slow path sets.
+			Xbyak::Label miss, slow;
+			static_assert(sizeof(SrtWalkerFastMemo::Entry) == 32 && offsetof(SrtWalkerFastMemo, entries) == 32);
+			c.mov(c.rax, c.qword[At(m_plan.srt_fast_memo)]);
+			c.test(c.rax, c.rax);
+			c.jz(slow, Near);
+			c.push(c.rcx);
+			c.push(c.r11);
+			c.mov(c.r11, c.r10);
+			c.shr(c.r11, 12);
+			c.mov(c.ecx, c.r11d);
+			c.and_(c.ecx, SrtWalkerFastMemo::Entries - 1u);
+			c.shl(c.ecx, 5);
+			c.lea(c.rcx, c.ptr[c.rax + c.rcx + 32]);
+			c.cmp(c.qword[c.rcx], c.r11);
+			c.jne(miss, Near);
+			c.mov(c.r11, c.qword[c.rax]);
+			c.mov(c.r11, c.qword[c.r11]);
+			c.cmp(c.qword[c.rcx + 8], c.r11);
+			c.jne(miss, Near);
+			c.mov(c.r11, c.qword[c.rax + 8]);
+			c.mov(c.r11, c.qword[c.r11]);
+			c.cmp(c.qword[c.rcx + 16], c.r11);
+			c.jne(miss, Near);
+			c.mov(c.rcx, c.qword[c.rcx + 24]);
+			c.test(c.rcx, c.rcx);
+			c.jz(miss, Near);
+			c.inc(c.qword[c.rax + 16]);
+			c.mov(c.r11, c.r10);
+			c.and_(c.r11d, 0xfffu);
+			c.mov(c.eax, c.dword[c.rcx + c.r11]);
+			c.pop(c.r11);
+			c.pop(c.rcx);
+			c.jmp(loaded, Near);
+			c.L(miss);
+			c.pop(c.r11);
+			c.pop(c.rcx);
+			c.L(slow);
+		}
 		if (g_load_hook != nullptr) {
 			// eax = hook(r10), every register the walker may hold preserved, the stack aligned.
 			c.push(c.rcx);
@@ -1105,6 +1151,7 @@ void WalkerCompiler::EmitRead(const Node& node) {
 			// Every guest load is mov eax, [r10] (41 8b 02), which the fault handler completes.
 			c.mov(c.eax, c.dword[c.r10]);
 		}
+		c.L(loaded);
 		++m_captures;
 		c.mov(c.qword[c.r8], c.r10);
 		c.add(c.r8, 8);
@@ -1542,6 +1589,8 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 	if (plan.srt_code == nullptr || runtime.user_data.size() < plan.srt_user_data) return false;
 	flat.assign(plan.srt_reads.size(), 0u);
 	using Walker = const uint64_t* KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*, uint64_t*, uint64_t);
+	plan.srt_scratch[plan.srt_fast_memo / 8u] =
+	    g_fast_memo_provider != nullptr ? reinterpret_cast<uint64_t>(g_fast_memo_provider()) : 0u;
 	t_running_walker = plan.srt_code.get();
 	const auto* end = plan.srt_code->getCode<Walker>()(runtime.user_data.data(), flat.data(),
 	                                                     plan.srt_scratch.data(), runtime.shader_base);
@@ -1604,6 +1653,10 @@ bool ValidateWaveUniformValue(const ResourcePlan& program, Value value) {
 
 void SetSrtWalkerLoadHook(SrtWalkerLoadHook hook) {
 	g_load_hook = hook;
+}
+
+void SetSrtWalkerFastMemoProvider(SrtWalkerFastMemoProvider provider) {
+	g_fast_memo_provider = provider;
 }
 
 uint32_t SrtWalkerLoadLength(uint64_t rip) {
