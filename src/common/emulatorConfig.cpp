@@ -462,6 +462,15 @@ void ForceSharedMemoryFences() {
 	g_config->shared_memory_fences = true;
 }
 
+bool LiveBudgetEnabled() {
+	// KYTY_LIVE_BUDGET=1: cache collection levels follow the current driver budget (off by default).
+	static const bool on = [] {
+		const char* text = std::getenv("KYTY_LIVE_BUDGET");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return on;
+}
+
 uint32_t ImageGcIdleTicks() {
 	// KYTY_IMAGE_GC_IDLE=N sets it for any title (0 = default ages).
 	static const uint32_t value = [] {

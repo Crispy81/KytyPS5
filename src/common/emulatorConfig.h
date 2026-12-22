@@ -270,6 +270,7 @@ void ForceInvariantVertexPosition();
 bool SharedMemoryFencesEnabled();
 void ForceSharedMemoryFences();
 // Per-title defaults: under memory pressure, free images idle this many GC ticks (0 = default).
+bool     LiveBudgetEnabled();
 uint32_t ImageGcIdleTicks();
 void     ForceImageGcIdleTicks(uint32_t ticks);
 // Per-title defaults: images of at least this many texels (width*height*depth*layers) get their

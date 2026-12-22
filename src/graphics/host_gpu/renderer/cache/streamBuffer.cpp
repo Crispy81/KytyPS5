@@ -464,6 +464,9 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 			     count + 1);
 		}
 	}
+	if (size >= (uint64_t {256} << 20u)) {
+		GraphicContext::NoteLargeRequest(size);
+	}
 	if (usage == MemoryUsage::Upload && size >= LargeUploadSize &&
 	    !KeepsHeapReserve(graphics, static_cast<const VkBufferCreateInfo&>(buffer_info),
 	                      allocation_info, size)) {

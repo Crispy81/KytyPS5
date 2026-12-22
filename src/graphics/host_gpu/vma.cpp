@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cinttypes>
 #include <cstdlib>
@@ -416,6 +417,20 @@ uint64_t GraphicContext::GetPooledImageBytes() const {
 	auto&            pool = GetImagePool();
 	std::scoped_lock lock(pool.mutex);
 	return pool.bytes;
+}
+
+namespace {
+std::atomic<uint64_t> g_largest_request {0};
+} // namespace
+
+void GraphicContext::NoteLargeRequest(uint64_t bytes) {
+	auto seen = g_largest_request.load(std::memory_order_relaxed);
+	while (bytes > seen && !g_largest_request.compare_exchange_weak(seen, bytes, std::memory_order_relaxed)) {
+	}
+}
+
+uint64_t GraphicContext::LargestRequest() {
+	return g_largest_request.load(std::memory_order_relaxed);
 }
 
 bool GraphicContext::FreePooledImages() const {

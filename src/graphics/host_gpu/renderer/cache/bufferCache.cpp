@@ -5,6 +5,7 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -2300,6 +2301,21 @@ void BufferCache::RunGarbageCollector() {
 	const auto tick = m_gc_tick++;
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
+	}
+	if (Config::LiveBudgetEnabled() && m_graphics.CanReportMemoryUsage()) {
+		// Same levels as the image collector (KYTY_LIVE_BUDGET): the current budget, less room for
+		// the largest single allocation seen.
+		constexpr int64_t GiB    = 1024ll * 1024 * 1024;
+		const auto        budget = static_cast<int64_t>(
+            std::min<uint64_t>(m_graphics.GetTotalMemoryBudget(), INT64_MAX));
+		const auto reserve = std::max<int64_t>(
+		    static_cast<int64_t>(std::min<uint64_t>(GraphicContext::LargestRequest(), 4ull << 30u)) * 5 / 4,
+		    GiB + GiB / 2);
+		const auto threshold = std::min<int64_t>(budget, 8 * GiB);
+		const auto critical  = std::max<int64_t>(std::min(budget - 2 * threshold / 10, budget - reserve), 2 * GiB);
+		const auto expected  = std::min<int64_t>(std::min(budget - 6 * threshold / 10, budget - GiB), critical - GiB / 2);
+		m_trigger_gc_memory  = static_cast<uint64_t>(std::max<int64_t>(expected, GiB));
+		m_critical_gc_memory = static_cast<uint64_t>(critical);
 	}
 	// KYTY_MEM_LOG=1: every 120 collections, the cached buffers' device memory and the largest ones.
 	static const bool mem_log = [] {

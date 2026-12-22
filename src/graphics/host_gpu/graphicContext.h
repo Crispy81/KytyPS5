@@ -135,6 +135,10 @@ struct GraphicContext {
 	[[nodiscard]] uint64_t GetPooledImageBytes() const;
 	// Frees them; false when there were none.
 	bool                   FreePooledImages() const;
+	// KYTY_LIVE_BUDGET: the caches set their collection levels from the driver's current budget,
+	// keeping room for the largest single allocation seen (TLOU Part II: 0.4-5 GB requests).
+	static void            NoteLargeRequest(uint64_t bytes);
+	[[nodiscard]] static uint64_t LargestRequest();
 	void                   DeleteImage(VulkanImage& image);
 
 	uint32_t screen_width  = 0;

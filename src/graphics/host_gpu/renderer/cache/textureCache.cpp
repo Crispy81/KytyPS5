@@ -774,6 +774,7 @@ ImageId TextureCache::InsertImage(const ImageInfo& info, const char* path) {
 	// Images of 256 MB or more, with the descriptor that asked for them (TLOU Part II creates a
 	// 2560x1440 R32 array of 28 layers again and again before it runs out of video memory).
 	if (info.data.size >= (uint64_t {256} << 20u)) {
+		GraphicContext::NoteLargeRequest(info.data.size);
 		static std::atomic<uint32_t> large_logged {0};
 		if (large_logged.fetch_add(1, std::memory_order_relaxed) < 128) {
 			std::string words;
@@ -3790,6 +3791,34 @@ void TextureCache::RunGarbageCollector() {
 	    pending != 0) {
 		TextureTrace::g_frames.store(pending, std::memory_order_relaxed);
 		LOGF("TextureTrace ===== start of frame %" PRIu64 " =====\n", tick + 1);
+	}
+	if (Config::LiveBudgetEnabled() && m_graphics.CanReportMemoryUsage()) {
+		// The driver budget shrinks when other programs take video memory, and single requests can
+		// be gigabytes (TLOU Part II): collect hard early enough to leave room for the largest one.
+		constexpr int64_t GiB    = 1024ll * 1024 * 1024;
+		const auto        budget = static_cast<int64_t>(
+            std::min<uint64_t>(m_graphics.GetTotalMemoryBudget(), INT64_MAX));
+		const auto reserve = std::max<int64_t>(
+		    static_cast<int64_t>(std::min<uint64_t>(GraphicContext::LargestRequest(), 4ull << 30u)) * 5 / 4,
+		    GiB + GiB / 2);
+		const auto threshold = std::min<int64_t>(budget, 8 * GiB);
+		const auto critical  = static_cast<uint64_t>(std::max<int64_t>(
+            std::min(budget - 2 * threshold / 10, budget - reserve), 3 * GiB));
+		const auto pressure  = static_cast<uint64_t>(std::max<int64_t>(
+            std::min<int64_t>(std::min(budget - 6 * threshold / 10, budget - GiB),
+                              static_cast<int64_t>(critical) - GiB),
+            GiB + GiB / 2));
+		const auto trigger   = std::min<uint64_t>(
+            static_cast<uint64_t>(std::max<int64_t>((budget - threshold) / 2, 0)), pressure);
+		const auto moved = [](uint64_t a, uint64_t b) { return (a > b ? a - b : b - a) >= (uint64_t {256} << 20u); };
+		if (moved(critical, m_critical_gc_memory) || moved(pressure, m_pressure_gc_memory)) {
+			LOGF("GcBudget: budget %" PRId64 " MiB, room kept %" PRId64 " MiB: image gc %" PRIu64 "/%" PRIu64
+			     "/%" PRIu64 " MiB\n",
+			     budget >> 20, reserve >> 20, trigger >> 20u, pressure >> 20u, critical >> 20u);
+		}
+		m_trigger_gc_memory  = trigger;
+		m_pressure_gc_memory = pressure;
+		m_critical_gc_memory = critical;
 	}
 	if (m_graphics.CanReportMemoryUsage()) {
 		const auto used     = m_graphics.GetDeviceMemoryUsage();
