@@ -109,7 +109,7 @@ constexpr uint32_t JobProbes    = 8;
 constexpr uint32_t ProgramSlots = 16384; // Power of two.
 constexpr uint32_t ProgramProbes = 8;
 constexpr uint32_t MaxQueues    = 256;
-constexpr size_t   MaxJobWords  = 256u * 1024u;
+constexpr size_t   MaxJobWords  = 32u * 1024u; // Pooled jobs keep their buffers.
 constexpr size_t   BatchJobs    = 16;
 
 struct Shared {
