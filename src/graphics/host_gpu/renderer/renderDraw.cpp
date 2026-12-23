@@ -990,6 +990,11 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		cache.SetSyncCompile(full_screen || (small_target && !small_scene));
 		cache.GetGraphicsPrograms(buffer, state);
 	}
+	if (const auto* pixel = state.ps_active ? state.ps_input_info.stage.module : nullptr; pixel != nullptr) {
+		m_context.GetBufferCache().NoteWork(pixel->info.shader_hash);
+	} else if (const auto* vertex = state.vertex_info[0].stage.module; vertex != nullptr) {
+		m_context.GetBufferCache().NoteWork(vertex->info.shader_hash);
+	}
 	if (TextureCacheTraceActive()) {
 		TraceCapture::SetWorkShaders(
 		    state.vertex_info[0].stage.module != nullptr ? state.vertex_info[0].stage.module->info.shader_hash : 0,

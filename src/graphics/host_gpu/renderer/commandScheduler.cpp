@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/guestSync.h"
 #include "common/faultProfile.h"
 #include "common/hostProfile.h"
+#include "common/sleepStats.h"
 #include "common/threadUsage.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
@@ -395,6 +396,19 @@ void PerfLog() {
 		::Common::HostProfile::Report(seconds, [](const char* name, double ms, double count) {
 			LOGF("HostProfile: %-28s %8.1f ms/s %9.0f/s\n", name, ms, count);
 		});
+		::Common::SleepStats::Report(
+		    seconds,
+		    [](const char* name, double count, double asked, double slept) {
+			    LOGF("SleepStats: %-9s %9.0f/s asked %8.1f ms/s slept %8.1f ms/s\n", name, count,
+			         asked, slept);
+		    },
+		    [](uint64_t address, double count, double zero) {
+			    LOGF("SleepStats: caller 0x%012" PRIx64 " %.0f/s, %.0f/s of zero length\n", address,
+			         count, zero);
+		    });
+		LOGF("SleepStats: yields %.0f/s, rests %.0f/s\n",
+		     static_cast<double>(::Common::SleepStats::g_yields.exchange(0)) / seconds,
+		     static_cast<double>(::Common::SleepStats::g_rests.exchange(0)) / seconds);
 	}
 	::Common::FaultProfile::Report(seconds);
 	const auto frames = ::Common::FrameTiming::Take();

@@ -49,6 +49,7 @@ public:
 
 	// A PIXEL_PIPE_STAT_DUMP to address, after the draws recorded so far.
 	void Dump(uint64_t address);
+	[[nodiscard]] bool HasDumps() const { return !m_dumps.empty(); }
 	// Waits for the GPU to run the dumps and writes their counters.
 	void Publish() {
 		if (!m_dumps.empty()) {

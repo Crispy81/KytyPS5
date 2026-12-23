@@ -271,9 +271,14 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		EXIT("unsupported wait_reg_mem operation: 0x%08" PRIx32 "\n", wait_op);
 	}
 
-	if (!TestWaitRegMemValue(*addr, ref, mask, func)) {
+	const T value = *addr;
+	if (!TestWaitRegMemValue(value, ref, mask, func)) {
 		SuspendPm4();
+		return;
 	}
+	// Only a value the CPU stored can order CPU writes made since the last synchronization.
+	m_renderer.GetBufferCache().NotePassedWait(reinterpret_cast<uint64_t>(addr),
+	                                           static_cast<uint32_t>(value));
 }
 
 template void CommandProcessor::WaitRegMem<uint32_t>(uint32_t, const uint32_t*, uint32_t, uint32_t,
@@ -320,6 +325,9 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		*output = src[i];
 		output += !write_one_address;
 	}
+	m_renderer.GetBufferCache().NoteCommandWrite(
+	    dst, write_one_address ? sizeof(uint32_t) : uint64_t {dw_num} * sizeof(uint32_t),
+	    write_one_address ? &src[dw_num - 1u] : src);
 }
 
 void CommandProcessor::WriteReferenceClock(uint64_t dst_address, uint32_t num_bytes) {
@@ -752,6 +760,8 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 		~ExecutionScope() { g_current_execution = nullptr; }
 	} execution_scope(execution);
 
+	// Everything the CPU wrote before it submitted this, or before it let it resume, is due.
+	m_renderer.GetBufferCache().AdvanceGuestEpoch();
 	ProcessPm4(execution);
 	return execution.m_buffer_stack.empty() ? Pm4ProcessResult::Complete
 	                                        : Pm4ProcessResult::Blocked;
@@ -835,6 +845,21 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		EXIT_IF(packet_dw > remaining_dw);
 		if (execution.m_suspended) {
 			return;
+		}
+		switch (opcode) {
+			// These store to guest memory from this thread, or act on what the CPU stored there.
+			case Pm4::IT_COND_EXEC:
+			case Pm4::IT_SET_PREDICATION:
+			case Pm4::IT_COPY_DATA:
+			case Pm4::IT_GET_LOD_STATS:
+			case Pm4::IT_MEM_SEMAPHORE:
+			case Pm4::IT_REWIND: m_renderer.GetBufferCache().AdvanceGuestEpoch(); break;
+			case Pm4::IT_INDIRECT_BUFFER:
+				if (packet_dw == 14u) { // A conditional branch.
+					m_renderer.GetBufferCache().AdvanceGuestEpoch();
+				}
+				break;
+			default: break;
 		}
 		cursor.offset_dw += packet_dw;
 		execution.m_made_progress = true;
@@ -1113,6 +1138,7 @@ void CommandProcessor::WaitFlipDone(const uint64_t* label) {
 	BufferFlush();
 
 	m_renderer.GetVideoOut().WaitFlipDone(label);
+	m_renderer.GetBufferCache().AdvanceGuestEpoch();
 }
 
 void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector, void* address,
@@ -1146,7 +1172,10 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	}
 
 	// Dumped occlusion counters are written before any end-of-pipe signal reaches the guest.
-	m_renderer.GetOcclusionQueries().Publish();
+	if (auto& queries = m_renderer.GetOcclusionQueries(); queries.HasDumps()) {
+		queries.Publish();
+		m_renderer.GetBufferCache().AdvanceGuestEpoch();
+	}
 
 	// A label beside GPU-written bytes goes to the backing store, so they are not downloaded.
 	// Other labels go through the guest mapping: its fault keeps a clean cached copy current and
@@ -1161,6 +1190,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 		    !LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {
 			std::memcpy(address, value, size);
 		}
+		buffers.NoteCommandWrite(vaddr, size, value);
 	};
 	// EndOfPipeData: kNone, kImmediate32b, kImmediate64b, kRefClk; 5 reads GDS.
 	switch (data_sel) {
@@ -1186,6 +1216,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 			const auto gds = static_cast<uint32_t>(data);
 			Sync::ReadGds(*m_renderer.GetBufferCache().GetGdsBuffer(),
 			              static_cast<uint32_t*>(address), gds & 0xffffu, gds >> 16u);
+			m_renderer.GetBufferCache().AdvanceGuestEpoch();
 			break;
 		}
 		default: EXIT("unknown release_mem data selector: %" PRIu32 "\n", data_sel);
@@ -1279,6 +1310,7 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 			for (uint32_t db = 0; db < 16u; db++) {
 				results[db * 2u] = value;
 			}
+			m_renderer.GetBufferCache().AdvanceGuestEpoch();
 			m_synthetic_occlusion_counter = (m_synthetic_occlusion_counter + 1u) & counter_mask;
 			break;
 		}

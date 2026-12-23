@@ -7,6 +7,7 @@
 #include "common/hostException.h"
 #include "common/logging/log.h"
 #include "common/singleton.h"
+#include "common/sleepStats.h"
 #include "common/stringUtils.h"
 #include "common/threadUsage.h"
 #include "common/threads.h"
@@ -22,6 +23,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <deque>
@@ -520,11 +522,61 @@ static void SchedulerBackoffOnce() {
 }
 
 // A guest signal queued as a special user APC runs only when the sleep returns.
-static void SleepNanoInSlices(uint64_t nanoseconds) {
+static void SleepSlices(uint64_t nanoseconds, uint64_t start) {
 	constexpr uint64_t slice_nanos = static_cast<uint64_t>(SIGNAL_APC_POLL_MICROS) * 1000ull;
-	const auto         start       = Common::SteadyNs();
 	for (uint64_t slept = 0; slept < nanoseconds; slept = Common::SteadyNs() - start) {
 		Common::Thread::SleepNano(std::min(nanoseconds - slept, slice_nanos));
+	}
+}
+
+// KYTY_SLEEP_YIELD: what a zero-length sleep does, which games poll with while they wait for
+// another thread. 0 (default): return at once. 1: give the core to another ready thread. 2: that,
+// and a thread that keeps polling for a while without a longer gap rests briefly each time.
+static uint32_t SleepYieldMode() {
+	static const uint32_t mode = [] {
+		const char* text = std::getenv("KYTY_SLEEP_YIELD");
+		return text == nullptr ? 0u : static_cast<uint32_t>(std::strtoul(text, nullptr, 10));
+	}();
+	return mode;
+}
+
+static void SleepZero(uint64_t now) {
+	// A poll loop that found nothing for this long is waiting for something slow.
+	constexpr uint64_t poll_nanos = 200'000;
+	constexpr uint64_t gap_nanos  = 20'000;
+	constexpr uint64_t rest_nanos = 50'000;
+	const auto         mode       = SleepYieldMode();
+	if (mode == 0) {
+		return;
+	}
+	if (mode >= 2) {
+		thread_local uint64_t poll_start = 0;
+		thread_local uint64_t last       = 0;
+		if (now - last > gap_nanos) {
+			poll_start = now;
+		}
+		if (now - poll_start > poll_nanos) {
+			Common::SleepStats::g_rests.fetch_add(1, std::memory_order_relaxed);
+			Common::Thread::SleepNano(rest_nanos);
+			last = Common::SteadyNs();
+			return;
+		}
+		SchedulerBackoffOnce();
+		last = Common::SteadyNs();
+		return;
+	}
+	SchedulerBackoffOnce();
+}
+
+static void SleepNanoInSlices(uint64_t nanoseconds, uint64_t caller) {
+	const auto start = Common::SteadyNs();
+	if (nanoseconds == 0) {
+		SleepZero(start);
+	} else {
+		SleepSlices(nanoseconds, start);
+	}
+	if (Common::HostProfile::Enabled()) {
+		Common::SleepStats::Add(nanoseconds, Common::SteadyNs() - start, caller);
 	}
 }
 
@@ -3623,6 +3675,9 @@ int KYTY_SYSV_ABI PthreadRename(Pthread thread, const char* name) {
 }
 
 void KYTY_SYSV_ABI PthreadYield() {
+	if (Common::HostProfile::Enabled()) {
+		Common::SleepStats::g_yields.fetch_add(1, std::memory_order_relaxed);
+	}
 	SchedulerBackoffOnce();
 }
 
@@ -3846,12 +3901,14 @@ void KYTY_SYSV_ABI KernelSetThreadDtors(thread_dtors_func_t dtors) {
 }
 
 int KYTY_SYSV_ABI KernelUsleep(KernelUseconds microseconds) {
-	SleepNanoInSlices(uint64_t {microseconds} * 1000u);
+	SleepNanoInSlices(uint64_t {microseconds} * 1000u,
+	                  reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 	return OK;
 }
 
 unsigned int KYTY_SYSV_ABI KernelSleep(unsigned int seconds) {
-	SleepNanoInSlices(seconds * NANOS_PER_SEC);
+	SleepNanoInSlices(seconds * NANOS_PER_SEC,
+	                  reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 	return OK;
 }
 
@@ -3872,7 +3929,7 @@ int KYTY_SYSV_ABI KernelNanosleep(const KernelTimespec* rqtp, KernelTimespec* rm
 	uint64_t nanos =
 	    static_cast<uint64_t>(rqtp->tv_sec) * 1000000000ull + static_cast<uint64_t>(rqtp->tv_nsec);
 
-	SleepNanoInSlices(nanos);
+	SleepNanoInSlices(nanos, reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 
 	if (rmtp != nullptr) {
 		rmtp->tv_sec  = 0;

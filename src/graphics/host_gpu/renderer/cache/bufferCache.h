@@ -24,6 +24,7 @@
 #include <shared_mutex>
 #include <mutex>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -122,6 +123,19 @@ public:
 	void SynchronizeBda(const RangeSet& mapped);
 	// Queue after the range's state change becomes visible, or a drain could consume it first.
 	void               QueueBdaSync(uint64_t vaddr, uint64_t size);
+	// KYTY_BDA_EPOCH=1: a shader that reads any address sees the CPU writes ordered before its
+	// commands: those made before their submission, or before a wait on a CPU-written value passed.
+	// Game threads' later writes stay queued, and their pages open, until the next such point,
+	// instead of being uploaded and protected again before every draw and dispatch. GPU thread.
+	void AdvanceGuestEpoch() noexcept {
+		m_guest_epoch++;
+		m_bda_epoch_attempts = 0;
+	}
+	// A command-processor store, which its following commands see.
+	void NoteCommandWrite(uint64_t vaddr, uint64_t size, const void* data);
+	void NotePassedWait(uint64_t vaddr, uint32_t value);
+	// KYTY_READ_ORIGIN=1: names the work whose write bindings are recorded next (a shader hash).
+	void NoteWork(uint64_t work) noexcept { m_origin_work = work; }
 	// Diagnostic: treat a range as CPU-written, so its next use uploads it again.
 	void ForceCpuResync(uint64_t vaddr, uint64_t size);
 	// GPU thread: the buffers over a range a shader faulted on through BDA stay out of garbage
@@ -395,8 +409,23 @@ private:
 		uint64_t end   = 0;
 		uint64_t count = 0;
 		uint64_t tick  = 0;
+		std::array<uint64_t, 4> works {}; // KYTY_READ_ORIGIN: the newest different writers.
 	};
 	std::map<uint64_t, BindWrite> m_bind_writes;
+	// KYTY_READ_ORIGIN=1: per page game threads wait on, what the GPU wrote there and who did.
+	struct ReadOrigin {
+		uint32_t reads = 0, writes = 0; // Game accesses.
+		uint32_t exact = 0;             // The accessed byte itself was GPU-written.
+		std::vector<uint32_t>    offsets;
+		std::vector<std::string> writers;
+		std::string              dirty; // GPU-written ranges of the page, last time.
+	};
+	std::unordered_map<uint64_t, ReadOrigin> m_read_origins;
+	std::chrono::steady_clock::time_point    m_read_origins_start = std::chrono::steady_clock::now();
+	uint64_t                                 m_origin_work        = 0;
+	void NoteReadOrigin(const char* reason, uint64_t vaddr, const RangeSet& gpu_bytes);
+	void ReportReadOrigins();
+	void ReportBda();
 	static bool                   DirtyOriginEnabled();
 	void                          LogDirtyOrigin(const char* reason, uint64_t vaddr);
 	void                          LogDirtyOriginAlways(const char* reason, uint64_t vaddr);
@@ -408,6 +437,18 @@ private:
 	MemoryTracker                                     m_memory_tracker;
 	std::mutex                                        m_bda_sync_mutex;
 	RangeSet                                          m_bda_sync;
+	// KYTY_BDA_EPOCH: queued by game threads, due once m_guest_epoch moves. Under the same mutex.
+	RangeSet                                          m_bda_sync_cpu;
+	std::atomic<uint32_t>                             m_bda_cpu_writers {0};
+	uint64_t                                          m_guest_epoch        = 1;
+	uint64_t                                          m_bda_epoch          = 0; // Synchronized.
+	uint32_t                                          m_bda_epoch_attempts = 0;
+	// The newest value the command processor stored at an address, by address hash.
+	struct CommandWrite {
+		uint64_t vaddr = 0;
+		uint32_t value = 0;
+	};
+	std::array<CommandWrite, 4096>                    m_command_writes {};
 	StreamBuffer                                      m_staging_buffer;
 	StreamBuffer                                      m_stream_buffer;
 	StreamBuffer                                      m_download_buffer;

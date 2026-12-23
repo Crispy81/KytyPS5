@@ -602,9 +602,12 @@ BufferCache::~BufferCache() {
 }
 
 void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
+	// Between the two calls the pages are open but not queued, and another thread can write them.
+	m_bda_cpu_writers.fetch_add(1, std::memory_order_acq_rel);
 	m_memory_tracker.InvalidateRegion(vaddr, size,
 	                                  [this, vaddr, size] { ReadMemory(vaddr, size, true, "cpu-write"); });
 	QueueBdaSync(vaddr, size);
+	m_bda_cpu_writers.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 namespace {
@@ -766,7 +769,109 @@ bool BufferCache::DirtyOriginEnabled() {
 	return enabled;
 }
 
+namespace {
+bool ReadOriginEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_READ_ORIGIN");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+// Writers that are not shaders.
+constexpr uint64_t OriginWorkFill = 1;
+constexpr uint64_t OriginWorkCopy = 2;
+} // namespace
+
+void BufferCache::NoteReadOrigin(const char* reason, uint64_t vaddr, const RangeSet& gpu_bytes) {
+	if (!ReadOriginEnabled()) {
+		return;
+	}
+	const auto page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	if (m_read_origins.size() >= 4096 && !m_read_origins.contains(page)) {
+		return;
+	}
+	auto& origin = m_read_origins[page];
+	(std::string_view {reason} == "cpu-write" ? origin.writes : origin.reads)++;
+	origin.exact += gpu_bytes.Contains(vaddr, 1) ? 1 : 0;
+	const auto offset = static_cast<uint32_t>(vaddr - page);
+	if (origin.offsets.size() < 12 && std::ranges::find(origin.offsets, offset) == origin.offsets.end()) {
+		origin.offsets.push_back(offset);
+	}
+	origin.dirty.clear();
+	uint32_t ranges = 0;
+	gpu_bytes.ForEachInRange(page, TRACKER_PAGE_SIZE, [&](uint64_t begin, uint64_t end) {
+		if (ranges++ < 6) {
+			origin.dirty += fmt::format(" {:x}+{:x}", begin - page, end - begin);
+		}
+	});
+	if (ranges > 6) {
+		origin.dirty += fmt::format(" and {} more", ranges - 6);
+	}
+	auto it = m_bind_writes.lower_bound(page + TRACKER_PAGE_SIZE);
+	for (uint32_t scanned = 0; it != m_bind_writes.begin() && scanned < 1024 && origin.writers.size() < 8;
+	     scanned++) {
+		--it;
+		if (it->second.end <= page) {
+			continue;
+		}
+		for (const auto work: it->second.works) {
+			if (work == 0) {
+				continue;
+			}
+			const auto name = work == OriginWorkFill   ? std::string {"fill"}
+			                  : work == OriginWorkCopy ? std::string {"copy"}
+			                                           : fmt::format("{:016x}", work);
+			auto text = fmt::format(" {}@0x{:x}+0x{:x}", name, it->first, it->second.end - it->first);
+			if (origin.writers.size() < 8 &&
+			    std::ranges::find(origin.writers, text) == origin.writers.end()) {
+				origin.writers.push_back(std::move(text));
+			}
+		}
+	}
+}
+
+void BufferCache::ReportReadOrigins() {
+	if (!ReadOriginEnabled()) {
+		return;
+	}
+	const auto now     = std::chrono::steady_clock::now();
+	const auto seconds = std::chrono::duration<double>(now - m_read_origins_start).count();
+	if (seconds < 10.0) {
+		return;
+	}
+	m_read_origins_start = now;
+	std::vector<std::pair<uint64_t, const ReadOrigin*>> sorted;
+	sorted.reserve(m_read_origins.size());
+	uint64_t accesses = 0, exact = 0;
+	for (const auto& [page, origin]: m_read_origins) {
+		sorted.emplace_back(page, &origin);
+		accesses += origin.reads + origin.writes;
+		exact += origin.exact;
+	}
+	std::ranges::sort(sorted, [](const auto& a, const auto& b) {
+		return a.second->reads + a.second->writes > b.second->reads + b.second->writes;
+	});
+	LOGF("ReadOrigin: %.1f waits/s on %zu pages, %.1f/s on a byte the GPU wrote\n",
+	     static_cast<double>(accesses) / seconds, sorted.size(), static_cast<double>(exact) / seconds);
+	for (size_t i = 0; i < std::min<size_t>(sorted.size(), 10); i++) {
+		const auto& [page, origin] = sorted[i];
+		std::string offsets, writers;
+		for (const auto offset: origin->offsets) {
+			offsets += fmt::format(" {:x}", offset);
+		}
+		for (const auto& writer: origin->writers) {
+			writers += writer;
+		}
+		LOGF("ReadOrigin:   0x%012" PRIx64 " reads %u writes %u on GPU bytes %u at%s | GPU-written%s | "
+		     "by%s\n",
+		     page, origin->reads, origin->writes, origin->exact, offsets.c_str(), origin->dirty.c_str(),
+		     writers.empty() ? " unknown" : writers.c_str());
+	}
+	m_read_origins.clear();
+}
+
 void BufferCache::LogDirtyOrigin(const char* reason, uint64_t vaddr) {
+	NoteReadOrigin(reason, vaddr, m_gpu_modified_ranges);
 	if (!DirtyOriginEnabled()) {
 		return;
 	}
@@ -1760,6 +1865,9 @@ bool BufferCache::ReadMemoryByCopy(uint64_t vaddr, uint64_t size, bool is_write,
 					g_copy_stats.ready += published ? 1 : 0;
 					late |= !published;
 				}
+				if (!published && started == 0 && rounds == 0) {
+					NoteReadOrigin(reason, vaddr, copy->bytes);
+				}
 				if (!published && rounds >= 4) {
 					// Copied again each time this thread looks; the usual path ends it.
 					g_copy_stats.fallbacks++;
@@ -2517,7 +2625,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		}
 		WatchAddressLog("bind-write", vaddr, size, 0);
 		CheckLateWrite(vaddr, size, m_scheduler.CurrentTick());
-		if (DirtyOriginEnabled()) {
+		if (DirtyOriginEnabled() || ReadOriginEnabled()) {
 			if (m_bind_writes.size() > 200000) {
 				m_bind_writes.clear();
 			}
@@ -2525,6 +2633,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			entry.end   = std::max(entry.end, vaddr + size);
 			entry.count++;
 			entry.tick = m_scheduler.CurrentTick();
+			if (m_origin_work != 0 && std::ranges::find(entry.works, m_origin_work) == entry.works.end()) {
+				std::ranges::rotate(entry.works, entry.works.end() - 1);
+				entry.works[0] = m_origin_work;
+			}
 		}
 		if (buffer.IsZeroCopy()) {
 			m_memory_tracker.MarkRegionGpuWritten(vaddr, size);
@@ -2609,7 +2721,9 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	}
 
 	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
+	NoteWork(OriginWorkFill);
 	auto [dst, dst_offset] = ObtainBuffer(vaddr, size, true, true);
+	NoteWork(0);
 	dst->Fill(dst_offset, size, value);
 }
 
@@ -2638,6 +2752,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	    !IsRegionGpuModified(src_vaddr, size) && !m_texture_cache.FindImageFromRange(src_vaddr, size)) {
 		std::memcpy(reinterpret_cast<void*>(dst_vaddr), reinterpret_cast<const void*>(src_vaddr),
 		            size);
+		NoteCommandWrite(dst_vaddr, size, nullptr);
 		return;
 	}
 
@@ -2649,8 +2764,10 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	const auto dst_id      = dst_memory ? FindBuffer(dst_vaddr, size) : BufferId {};
 	auto [src, src_offset] = src_memory ? ObtainBuffer(src_vaddr, size, false, true, src_id)
 	                                    : std::pair {&m_gds_buffer, src_vaddr};
+	NoteWork(OriginWorkCopy);
 	auto [dst, dst_offset] = dst_memory ? ObtainBuffer(dst_vaddr, size, true, true, dst_id)
 	                                    : std::pair {&m_gds_buffer, dst_vaddr};
+	NoteWork(0);
 	dst->CopyFrom(command, *src, src_offset, dst_offset, size);
 }
 
@@ -2804,6 +2921,8 @@ void BufferCache::RunGarbageCollector() {
 		MigrateHotBuffers();
 	}
 	const auto tick = m_gc_tick++;
+	ReportReadOrigins();
+	ReportBda();
 	if (CopyReadbacks()) {
 		AgePredictions();
 		ReportCopies();
@@ -2936,6 +3055,50 @@ int BufferCache::BdaPinMode() {
 	return mode;
 }
 
+namespace {
+bool BdaEpochEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_BDA_EPOCH");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+
+// GPU thread.
+struct BdaStats {
+	std::chrono::steady_clock::time_point  last = std::chrono::steady_clock::now();
+	uint64_t                               epoch = 0, cpu_waits = 0, gpu_waits = 0;
+	uint64_t                               syncs = 0, uploads = 0, due_again = 0;
+	uint64_t                               pages = 0, runs = 0, bytes = 0, bulk_bytes = 0;
+	uint64_t                               same_epoch = 0, last_epoch = 0, near_epoch = 0, older = 0;
+	std::unordered_map<uint64_t, uint64_t> page_epochs; // When each page was last uploaded.
+
+	void AddRun(uint64_t address, uint64_t size, uint64_t now) {
+		// Whole new buffers would hide the pages games keep writing.
+		if (size > 1024 * 1024) {
+			bulk_bytes += size;
+			return;
+		}
+		runs++;
+		bytes += size;
+		if (page_epochs.size() > 500000) {
+			page_epochs.clear();
+		}
+		for (uint64_t page = address; page < address + size; page += TRACKER_PAGE_SIZE) {
+			auto&      synced = page_epochs[page];
+			const auto age    = now - synced;
+			pages++;
+			(synced == 0 || age > 16 ? older
+			 : age == 0              ? same_epoch
+			 : age == 1              ? last_epoch
+			                         : near_epoch)++;
+			synced = now;
+		}
+	}
+};
+BdaStats g_bda_stats;
+} // namespace
+
 void BufferCache::PinForBda(uint64_t vaddr, uint64_t size) {
 	auto it = m_buffers.upper_bound(vaddr);
 	if (it != m_buffers.begin()) {
@@ -2965,8 +3128,55 @@ void BufferCache::ForceCpuResync(uint64_t vaddr, uint64_t size) {
 void BufferCache::QueueBdaSync(uint64_t vaddr, uint64_t size) {
 	const auto begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 	const auto end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
+	const bool wait_for_epoch = BdaEpochEnabled() && !GuestGpu::IsGpuThread();
 	std::lock_guard lock(m_bda_sync_mutex);
-	m_bda_sync.Add(begin, end - begin);
+	(wait_for_epoch ? m_bda_sync_cpu : m_bda_sync).Add(begin, end - begin);
+}
+
+void BufferCache::NoteCommandWrite(uint64_t vaddr, uint64_t size, const void* data) {
+	if (data != nullptr && size >= sizeof(uint32_t)) {
+		uint32_t value = 0;
+		std::memcpy(&value, data, sizeof(value));
+		m_command_writes[(vaddr >> 2u) % m_command_writes.size()] = {vaddr, value};
+	}
+	// The page may be open since a game thread's write, so this store did not fault.
+	if (BdaEpochEnabled()) {
+		QueueBdaSync(vaddr, size);
+	}
+}
+
+void BufferCache::NotePassedWait(uint64_t vaddr, uint32_t value) {
+	const auto& write = m_command_writes[(vaddr >> 2u) % m_command_writes.size()];
+	if (write.vaddr == vaddr && write.value == value) {
+		g_bda_stats.gpu_waits++;
+		return;
+	}
+	g_bda_stats.cpu_waits++;
+	AdvanceGuestEpoch();
+}
+
+void BufferCache::ReportBda() {
+	auto& s = g_bda_stats;
+	if (!::Common::HostProfile::Enabled()) {
+		return;
+	}
+	const auto now     = std::chrono::steady_clock::now();
+	const auto elapsed = std::chrono::duration<double>(now - s.last).count();
+	if (elapsed < 5.0) {
+		return;
+	}
+	s.last          = now;
+	const auto rate = [elapsed](uint64_t& value) {
+		return static_cast<double>(std::exchange(value, 0)) / elapsed;
+	};
+	const auto epochs = m_guest_epoch - std::exchange(s.epoch, m_guest_epoch);
+	LOGF("BdaSync: epochs %.0f/s (CPU waits %.0f/s, GPU waits %.0f/s), syncs %.0f/s, with uploads %.0f/s, "
+	     "due again %.0f/s, pages %.0f/s in %.0f runs/s %.1f MiB/s, bulk %.1f MiB/s | pages synced "
+	     "before: same epoch %.0f/s, previous %.0f/s, within 16 %.0f/s, older or new %.0f/s\n",
+	     static_cast<double>(epochs) / elapsed, rate(s.cpu_waits), rate(s.gpu_waits), rate(s.syncs),
+	     rate(s.uploads), rate(s.due_again), rate(s.pages), rate(s.runs), rate(s.bytes) / 1048576.0,
+	     rate(s.bulk_bytes) / 1048576.0, rate(s.same_epoch), rate(s.last_epoch), rate(s.near_epoch),
+	     rate(s.older));
 }
 
 void BufferCache::QueueBdaFallback(uint64_t vaddr, uint64_t size) {
@@ -3051,14 +3261,38 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 		}
 		m_bda_fallback_logged = m_bda_fallback_pages;
 	}
-	const auto queued = [this] {
+	KYTY_HOST_SCOPE("bda.sync");
+	const bool profiled = ::Common::HostProfile::Enabled();
+	g_bda_stats.syncs++;
+	bool cpu_due = false;
+	if (BdaEpochEnabled()) {
+		if (m_bda_epoch != m_guest_epoch) {
+			cpu_due = true;
+			// A game thread may be about to queue pages it has opened already. Look again before the
+			// next commands, a few times at most: some of these threads wait for this one.
+			if (m_bda_cpu_writers.load(std::memory_order_acquire) == 0 || ++m_bda_epoch_attempts >= 4) {
+				m_bda_epoch          = m_guest_epoch;
+				m_bda_epoch_attempts = 0;
+			} else {
+				g_bda_stats.due_again++;
+			}
+		}
+	}
+	std::array<RangeSet, 2> queued;
+	{
 		std::lock_guard lock(m_bda_sync_mutex);
-		return std::exchange(m_bda_sync, {});
-	}();
+		std::swap(queued[0], m_bda_sync);
+		if (cpu_due) {
+			std::swap(queued[1], m_bda_sync_cpu);
+		}
+	}
+	if (queued[0].Empty() && queued[1].Empty()) {
+		return;
+	}
 	std::vector<vk::BufferCopy> copies;
 	std::vector<BufferUpload>   uploads;
 	uint64_t                    total_size = 0;
-	queued.ForEach([&](uint64_t begin, uint64_t end) {
+	const auto collect = [&](uint64_t begin, uint64_t end) {
 		mapped.ForEachInRange(begin, end - begin, [&](uint64_t start, uint64_t finish) {
 			auto it = m_buffers.upper_bound(start);
 			if (it != m_buffers.begin()) {
@@ -3079,12 +3313,26 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 						    copies.emplace_back(total_size, buffer.Offset(address), bytes);
 						    uploads.back().end = copies.size();
 						    total_size += bytes;
+						    if (profiled) {
+							    g_bda_stats.AddRun(address, bytes, m_guest_epoch);
+						    }
 					    },
 					    []() noexcept {});
 				}
 			}
 		});
-	});
+	};
+	{
+		KYTY_HOST_SCOPE("bda.collect"); // Protects the pages again.
+		for (const auto& ranges: queued) {
+			ranges.ForEach(collect);
+		}
+	}
+	if (copies.empty()) {
+		return;
+	}
+	g_bda_stats.uploads++;
+	KYTY_HOST_SCOPE("bda.upload");
 	if (total_size <= m_staging_buffer.Size()) {
 		UploadCopies(uploads, copies, total_size);
 		return;

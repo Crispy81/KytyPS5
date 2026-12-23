@@ -1086,6 +1086,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 	ProbeComputeData(m_context, cs_regs.cs_regs, cs_regs.cs_user_sgpr,
 	                 input_info.stage.module->info.shader_hash);
+	m_context.GetBufferCache().NoteWork(input_info.stage.module->info.shader_hash);
 	if (TextureCacheTraceActive()) {
 		TraceCapture::SetWorkShaders(input_info.stage.module->info.shader_hash, 0);
 	}
@@ -1137,12 +1138,21 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 	PreparedBindings* descriptor_stage = &bindings;
 	begin_step(find_step);
-	CacheDmaBases(m_context, input_info.stage);
-	FindBuffers(std::span {&descriptor_stage, 1u});
+	{
+		KYTY_HOST_SCOPE("find.dma-bases");
+		CacheDmaBases(m_context, input_info.stage);
+	}
+	{
+		KYTY_HOST_SCOPE("find.bindings");
+		FindBuffers(std::span {&descriptor_stage, 1u});
+	}
 	if (program.info.uses_dma) {
 		m_context.PrepareBda();
 	}
-	PrepareRayQuery(m_context, input_info.stage, bindings);
+	{
+		KYTY_HOST_SCOPE("find.ray-query");
+		PrepareRayQuery(m_context, input_info.stage, bindings);
+	}
 	begin_step(images_step);
 	if (program.info.uses_image_heap) {
 		m_context.GetImageHeap().Rebind(*this);
@@ -1322,6 +1332,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	}
 	ProbeComputeData(m_context, cs_regs.cs_regs, cs_regs.cs_user_sgpr,
 	                 input_info.stage.module->info.shader_hash);
+	m_context.GetBufferCache().NoteWork(input_info.stage.module->info.shader_hash);
 	if (TextureCacheTraceActive()) {
 		TraceCapture::SetWorkShaders(input_info.stage.module->info.shader_hash, 0);
 	}
