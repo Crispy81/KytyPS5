@@ -87,6 +87,8 @@ uint32_t SrtWalkerLoadLength(uint64_t rip);
 // When set before walkers compile, each walker load calls it instead of reading guest memory
 // directly, so loads of GPU-pending memory take no page fault (KYTY_SPEC_SRT).
 using SrtWalkerLoadHook = uint32_t (*)(uint64_t address);
+// The hook compiled walkers call, or nullptr when they load guest memory directly.
+[[nodiscard]] SrtWalkerLoadHook GetSrtWalkerLoadHook();
 void SetSrtWalkerLoadHook(SrtWalkerLoadHook hook);
 // Asked when a walker compiles and no hook is set: a hook for games without KYTY_SPEC_SRT
 // (KYTY_WALKER_HOOK), or nullptr for the plain load that the fault handler completes.
@@ -110,6 +112,24 @@ struct SrtWalkerFastMemo {
 	uint64_t                  reserved         = 0;
 	Entry                     entries[Entries] {};        // offset 32, 32 bytes each
 };
+// KYTY_SRT_AHEAD (speed plan step 1): while one is set on a thread, walks and materializations there
+// keep their working state in it instead of in the shared plan, load guest words through it (the
+// load hook must ask for it first) and stay silent about failures. The result is only a proposal:
+// the GPU thread checks every word it was made from before using it.
+struct SrtWalkContext {
+	// Longest table read whole; a longer one, probably from stale words, fails the walk.
+	static constexpr uint64_t MaxTableBytes = uint64_t {4} << 20u;
+
+	std::vector<uint64_t>                   scratch;
+	std::vector<uint32_t>                   material_keys;
+	std::vector<ResourcePlan::SelectorKeys> selector_keys;
+	uint32_t (*load)(void* userdata, uint64_t address) = nullptr;
+	void*                                   userdata     = nullptr;
+	bool                                    failed       = false; // Set by load or a table read.
+};
+[[nodiscard]] SrtWalkContext* CurrentSrtWalkContext();
+void                          SetCurrentSrtWalkContext(SrtWalkContext* context);
+
 // Returns the memo for a walk on this thread, or nullptr for the old path.
 using SrtWalkerFastMemoProvider = SrtWalkerFastMemo* (*)();
 void SetSrtWalkerFastMemoProvider(SrtWalkerFastMemoProvider provider);

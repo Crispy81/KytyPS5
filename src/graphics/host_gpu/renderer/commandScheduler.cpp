@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/pipeline/srtAhead.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
 #include "common/assert.h"
@@ -392,6 +393,7 @@ void PerfLog() {
 	}
 	const auto at = [&](Counter counter) { return rate[static_cast<size_t>(counter)]; };
 	::Common::ThreadUsage::Log(seconds);
+	SrtAhead::Report(seconds);
 	if (::Common::HostProfile::Enabled()) {
 		::Common::HostProfile::Report(seconds, [](const char* name, double ms, double count) {
 			LOGF("HostProfile: %-28s %8.1f ms/s %9.0f/s\n", name, ms, count);
@@ -507,7 +509,8 @@ void CommandScheduler::ProfileBegin() {
 	block.used = 1;
 }
 
-void CommandScheduler::ProfileMark(const char* kind, uint64_t shader, uint64_t secondary) {
+void CommandScheduler::ProfileMark(const char* kind, uint64_t shader, uint64_t secondary,
+                                   uint64_t groups) {
 	if (m_profile_current < 0 || m_command.IsInvalid()) {
 		return;
 	}
@@ -517,7 +520,7 @@ void CommandScheduler::ProfileMark(const char* kind, uint64_t shader, uint64_t s
 	}
 	m_command.Handle().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_profile_pool,
 	                                  m_profile_current * ProfileBlockQueries + block.used);
-	block.labels.push_back({kind, shader, secondary});
+	block.labels.push_back({kind, shader, secondary, groups, g_guest_compute_queue});
 	block.used++;
 }
 
@@ -567,6 +570,9 @@ void CommandScheduler::ProfileCollect(uint64_t known) {
 				total.ns += static_cast<uint64_t>(static_cast<double>(stamps[i + 1] - stamps[i]) *
 				                                  period);
 				total.count++;
+				total.groups += label.groups;
+				total.max_groups = std::max(total.max_groups, label.groups);
+				total.compute_queue += label.compute_queue ? 1u : 0u;
 			}
 		}
 		block.tick = 0;
@@ -600,11 +606,13 @@ void CommandScheduler::ProfileCollect(uint64_t known) {
 		const auto& [key, total] = sorted[i];
 		const auto& kind         = std::get<0>(key);
 		LOGF("GpuProfile:   %8.2f ms/s %7.0f/s %6.1f us avg %-14.*s shader=0x%016" PRIx64
-		     " ps=0x%016" PRIx64 "\n",
+		     " ps=0x%016" PRIx64 " groups avg %.0f max %" PRIu64 " compute-queue %.0f%%\n",
 		     static_cast<double>(total.ns) / 1e6 / seconds,
 		     static_cast<double>(total.count) / seconds,
 		     static_cast<double>(total.ns) / 1e3 / static_cast<double>(total.count),
-		     static_cast<int>(kind.size()), kind.data(), std::get<1>(key), std::get<2>(key));
+		     static_cast<int>(kind.size()), kind.data(), std::get<1>(key), std::get<2>(key),
+		     static_cast<double>(total.groups) / static_cast<double>(total.count), total.max_groups,
+		     100.0 * static_cast<double>(total.compute_queue) / static_cast<double>(total.count));
 	}
 	m_profile_totals.clear();
 }
@@ -754,7 +762,7 @@ void CommandScheduler::TraceGpuWork(const char* kind, uint64_t shader, uint64_t 
 		     " b=%" PRIu64 " c=0x%" PRIx64 "\n",
 		     seq, kind, shader, secondary, a, b, c);
 	}
-	ProfileMark(kind, shader, secondary);
+	ProfileMark(kind, shader, secondary, std::string_view {kind} == "dispatch" ? a * b * c : 0u);
 	Context().GetBufferCache().CommitWriteTicks(CurrentTick());
 	m_gpu_trace[m_gpu_trace_count % GpuTraceCapacity] =
 	    {CurrentTick(), shader, secondary, a, b, c, kind};

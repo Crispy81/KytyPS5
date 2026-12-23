@@ -8,6 +8,7 @@
 #include "common/uniqueFunction.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/pipeline/srtAhead.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -235,6 +236,7 @@ private:
 		std::vector<uint32_t>                        memo_user_data;
 		std::vector<uint32_t>                        memo_workgroups;
 		std::vector<uint32_t>                        memo_flat; // Scratch for the checking walk.
+		std::unique_ptr<SrtAhead::ProgramInfo>       ahead;     // KYTY_SRT_AHEAD, once published.
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
 		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime);

@@ -895,8 +895,20 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 			}
 			g_memo_stats.Note(outcome);
 		}
+		bool adopted = false;
+		if constexpr (!HasCalls) {
+			if (!reuse && SrtAhead::Enabled()) {
+				adopted = ahead != nullptr && SrtAhead::Adopt(*ahead, runtime, resources, specialization);
+				if (!adopted && ahead != nullptr) {
+					SrtAhead::Detach(*ahead);
+				}
+			}
+		}
 		if (reuse) {
 			KYTY_HOST_SCOPE("prog.memo-hit");
+		} else if (adopted) {
+			materialize_failed = false;
+			memo_valid         = false;
 		} else {
 			// A resource table the walker cannot read (Uncharted: Legacy of Thieves) skips this work
 			// instead of stopping the emulator; the reason is logged by the materializer.
@@ -910,6 +922,14 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 			}
 			if (materialize_failed) {
 				return nullptr;
+			}
+			if constexpr (!HasCalls) {
+				if (SrtAhead::Enabled()) {
+					if (ahead == nullptr) {
+						ahead = std::make_unique<SrtAhead::ProgramInfo>();
+					}
+					SrtAhead::Publish(*ahead, resource_plan, runtime);
+				}
 			}
 		}
 	}
@@ -1207,6 +1227,7 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 }
 
 PipelineCache::~PipelineCache() {
+	SrtAhead::Stop(); // Its threads read the programs' plans.
 	// Workers still compiling use the device: let them finish.
 	while (!m_pending_modules.empty()) {
 		AdoptFinishedModules();

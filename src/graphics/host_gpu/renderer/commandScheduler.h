@@ -30,6 +30,9 @@ void FrameDiffBoundary();
 [[nodiscard]] bool     FrameDiffActive();
 [[nodiscard]] uint64_t FrameDiffFrame();
 
+// GPU thread: the submission being processed came from a guest compute queue (KYTY_GPU_PROFILE).
+inline bool g_guest_compute_queue = false;
+
 class CommandScheduler {
 public:
 	CommandScheduler(RenderContext& context, GraphicContext& graphics);
@@ -45,7 +48,8 @@ public:
 	uint64_t       Submit(SubmitInfo submit = {});
 	// CPU-side breadcrumbs, tagged with the command buffer's submission tick.
 	// Charges the GPU time from here to the next mark to `kind` (KYTY_GPU_PROFILE=1).
-	void ProfileMark(const char* kind, uint64_t shader = 0, uint64_t secondary = 0);
+	void ProfileMark(const char* kind, uint64_t shader = 0, uint64_t secondary = 0,
+	                 uint64_t groups = 0);
 	void TraceGpuWork(const char* kind, uint64_t shader, uint64_t secondary,
 	                  uint64_t a, uint64_t b, uint64_t c);
 	// KYTY_INDIRECT_ARGS_TRACE=1: copies the group counts of the last traced indirect dispatch
@@ -148,6 +152,8 @@ private:
 		const char* kind      = nullptr;
 		uint64_t    shader    = 0;
 		uint64_t    secondary = 0;
+		uint64_t    groups    = 0; // Of a direct dispatch.
+		bool        compute_queue = false;
 	};
 	struct ProfileBlock {
 		uint64_t                  tick = 0;
@@ -165,8 +171,11 @@ private:
 	uint32_t                  m_profile_next    = 0;
 	std::vector<ProfileBlock> m_profile_blocks;
 	struct ProfileTotal {
-		uint64_t ns    = 0;
-		uint64_t count = 0;
+		uint64_t ns            = 0;
+		uint64_t count         = 0;
+		uint64_t groups        = 0;
+		uint64_t max_groups    = 0;
+		uint64_t compute_queue = 0; // Marks made for guest compute queues.
 	};
 	std::map<std::tuple<std::string_view, uint64_t, uint64_t>, ProfileTotal> m_profile_totals;
 	std::chrono::steady_clock::time_point m_profile_start = std::chrono::steady_clock::now();

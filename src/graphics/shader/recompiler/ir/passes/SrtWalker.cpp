@@ -202,8 +202,11 @@ uint32_t OutputOffset(const ResourcePlan& plan) {
 	return (ActiveOffset(plan) + static_cast<uint32_t>(active) + 7u) & ~7u;
 }
 
+thread_local SrtWalkContext* t_walk_context = nullptr;
+
 const uint8_t* Scratch(const ResourcePlan& plan) {
-	return reinterpret_cast<const uint8_t*>(plan.srt_scratch.data());
+	const auto& scratch = t_walk_context != nullptr ? t_walk_context->scratch : plan.srt_scratch;
+	return reinterpret_cast<const uint8_t*>(scratch.data());
 }
 
 thread_local const Xbyak::CodeGenerator* t_running_walker = nullptr;
@@ -1594,16 +1597,24 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 	if (plan.srt_code == nullptr || runtime.user_data.size() < plan.srt_user_data) return false;
 	flat.assign(plan.srt_reads.size(), 0u);
 	using Walker = const uint64_t* KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*, uint64_t*, uint64_t);
-	plan.srt_scratch[plan.srt_fast_memo / 8u] =
-	    g_fast_memo_provider != nullptr ? reinterpret_cast<uint64_t>(g_fast_memo_provider()) : 0u;
+	auto* const context = t_walk_context;
+	if (context != nullptr) {
+		// A walk leaves no state another needs, but unknown outputs must not show an older job's.
+		context->scratch.assign(plan.srt_scratch.size(), 0u);
+	}
+	auto& scratch = context != nullptr ? context->scratch : plan.srt_scratch;
+	scratch[plan.srt_fast_memo / 8u] =
+	    context == nullptr && g_fast_memo_provider != nullptr
+	        ? reinterpret_cast<uint64_t>(g_fast_memo_provider())
+	        : 0u;
 	t_running_walker = plan.srt_code.get();
 	const auto* end = plan.srt_code->getCode<Walker>()(runtime.user_data.data(), flat.data(),
-	                                                     plan.srt_scratch.data(), runtime.shader_base);
+	                                                     scratch.data(), runtime.shader_base);
 	t_running_walker = nullptr;
-	if (end == nullptr) return false;
+	if (end == nullptr || (context != nullptr && context->failed)) return false;
 	if (reads != nullptr) {
 		// Resizing first lets the copy vectorize; emplace_back reloads the vector's end per read.
-		const std::span captured {plan.srt_scratch.data() + plan.srt_captures / 8u, end};
+		const std::span captured {static_cast<const uint64_t*>(scratch.data()) + plan.srt_captures / 8u, end};
 		const auto      first = reads->size();
 		reads->resize(first + captured.size());
 		std::ranges::transform(captured, reads->data() + first, [](uint64_t address) {
@@ -1658,6 +1669,18 @@ bool ValidateWaveUniformValue(const ResourcePlan& program, Value value) {
 
 void SetSrtWalkerLoadHook(SrtWalkerLoadHook hook) {
 	g_load_hook = hook;
+}
+
+SrtWalkerLoadHook GetSrtWalkerLoadHook() {
+	return LoadHook();
+}
+
+SrtWalkContext* CurrentSrtWalkContext() {
+	return t_walk_context;
+}
+
+void SetCurrentSrtWalkContext(SrtWalkContext* context) {
+	t_walk_context = context;
 }
 
 void SetSrtWalkerLoadHookResolver(SrtWalkerLoadHookResolver resolver) {

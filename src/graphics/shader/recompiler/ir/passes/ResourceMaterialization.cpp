@@ -43,6 +43,7 @@ constexpr uint64_t MaxCountedRowEntries   = uint64_t {1} << 22u;
 std::atomic<void (*)(std::string_view)> g_specialization_failure_sink {nullptr};
 
 bool SpecializationFail(std::string_view message) {
+	if (CurrentSrtWalkContext() != nullptr) return false;
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
 	             static_cast<int>(message.size()), message.data());
 	if (const auto sink = g_specialization_failure_sink.load(std::memory_order_relaxed)) {
@@ -53,6 +54,7 @@ bool SpecializationFail(std::string_view message) {
 
 // A recovered problem: logged (capped per message by the sink) but not printed on every call.
 void SpecializationNote(std::string_view message) {
+	if (CurrentSrtWalkContext() != nullptr) return;
 	if (const auto sink = g_specialization_failure_sink.load(std::memory_order_relaxed)) {
 		sink(message);
 	}
@@ -641,10 +643,14 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	const bool byte_keys = IsBoundedDescriptorTable(program, indirect);
 	const bool buffer_selector = validate_buffer_keys != nullptr && byte_keys && selector != nullptr;
 	const bool absolute_offsets = byte_keys && !buffer_selector;
+	auto* const context = CurrentSrtWalkContext();
+	auto& material_keys = context != nullptr ? context->material_keys : program.material_keys;
 	auto* selector_keys = selector != nullptr
-	    ? &program.selector_keys[program.selector_groups[source_index]] : nullptr;
-	auto& keys = selector_keys != nullptr ? selector_keys->values : program.material_keys;
-	auto& byte_offsets = program.material_keys;
+	    ? &(context != nullptr ? context->selector_keys
+	                           : program.selector_keys)[program.selector_groups[source_index]]
+	    : nullptr;
+	auto& keys = selector_keys != nullptr ? selector_keys->values : material_keys;
+	auto& byte_offsets = material_keys;
 	const auto children_begin = descriptors.size();
 	const auto root_resource = specializations[resource_index];
 	const auto intern_candidate = [&](const DescriptorValue& candidate) {
@@ -822,7 +828,12 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			}
 			// Affine SMEM offsets wrap in U32 before adding the aligned immediate.
 			// Image heaps retain one bulk snapshot and their absolute byte-offset mapping.
-			auto& heap_words = program.material_keys;
+			auto& heap_words = material_keys;
+			if (context != nullptr &&
+			    (context->failed || (image_heap && table_size > SrtWalkContext::MaxTableBytes))) {
+				context->failed = true;
+				return false;
+			}
 			if (image_heap) {
 				heap_words.resize(table_size / 4u);
 				if (!ReadScalarTable(table_base, table_size, 0u, runtime, heap_words))
@@ -1771,7 +1782,11 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
-	for (auto& keys: program.selector_keys) keys.resolved = false;
+	auto* const context = CurrentSrtWalkContext();
+	if (context != nullptr) context->selector_keys.resize(program.selector_keys.size());
+	for (auto& keys: context != nullptr ? context->selector_keys : program.selector_keys) {
+		keys.resolved = false;
+	}
 	if (!program.resource_tracking_complete) return SpecializationFail("resource tracking incomplete");
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
 		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;

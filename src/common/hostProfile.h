@@ -44,9 +44,12 @@ inline std::mutex                 g_mutex;
 	return &Detail::g_slots[index];
 }
 
+// Set on helper threads, whose time must not be added to the scopes the GPU thread reports.
+inline thread_local bool g_muted = false;
+
 class Scope {
 public:
-	explicit Scope(Slot* slot): m_slot(Enabled() ? slot : nullptr) {
+	explicit Scope(Slot* slot): m_slot(Enabled() && !g_muted ? slot : nullptr) {
 		if (m_slot != nullptr) {
 			m_start = std::chrono::steady_clock::now();
 		}

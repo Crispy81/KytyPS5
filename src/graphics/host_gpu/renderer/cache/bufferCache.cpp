@@ -3138,6 +3138,9 @@ struct BdaStats {
 	uint64_t                               same_epoch = 0, last_epoch = 0, near_epoch = 0, older = 0;
 	std::unordered_map<uint64_t, uint64_t> page_epochs; // When each page was last uploaded.
 	std::unordered_map<uint64_t, uint64_t> page_frames;
+	// Inside bda.collect.
+	uint64_t ranges = 0, range_bytes = 0, visits = 0, empty_visits = 0;
+	uint64_t protect_ns = 0, protect_calls = 0, protect_bytes = 0;
 	uint64_t same_frame = 0, last_frame = 0, near_frame = 0, older_frame = 0, first_time = 0;
 
 	void AddRun(uint64_t address, uint64_t size, uint64_t now, uint64_t frame) {
@@ -3253,6 +3256,10 @@ void BufferCache::ReportBda() {
 	     rate(s.uploads), rate(s.due_again), rate(s.pages), rate(s.runs), rate(s.bytes) / 1048576.0,
 	     rate(s.bulk_bytes) / 1048576.0, rate(s.same_epoch), rate(s.last_epoch), rate(s.near_epoch),
 	     rate(s.older));
+	LOGF("BdaCollect: ranges %.0f/s %.1f MiB/s, buffers visited %.0f/s (%.0f/s without a written page), "
+	     "protection calls %.0f/s %.1f MiB/s taking %.1f ms/s\n",
+	     rate(s.ranges), rate(s.range_bytes) / 1048576.0, rate(s.visits), rate(s.empty_visits),
+	     rate(s.protect_calls), rate(s.protect_bytes) / 1048576.0, rate(s.protect_ns) / 1e6);
 	auto&      b      = g_page_batch_stats;
 	const auto shared = [elapsed](std::atomic<uint64_t>& value) {
 		return static_cast<double>(value.exchange(0, std::memory_order_relaxed)) / elapsed;
@@ -3379,6 +3386,8 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 	std::vector<BufferUpload>   uploads;
 	uint64_t                    total_size = 0;
 	const auto collect = [&](uint64_t begin, uint64_t end) {
+		g_bda_stats.ranges++;
+		g_bda_stats.range_bytes += end - begin;
 		mapped.ForEachInRange(begin, end - begin, [&](uint64_t start, uint64_t finish) {
 			auto it = m_buffers.upper_bound(start);
 			if (it != m_buffers.begin()) {
@@ -3389,6 +3398,7 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 				const auto first  = std::max(buffer.CpuAddress(), start);
 				const auto last   = std::min(buffer.CpuAddress() + buffer.Size(), finish);
 				if (first < last && !buffer.IsZeroCopy()) {
+					const auto known = copies.size();
 					// Reads follow every range's protection; a write in between re-queues its page.
 					m_memory_tracker.ForEachUploadRange(
 					    first, last - first, false,
@@ -3404,12 +3414,15 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 						    }
 					    },
 					    []() noexcept {});
+					g_bda_stats.visits++;
+					g_bda_stats.empty_visits += copies.size() == known ? 1u : 0u;
 				}
 			}
 		});
 	};
 	{
 		KYTY_HOST_SCOPE("bda.collect"); // Protects the pages again.
+		const auto protect_before = t_protect_calls;
 		if ((PageBatchMode() & 1u) == 0) {
 			for (const auto& ranges: queued) {
 				ranges.ForEach(collect);
@@ -3440,6 +3453,9 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 				flush();
 			}
 		}
+		g_bda_stats.protect_ns += t_protect_calls.ns - protect_before.ns;
+		g_bda_stats.protect_calls += t_protect_calls.calls - protect_before.calls;
+		g_bda_stats.protect_bytes += t_protect_calls.bytes - protect_before.bytes;
 	}
 	if (copies.empty()) {
 		return;

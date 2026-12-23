@@ -1199,6 +1199,10 @@ Graphics::ShaderRecompiler::IR::SrtWalkerFastMemo* ProvideWalkerFastMemo() {
 // clean-page memo (KYTY_WALKER_INLINE), the buffer path, then guest memory itself; an address
 // with nothing mapped reads zero, like an unhandled walker fault.
 uint32_t PlainWalkerLoad(uint64_t address) {
+	if (const auto* context = Graphics::ShaderRecompiler::IR::CurrentSrtWalkContext();
+	    context != nullptr) {
+		return context->load(context->userdata, address);
+	}
 	uint32_t value = 0;
 	if (WalkerInlineEnabled() && TryReadWalkerWord(address, &value, true)) {
 		return value;
@@ -1231,6 +1235,47 @@ Graphics::ShaderRecompiler::IR::SrtWalkerLoadHook ResolveWalkerHook() {
 	return true;
 }();
 } // namespace
+
+bool CompareWalkerWords(uint64_t vaddr, std::span<const uint32_t> expected, bool table) {
+	constexpr uint64_t PageBytes = 4096; // As in TryReadWalkerWord's memo.
+	static const auto  hook      = Graphics::ShaderRecompiler::IR::GetSrtWalkerLoadHook();
+	if ((vaddr & 3u) != 0u || hook == nullptr) {
+		return false;
+	}
+	thread_local std::vector<uint32_t> words;
+	while (!expected.empty()) {
+		const auto count =
+		    std::min<uint64_t>((PageBytes - (vaddr & (PageBytes - 1u))) / sizeof(uint32_t), expected.size());
+		const auto part = expected.first(count);
+		uint32_t   first = 0;
+		if (TryReadWalkerWord(vaddr, &first, true)) {
+			// The page's entry is current now and holds its alias.
+			const auto page = vaddr / PageBytes;
+			const auto host =
+			    g_walker_fast_memo.entries[page % std::size(g_walker_fast_memo.entries)].host +
+			    (vaddr & (PageBytes - 1u));
+			if (first != part[0] ||
+			    std::memcmp(reinterpret_cast<const void*>(host), part.data(), part.size_bytes()) != 0) {
+				return false;
+			}
+		} else if (table) {
+			words.resize(count);
+			if (!TryReadBufferBacking(vaddr, words.data(), part.size_bytes(), "shader-scalar-read") ||
+			    !std::ranges::equal(words, part)) {
+				return false;
+			}
+		} else {
+			for (uint64_t i = 0; i < count; i++) {
+				if (hook(vaddr + i * sizeof(uint32_t)) != part[i]) {
+					return false;
+				}
+			}
+		}
+		vaddr += part.size_bytes();
+		expected = expected.subspan(count);
+	}
+	return true;
+}
 
 void ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size) {
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size) ||

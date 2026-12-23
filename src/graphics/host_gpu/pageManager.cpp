@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -200,6 +201,22 @@ struct PageManager::Impl {
 		static auto* const close_slot = ::Common::HostProfile::Register("pages.protect-close");
 		const ::Common::HostProfile::Scope scope(
 		    mode == Common::VirtualMemory::Mode::ReadWrite ? open_slot : close_slot);
+		struct Note {
+			uint64_t                              bytes;
+			std::chrono::steady_clock::time_point start = ::Common::HostProfile::Enabled()
+			                                                  ? std::chrono::steady_clock::now()
+			                                                  : std::chrono::steady_clock::time_point {};
+			~Note() {
+				if (::Common::HostProfile::Enabled()) {
+					t_protect_calls.ns += static_cast<uint64_t>(
+					    std::chrono::duration_cast<std::chrono::nanoseconds>(
+					        std::chrono::steady_clock::now() - start)
+					        .count());
+					t_protect_calls.calls++;
+					t_protect_calls.bytes += bytes;
+				}
+			}
+		} const note {size};
 		if (!Libs::LibKernel::Memory::ProtectGuestHostMemory(vaddr, size, mode)) {
 			Fatal("address-space protection failed at 0x%016" PRIx64 ", mode=0x%08" PRIx32, vaddr,
 			      static_cast<uint32_t>(mode));

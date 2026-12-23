@@ -6,6 +6,7 @@
 #include "common/virtualMemory.h"
 
 #include <array>
+#include <span>
 
 namespace Libs::Graphics {
 class RenderContext;
@@ -152,6 +153,10 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size,
 // clean_only: serve only from the clean-page memo, never a speculated word (games without
 // KYTY_SPEC_SRT).
 bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value, bool clean_only = false);
+// KYTY_SRT_AHEAD: whether guest words, as the GPU thread would load them now, equal the expected
+// ones. Clean pages compare against the backing alias; anything else goes through the same path as
+// the load itself: the walker hook word by word, or the synchronizing read of a table.
+bool CompareWalkerWords(uint64_t vaddr, std::span<const uint32_t> expected, bool table);
 // KYTY_SPEC_SRT=3: drops a word from the GPU thread's table of words read without waiting.
 void ForgetSpeculatedWalkerWord(uint64_t vaddr);
 // KYTY_WALKER_INLINE (default on; 0 for the old way): generated walker code reads pages in the clean-page memo itself.

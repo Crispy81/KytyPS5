@@ -17,6 +17,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/pipeline/srtAhead.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sync.h"
@@ -35,6 +36,7 @@
 #include <memory>
 #include <mutex>
 #include <semaphore>
+#include <span>
 #include <thread>
 #include <chrono>
 #include <vector>
@@ -68,6 +70,7 @@ void GuestGpu::Shutdown() {
 	if (m_thread.joinable()) {
 		m_thread.join();
 	}
+	SrtAhead::Stop(); // Its threads read guest memory.
 	m_shutdown_complete = true;
 }
 
@@ -530,6 +533,10 @@ void GuestGpu::Enqueue(Submission submission) {
 	submission.enqueue_flip = g_enqueued_flips.load(std::memory_order_acquire);
 	seq   = submission.enqueue_seq;
 	epoch = g_stall_epoch.load(std::memory_order_acquire);
+	SrtAhead::Enqueued(seq, submission.queue_id,
+	                   submission.type == SubmissionType::Commands ? submission.commands
+	                                                               : std::span<const uint32_t> {},
+	                   submission.type == SubmissionType::SuspendPoint);
 	m_queues[submission.queue_id].push_back(std::move(submission));
 	m_submission_count++;
 	m_work_available.Signal();
@@ -680,6 +687,7 @@ void GuestGpu::ThreadRun(void* data) {
 		}();
 
 		if (complete) {
+			SrtAhead::Completed(submission.enqueue_seq, submission.queue_id);
 			auto done = g_completed_seq.load(std::memory_order_relaxed);
 			while (done < submission.enqueue_seq &&
 			       !g_completed_seq.compare_exchange_weak(done, submission.enqueue_seq)) {
@@ -711,7 +719,8 @@ bool GuestGpu::Process(Submission& submission) {
 	auto& cp = GetProcessor(submission.queue_id);
 
 	cp.BufferInit();
-	bool complete = true;
+	bool complete         = true;
+	g_guest_compute_queue = submission.queue_id != 0;
 
 	switch (submission.type) {
 		case SubmissionType::Commands: {
@@ -779,7 +788,52 @@ void CommandProcessor::SuspendPm4() {
 	g_current_execution->m_suspended = true;
 }
 
+namespace {
+// KYTY_PACKET_PROFILE=1 (with KYTY_PERF_LOG): GPU thread time per packet type, every 5 s, to place
+// what no scope covers. Two clock reads a packet, so only for a measuring run.
+class PacketProfile {
+public:
+	[[nodiscard]] static bool Enabled() {
+		static const bool enabled = [] {
+			const char* text = std::getenv("KYTY_PACKET_PROFILE");
+			return text != nullptr && *text != '\0' && *text != '0';
+		}();
+		return enabled;
+	}
+	void Add(uint32_t opcode, std::chrono::steady_clock::time_point start) {
+		const auto now = std::chrono::steady_clock::now();
+		m_ns[opcode] += static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(now - start).count());
+		m_count[opcode]++;
+		const auto seconds = std::chrono::duration<double>(now - m_start).count();
+		if (seconds < 5.0) {
+			return;
+		}
+		std::array<uint32_t, 256> order {};
+		for (uint32_t i = 0; i < order.size(); i++) {
+			order[i] = i;
+		}
+		std::sort(order.begin(), order.end(), [this](uint32_t a, uint32_t b) { return m_ns[a] > m_ns[b]; });
+		for (uint32_t i = 0; i < 16u && m_ns[order[i]] != 0; i++) {
+			LOGF("PacketProfile: op 0x%02" PRIx32 " %8.1f ms/s %9.0f/s\n", order[i],
+			     static_cast<double>(m_ns[order[i]]) / 1e6 / seconds,
+			     static_cast<double>(m_count[order[i]]) / seconds);
+		}
+		m_ns    = {};
+		m_count = {};
+		m_start = now;
+	}
+
+private:
+	std::array<uint64_t, 256>             m_ns {};
+	std::array<uint64_t, 256>             m_count {};
+	std::chrono::steady_clock::time_point m_start = std::chrono::steady_clock::now();
+};
+PacketProfile g_packet_profile; // GPU thread.
+} // namespace
+
 void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
+	const bool profile = PacketProfile::Enabled();
 	const bool debug_dump = graphics_debug_dump_enabled();
 	while (!execution.m_buffer_stack.empty()) {
 		if (g_gpu_state != nullptr) {
@@ -840,8 +894,13 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if (!g_cp_op_keeps_draw_window[opcode]) {
 			m_renderer.GetBufferCache().EndDrawWindow();
 		}
+		const auto started = profile ? std::chrono::steady_clock::now()
+		                             : std::chrono::steady_clock::time_point {};
 		const auto packet_dw =
 		    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
+		if (profile) {
+			g_packet_profile.Add(opcode, started);
+		}
 		EXIT_IF(packet_dw > remaining_dw);
 		if (execution.m_suspended) {
 			return;

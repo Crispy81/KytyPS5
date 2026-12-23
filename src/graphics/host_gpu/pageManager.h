@@ -13,6 +13,14 @@ enum class PageFaultAccess { Read, Write, Execute };
 // KYTY_PAGE_HISTORY: told about every page watch change while set.
 inline void (*g_page_watch_note)(const char* what, uint64_t vaddr, uint64_t size) noexcept = nullptr;
 
+// KYTY_HOST_PROFILE: host protection calls the thread made, for callers that split their own time.
+struct ProtectCalls {
+	uint64_t ns    = 0;
+	uint64_t calls = 0;
+	uint64_t bytes = 0;
+};
+inline thread_local ProtectCalls t_protect_calls;
+
 class PageManager final {
 public:
 	PageManager();
