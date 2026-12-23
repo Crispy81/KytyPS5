@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 
+#include <string_view>
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -98,6 +99,8 @@ public:
 	[[nodiscard]] Buffer* GetFaultBuffer() noexcept { return m_fault_manager.GetFaultBuffer(); }
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForImage(uint64_t vaddr, uint64_t size);
 	void FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds);
+	// KYTY_COPY_RANGE=1: a copy made on the CPU opens its whole destination first, as a fill does,
+	// instead of taking a write fault on each protected page.
 	void CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
 	                bool src_gds);
 	// Cache-index and exact dirty-range queries require GPU-thread serialization.
@@ -137,6 +140,8 @@ public:
 	void NotePassedWait(uint64_t vaddr, uint32_t value);
 	// KYTY_READ_ORIGIN=1: names the work whose write bindings are recorded next (a shader hash).
 	void NoteWork(uint64_t work) noexcept { m_origin_work = work; }
+	// The shader whose resources this thread reads from guest memory next, for the same log.
+	static void NoteReader(uint64_t shader) noexcept { t_reader = shader; }
 	// Diagnostic: treat a range as CPU-written, so its next use uploads it again.
 	void ForceCpuResync(uint64_t vaddr, uint64_t size);
 	// GPU thread: the buffers over a range a shader faulted on through BDA stay out of garbage
@@ -469,6 +474,24 @@ private:
 	std::chrono::steady_clock::time_point    m_read_origins_start = std::chrono::steady_clock::now();
 	uint64_t                                 m_origin_work        = 0;
 	void NoteReadOrigin(const char* reason, uint64_t vaddr, const RangeSet& gpu_bytes);
+	// KYTY_READ_ORIGIN=1: the GPU thread's own waits for GPU-written bytes, per reading shader.
+	struct GraphicsWait {
+		uint64_t count = 0, ns = 0;
+		uint64_t exact       = 0; // The byte read was GPU-written, not just its page.
+		uint64_t same        = 0; // The first word read held its final value before the wait.
+		uint64_t unsubmitted = 0; // The newest writer was not submitted yet.
+		uint64_t finished    = 0; // The newest writer had completed; only the copy was missing.
+		uint64_t address     = 0;
+		std::unordered_set<uint64_t> pages;
+		std::vector<std::string>     writers;
+	};
+	std::map<std::pair<uint64_t, std::string_view>, GraphicsWait> m_graphics_waits;
+	bool          m_graphics_wait = false; // The GPU thread is inside its own ReadMemory.
+	GraphicsWait* m_graphics_wait_entry = nullptr;
+	inline static thread_local uint64_t t_reader = 0;
+	void NoteGraphicsWait(const char* reason, uint64_t vaddr, const RangeSet& gpu_bytes);
+	void ReportGraphicsWaits(double seconds);
+	void ReportCopyBuffer(double seconds);
 	void ReportReadOrigins();
 	void ReportBda();
 	static bool                   DirtyOriginEnabled();

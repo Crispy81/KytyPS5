@@ -632,6 +632,23 @@ struct PageBatchStats {
 };
 PageBatchStats g_page_batch_stats;
 
+bool CopyRangeEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_COPY_RANGE");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+
+// GPU thread: the guest's own memory copies (CopyBuffer).
+struct CopyBufferStats {
+	bool                    copying = false; // Inside a copy made on the CPU.
+	uint64_t                to_image = 0, on_gpu = 0, gpu_bytes = 0;
+	uint64_t                opened = 0, open_ns = 0, copy_ns = 0, pages = 0, faults = 0;
+	std::array<uint64_t, 4> counts {}, bytes {}; // Up to a page, 64 KiB, 1 MiB, larger.
+};
+CopyBufferStats g_copy_buffer_stats;
+
 // How many pages to open after this thread's fault: more with every fault that goes on where the
 // pages opened by the last one end, none for a fault elsewhere.
 uint64_t NextSequentialPages(uint64_t page) {
@@ -661,6 +678,9 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	// Between the two calls the pages are open but not queued, and another thread can write them.
 	m_bda_cpu_writers.fetch_add(1, std::memory_order_acq_rel);
 	const auto flush = [this, vaddr, size] { ReadMemory(vaddr, size, true, "cpu-write"); };
+	if (size == 1 && GuestGpu::IsGpuThread() && g_copy_buffer_stats.copying) {
+		g_copy_buffer_stats.faults++;
+	}
 	const auto batch = PageBatchMode();
 	if ((batch & 6u) != 0 && size == 1 && !GuestGpu::IsGpuThread()) { // A write fault.
 		const auto  sequential = (batch & 4u) != 0 ? NextSequentialPages(vaddr / TRACKER_PAGE_SIZE) : 0;
@@ -852,6 +872,10 @@ void BufferCache::NoteReadOrigin(const char* reason, uint64_t vaddr, const Range
 	if (!ReadOriginEnabled()) {
 		return;
 	}
+	if (m_graphics_wait) {
+		NoteGraphicsWait(reason, vaddr, gpu_bytes);
+		return;
+	}
 	const auto page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 	if (m_read_origins.size() >= 4096 && !m_read_origins.contains(page)) {
 		return;
@@ -896,8 +920,78 @@ void BufferCache::NoteReadOrigin(const char* reason, uint64_t vaddr, const Range
 	}
 }
 
+void BufferCache::NoteGraphicsWait(const char* reason, uint64_t vaddr, const RangeSet& gpu_bytes) {
+	const auto page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	auto&      wait = m_graphics_waits[{t_reader, std::string_view {reason}}];
+	m_graphics_wait_entry = &wait;
+	wait.address          = vaddr;
+	wait.exact += gpu_bytes.Contains(vaddr, 1) ? 1 : 0;
+	if (wait.pages.size() < 4096) {
+		wait.pages.insert(page);
+	}
+	uint64_t newest = 0;
+	auto     it     = m_bind_writes.lower_bound(page + TRACKER_PAGE_SIZE);
+	for (uint32_t scanned = 0; it != m_bind_writes.begin() && scanned < 256; scanned++) {
+		--it;
+		if (it->second.end <= page) {
+			continue;
+		}
+		newest = std::max(newest, it->second.tick);
+		for (const auto work: it->second.works) {
+			if (work == 0 || wait.writers.size() >= 6) {
+				continue;
+			}
+			auto text = work == OriginWorkFill   ? std::string {" fill"}
+			            : work == OriginWorkCopy ? std::string {" copy"}
+			                                     : fmt::format(" {:016x}", work);
+			if (std::ranges::find(wait.writers, text) == wait.writers.end()) {
+				wait.writers.push_back(std::move(text));
+			}
+		}
+	}
+	if (newest == m_scheduler.CurrentTick()) {
+		wait.unsubmitted++;
+	} else if (newest != 0 && m_scheduler.IsFree(newest)) {
+		wait.finished++;
+	}
+}
+
+void BufferCache::ReportGraphicsWaits(double seconds) {
+	std::vector<std::pair<std::pair<uint64_t, std::string_view>, const GraphicsWait*>> sorted;
+	GraphicsWait total;
+	for (const auto& [key, wait]: m_graphics_waits) {
+		sorted.emplace_back(key, &wait);
+		total.count += wait.count;
+		total.ns += wait.ns;
+		total.exact += wait.exact;
+		total.same += wait.same;
+		total.unsubmitted += wait.unsubmitted;
+		total.finished += wait.finished;
+	}
+	std::ranges::sort(sorted, [](const auto& a, const auto& b) { return a.second->ns > b.second->ns; });
+	const auto rate = [seconds](uint64_t value) { return static_cast<double>(value) / seconds; };
+	LOGF("GraphicsWait: %.1f ms/s %.0f/s by %zu shaders | on a GPU-written byte %.0f/s, value already "
+	     "right %.0f/s, writer not submitted %.0f/s, writer finished %.0f/s\n",
+	     rate(total.ns) / 1e6, rate(total.count), sorted.size(), rate(total.exact), rate(total.same),
+	     rate(total.unsubmitted), rate(total.finished));
+	for (size_t i = 0; i < std::min<size_t>(sorted.size(), 15); i++) {
+		const auto& [key, wait] = sorted[i];
+		std::string writers;
+		for (const auto& writer: wait->writers) {
+			writers += writer;
+		}
+		LOGF("GraphicsWait:   %016" PRIx64 " %.*s %.1f ms/s %.1f/s exact %.1f/s same %.1f/s unsubmitted "
+		     "%.1f/s finished %.1f/s on %zu pages, last 0x%012" PRIx64 " | by%s\n",
+		     key.first, static_cast<int>(key.second.size()), key.second.data(), rate(wait->ns) / 1e6,
+		     rate(wait->count), rate(wait->exact), rate(wait->same), rate(wait->unsubmitted),
+		     rate(wait->finished), wait->pages.size(), wait->address,
+		     writers.empty() ? " unknown" : writers.c_str());
+	}
+	m_graphics_waits.clear();
+}
+
 void BufferCache::ReportReadOrigins() {
-	if (!ReadOriginEnabled()) {
+	if (!ReadOriginEnabled() || m_graphics_wait) {
 		return;
 	}
 	const auto now     = std::chrono::steady_clock::now();
@@ -934,6 +1028,7 @@ void BufferCache::ReportReadOrigins() {
 		     writers.empty() ? " unknown" : writers.c_str());
 	}
 	m_read_origins.clear();
+	ReportGraphicsWaits(seconds);
 }
 
 void BufferCache::LogDirtyOrigin(const char* reason, uint64_t vaddr) {
@@ -1105,6 +1200,43 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, const
 		const char*  reason;
 		~WatchScope() { LogWatchRead(vaddr, size, reason, self->m_scheduler.CurrentTick()); }
 	} watch_scope {this, vaddr, size, reason};
+	// Names what the GPU thread itself waits for (KYTY_READ_ORIGIN).
+	struct GraphicsWaitScope {
+		BufferCache*                          self = nullptr;
+		uint64_t                              word = 0;
+		uint32_t                              before = 0;
+		bool                                  known = false;
+		std::chrono::steady_clock::time_point start;
+		GraphicsWaitScope(BufferCache* cache, uint64_t vaddr) {
+			if (!ReadOriginEnabled() || !GuestGpu::IsGpuThread() || cache->m_graphics_wait) {
+				return;
+			}
+			self                        = cache;
+			word                        = Common::AlignDown(vaddr, uint64_t {4});
+			known                       = LibKernel::Memory::TryReadBacking(word, &before, sizeof(before));
+			self->m_graphics_wait       = true;
+			self->m_graphics_wait_entry = nullptr;
+			start                       = std::chrono::steady_clock::now();
+		}
+		~GraphicsWaitScope() {
+			if (self == nullptr) {
+				return;
+			}
+			self->m_graphics_wait = false;
+			if (auto* wait = std::exchange(self->m_graphics_wait_entry, nullptr); wait != nullptr) {
+				wait->count++;
+				wait->ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+				                                      std::chrono::steady_clock::now() - start)
+				                                      .count());
+				uint32_t after = 0;
+				if (known && LibKernel::Memory::TryReadBacking(word, &after, sizeof(after)) &&
+				    after == before) {
+					wait->same++;
+				}
+			}
+		}
+		KYTY_CLASS_NO_COPY(GraphicsWaitScope);
+	} graphics_wait_scope {this, vaddr};
 	static auto* const gpu_thread_slot = ::Common::HostProfile::Register("readback.on-gpu-thread");
 	const ::Common::HostProfile::Scope gpu_thread_scope(
 	    Libs::Graphics::GuestGpu::IsGpuThread() ? gpu_thread_slot : nullptr);
@@ -2810,16 +2942,42 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	// bytes, while no buffer holds the range.
 	if (src_memory && dst_memory && !IsRegionRegistered(dst_vaddr, size) &&
 	    m_texture_cache.CopyToImage(dst_vaddr, src_vaddr, size)) {
+		g_copy_buffer_stats.to_image++;
 		return;
 	}
 	if (src_memory && dst_memory && !IsRegionGpuModified(dst_vaddr, size) &&
 	    !IsRegionGpuModified(src_vaddr, size) && !m_texture_cache.FindImageFromRange(src_vaddr, size)) {
+		auto&      stats = g_copy_buffer_stats;
+		const auto pages = (Common::AlignUp(dst_vaddr + size, TRACKER_PAGE_SIZE) -
+		                    Common::AlignDown(dst_vaddr, TRACKER_PAGE_SIZE)) /
+		                   TRACKER_PAGE_SIZE;
+		const auto start = std::chrono::steady_clock::now();
+		// A page protected again before the copy reaches it still faults.
+		if (pages > 1 && CopyRangeEnabled()) {
+			(void)m_scheduler.Context().InvalidateMemory(dst_vaddr, size);
+			stats.opened++;
+		}
+		const auto opened = std::chrono::steady_clock::now();
+		stats.copying     = true;
 		std::memcpy(reinterpret_cast<void*>(dst_vaddr), reinterpret_cast<const void*>(src_vaddr),
 		            size);
+		stats.copying      = false;
+		const auto elapsed = [](auto from, auto to) {
+			return static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count());
+		};
+		stats.open_ns += elapsed(start, opened);
+		stats.copy_ns += elapsed(opened, std::chrono::steady_clock::now());
+		stats.pages += pages;
+		const size_t bucket = size <= TRACKER_PAGE_SIZE ? 0u : size <= 65536u ? 1u : size <= 1048576u ? 2u : 3u;
+		stats.counts[bucket]++;
+		stats.bytes[bucket] += size;
 		NoteCommandWrite(dst_vaddr, size, nullptr);
 		return;
 	}
 
+	g_copy_buffer_stats.on_gpu++;
+	g_copy_buffer_stats.gpu_bytes += size;
 	auto& command = m_scheduler.Current();
 	if (dst_memory) {
 		m_texture_cache.InvalidateMemoryFromGPU(dst_vaddr, size);
@@ -3234,6 +3392,19 @@ void BufferCache::NotePassedWait(uint64_t vaddr, uint32_t value) {
 	AdvanceGuestEpoch();
 }
 
+void BufferCache::ReportCopyBuffer(double seconds) {
+	const auto s    = std::exchange(g_copy_buffer_stats, {});
+	const auto rate = [seconds](uint64_t value) { return static_cast<double>(value) / seconds; };
+	const auto mib  = [&](uint64_t value) { return rate(value) / 1048576.0; };
+	LOGF("CopyBuffer: range %d, on the CPU %.1f ms/s with %.0f page faults/s over %.0f pages/s, opened "
+	     "first %.0f/s taking %.1f ms/s | sizes: page %.0f/s %.1f MiB/s, 64 KiB %.0f/s %.1f MiB/s, 1 MiB "
+	     "%.0f/s %.1f MiB/s, larger %.0f/s %.1f MiB/s | on the GPU %.0f/s %.1f MiB/s, into images %.0f/s\n",
+	     CopyRangeEnabled() ? 1 : 0, rate(s.copy_ns) / 1e6, rate(s.faults), rate(s.pages),
+	     rate(s.opened), rate(s.open_ns) / 1e6, rate(s.counts[0]), mib(s.bytes[0]), rate(s.counts[1]),
+	     mib(s.bytes[1]), rate(s.counts[2]), mib(s.bytes[2]), rate(s.counts[3]), mib(s.bytes[3]),
+	     rate(s.on_gpu), mib(s.gpu_bytes), rate(s.to_image));
+}
+
 void BufferCache::ReportBda() {
 	auto& s = g_bda_stats;
 	if (!::Common::HostProfile::Enabled()) {
@@ -3248,6 +3419,7 @@ void BufferCache::ReportBda() {
 	const auto rate = [elapsed](uint64_t& value) {
 		return static_cast<double>(std::exchange(value, 0)) / elapsed;
 	};
+	ReportCopyBuffer(elapsed);
 	const auto epochs = m_guest_epoch - std::exchange(s.epoch, m_guest_epoch);
 	LOGF("BdaSync: epochs %.0f/s (CPU waits %.0f/s, GPU waits %.0f/s), syncs %.0f/s, with uploads %.0f/s, "
 	     "due again %.0f/s, pages %.0f/s in %.0f runs/s %.1f MiB/s, bulk %.1f MiB/s | pages synced "

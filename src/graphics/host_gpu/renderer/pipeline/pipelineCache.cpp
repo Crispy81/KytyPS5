@@ -1042,6 +1042,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	m_lookup_key.stage           = options.stage;
 	m_lookup_key.hash            = params.hash;
 	t_materialize_hash           = params.hash;
+	BufferCache::NoteReader(params.hash);
 	m_lookup_key.user_data_count = params.user_data_count;
 	// Trace capture: the decoded code of every shader the traced frames use.
 	if (TextureCacheTraceActive() && TraceCapture::Enabled() && !params.code.empty() &&
