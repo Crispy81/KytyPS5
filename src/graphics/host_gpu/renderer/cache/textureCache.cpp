@@ -3502,7 +3502,7 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 	Common::SmallVector<ImageId, 8> image_ids;
 	ForEachImageInRegion(page_begin, page_end - page_begin,
 	                     [&](ImageId id, Image&) { image_ids.push_back(id); });
-	if (!image_ids.empty()) {
+	if (image_ids.size() != 0) {
 		::Common::FaultProfile::t_tags |= ::Common::FaultProfile::TagImage;
 	}
 	for (const auto id: image_ids) {
