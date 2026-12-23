@@ -610,11 +610,68 @@ BufferCache::~BufferCache() {
 	}
 }
 
+uint32_t BufferCache::PageBatchMode() {
+	static const uint32_t mode = [] {
+		const char* text = std::getenv("KYTY_PAGE_BATCH");
+		return text == nullptr ? 0u : static_cast<uint32_t>(std::strtoul(text, nullptr, 10)) & 7u;
+	}();
+	return mode;
+}
+
+namespace {
+struct PageBatchStats {
+	std::atomic<uint64_t> faults {0}, repeated {0}, sequential {0}, early {0};
+	uint64_t              ranges = 0, merged = 0; // GPU thread.
+
+	void Add(const OpenedPages& opened) {
+		faults.fetch_add(1, std::memory_order_relaxed);
+		repeated.fetch_add(opened.repeated, std::memory_order_relaxed);
+		sequential.fetch_add(opened.sequential, std::memory_order_relaxed);
+		early.fetch_add(opened.early, std::memory_order_relaxed);
+	}
+};
+PageBatchStats g_page_batch_stats;
+
+// How many pages to open after this thread's fault: more with every fault that goes on where the
+// pages opened by the last one end, none for a fault elsewhere.
+uint64_t NextSequentialPages(uint64_t page) {
+	constexpr uint64_t MaxPages = 32;
+	struct Run {
+		uint64_t last = 0, end = 0, pages = 0;
+	};
+	thread_local Run run;
+	if (page == run.last) {
+		return 0;
+	}
+	if (page < run.last || page > run.end + 1) {
+		run = {page, page, 0};
+		return 0;
+	}
+	run.last = page;
+	if (page <= run.end) {
+		return 0; // Opened already; an image watches it too.
+	}
+	run.pages = run.pages == 0 ? 2 : std::min(run.pages * 2, MaxPages);
+	run.end   = page + run.pages;
+	return run.pages;
+}
+} // namespace
+
 void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	// Between the two calls the pages are open but not queued, and another thread can write them.
 	m_bda_cpu_writers.fetch_add(1, std::memory_order_acq_rel);
-	m_memory_tracker.InvalidateRegion(vaddr, size,
-	                                  [this, vaddr, size] { ReadMemory(vaddr, size, true, "cpu-write"); });
+	const auto flush = [this, vaddr, size] { ReadMemory(vaddr, size, true, "cpu-write"); };
+	const auto batch = PageBatchMode();
+	if ((batch & 6u) != 0 && size == 1 && !GuestGpu::IsGpuThread()) { // A write fault.
+		const auto  sequential = (batch & 4u) != 0 ? NextSequentialPages(vaddr / TRACKER_PAGE_SIZE) : 0;
+		OpenedPages opened;
+		m_memory_tracker.InvalidatePage(
+		    vaddr, (batch & 2u) != 0, sequential, opened,
+		    [this](uint64_t begin, uint64_t bytes) { QueueBdaSync(begin, bytes); }, flush);
+		g_page_batch_stats.Add(opened);
+	} else {
+		m_memory_tracker.InvalidateRegion(vaddr, size, flush);
+	}
 	QueueBdaSync(vaddr, size);
 	m_bda_cpu_writers.fetch_sub(1, std::memory_order_acq_rel);
 }
@@ -3080,8 +3137,10 @@ struct BdaStats {
 	uint64_t                               pages = 0, runs = 0, bytes = 0, bulk_bytes = 0;
 	uint64_t                               same_epoch = 0, last_epoch = 0, near_epoch = 0, older = 0;
 	std::unordered_map<uint64_t, uint64_t> page_epochs; // When each page was last uploaded.
+	std::unordered_map<uint64_t, uint64_t> page_frames;
+	uint64_t same_frame = 0, last_frame = 0, near_frame = 0, older_frame = 0, first_time = 0;
 
-	void AddRun(uint64_t address, uint64_t size, uint64_t now) {
+	void AddRun(uint64_t address, uint64_t size, uint64_t now, uint64_t frame) {
 		// Whole new buffers would hide the pages games keep writing.
 		if (size > 1024 * 1024) {
 			bulk_bytes += size;
@@ -3091,6 +3150,7 @@ struct BdaStats {
 		bytes += size;
 		if (page_epochs.size() > 500000) {
 			page_epochs.clear();
+			page_frames.clear();
 		}
 		for (uint64_t page = address; page < address + size; page += TRACKER_PAGE_SIZE) {
 			auto&      synced = page_epochs[page];
@@ -3101,6 +3161,14 @@ struct BdaStats {
 			 : age == 1              ? last_epoch
 			                         : near_epoch)++;
 			synced = now;
+			const auto [seen, added] = page_frames.try_emplace(page, frame);
+			const auto frames        = frame - seen->second;
+			(added         ? first_time
+			 : frames == 0 ? same_frame
+			 : frames == 1 ? last_frame
+			 : frames <= 8 ? near_frame
+			               : older_frame)++;
+			seen->second = frame;
 		}
 	}
 };
@@ -3185,6 +3253,16 @@ void BufferCache::ReportBda() {
 	     rate(s.uploads), rate(s.due_again), rate(s.pages), rate(s.runs), rate(s.bytes) / 1048576.0,
 	     rate(s.bulk_bytes) / 1048576.0, rate(s.same_epoch), rate(s.last_epoch), rate(s.near_epoch),
 	     rate(s.older));
+	auto&      b      = g_page_batch_stats;
+	const auto shared = [elapsed](std::atomic<uint64_t>& value) {
+		return static_cast<double>(value.exchange(0, std::memory_order_relaxed)) / elapsed;
+	};
+	LOGF("PageBatch: mode %u, write faults %.0f/s, opened with them %.0f/s repeated, %.0f/s sequential, "
+	     "too early %.0f/s | queued ranges %.0f/s merged to %.0f/s | pages last synced in: same frame "
+	     "%.0f/s, previous %.0f/s, within 8 %.0f/s, older %.0f/s, never %.0f/s\n",
+	     PageBatchMode(), shared(b.faults), shared(b.repeated), shared(b.sequential), shared(b.early),
+	     rate(b.ranges), rate(b.merged), rate(s.same_frame), rate(s.last_frame), rate(s.near_frame),
+	     rate(s.older_frame), rate(s.first_time));
 }
 
 void BufferCache::QueueBdaFallback(uint64_t vaddr, uint64_t size) {
@@ -3322,7 +3400,7 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 						    uploads.back().end = copies.size();
 						    total_size += bytes;
 						    if (profiled) {
-							    g_bda_stats.AddRun(address, bytes, m_guest_epoch);
+							    g_bda_stats.AddRun(address, bytes, m_guest_epoch, m_gc_tick);
 						    }
 					    },
 					    []() noexcept {});
@@ -3332,8 +3410,35 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 	};
 	{
 		KYTY_HOST_SCOPE("bda.collect"); // Protects the pages again.
-		for (const auto& ranges: queued) {
-			ranges.ForEach(collect);
+		if ((PageBatchMode() & 1u) == 0) {
+			for (const auto& ranges: queued) {
+				ranges.ForEach(collect);
+			}
+		} else {
+			// Ranges close together are collected as one span: it still uploads only the written
+			// pages, and one protection call covers the clean pages between them.
+			constexpr uint64_t MaxGap = 32 * TRACKER_PAGE_SIZE;
+			for (const auto& ranges: queued) {
+				uint64_t   begin = 0;
+				uint64_t   end   = 0;
+				const auto flush = [&] {
+					if (begin != end) {
+						g_page_batch_stats.merged++;
+						collect(begin, end);
+					}
+				};
+				ranges.ForEach([&](uint64_t first, uint64_t last) {
+					g_page_batch_stats.ranges++;
+					if (begin != end && first - end <= MaxGap) {
+						end = last;
+						return;
+					}
+					flush();
+					begin = first;
+					end   = last;
+				});
+				flush();
+			}
 		}
 	}
 	if (copies.empty()) {

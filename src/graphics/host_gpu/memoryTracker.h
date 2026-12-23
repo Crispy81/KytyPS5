@@ -52,6 +52,24 @@ public:
 			}
 		});
 	}
+	// InvalidateRegion for a CPU write fault in one page; see RegionManager::OpenForWrite.
+	template <typename Queue, typename Flush>
+	void InvalidatePage(uint64_t vaddr, bool repeat, uint64_t sequential, OpenedPages& opened,
+	                    Queue&& queue, Flush&& on_flush) noexcept {
+		Iterate<false>(vaddr, 1, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			const bool should_flush = [&] {
+				std::scoped_lock lock(manager->lock);
+				if (manager->IsModified<DirtySource::Gpu>(offset, bytes)) {
+					return true;
+				}
+				manager->OpenForWrite(offset, repeat, sequential, opened, queue);
+				return false;
+			}();
+			if (should_flush) {
+				on_flush();
+			}
+		});
+	}
 #if KYTY_BUILD == KYTY_BUILD_DEBUG
 	void ValidateGpuDirtyPages(const RangeSet& dirty, uint64_t vaddr, uint64_t size,
 	                           const char* operation) const noexcept;

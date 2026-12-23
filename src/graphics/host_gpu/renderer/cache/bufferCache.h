@@ -326,6 +326,10 @@ private:
 	[[nodiscard]] bool IsUnpublished(uint64_t vaddr, uint64_t size) const;
 	void               RequestSharedCopy(uint64_t page);
 	void               ReportShared();
+	// KYTY_PAGE_BATCH, bits, 0 (default) off: 1 protects written pages again in merged spans,
+	// 2 opens the pages of a block that are written together with one fault, 4 opens pages ahead of
+	// ascending writes.
+	[[nodiscard]] static uint32_t PageBatchMode();
 	void MigrateHotBuffers();
 	[[nodiscard]] static bool OffThreadReadbacks();
 	bool ReadMemoryOffThread(uint64_t vaddr, uint64_t size, bool is_write, const char* reason,

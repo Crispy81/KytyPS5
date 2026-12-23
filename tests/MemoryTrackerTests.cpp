@@ -1220,6 +1220,73 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size,
 
 } // namespace Libs::LibKernel::Memory
 
+void TestBatchedWriteFaults() {
+  constexpr uint64_t page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  constexpr uint64_t pages = 8;
+  auto *memory = Allocate(pages);
+  const auto base = reinterpret_cast<uint64_t>(memory);
+  {
+    TrackerHarness harness;
+    auto &tracker = harness.tracker;
+    uint64_t uploaded = 0;
+    const auto collect = [&] {
+      uploaded = 0;
+      tracker.ForEachUploadRange(
+          base, pages * page_size, false,
+          [&](uint64_t, uint64_t size) noexcept { uploaded += size / page_size; },
+          []() noexcept {});
+    };
+    const auto writable = [&](uint64_t page) {
+      return IsWritable(memory + page * page_size);
+    };
+    const auto fault = [&](uint64_t page, bool repeat, uint64_t sequential) {
+      Libs::Graphics::OpenedPages opened;
+      bool flushed = false;
+      tracker.InvalidatePage(
+          base + page * page_size, repeat, sequential, opened,
+          [&](uint64_t begin, uint64_t size) {
+            Check(begin <= base + page * page_size &&
+                      begin + size > base + page * page_size,
+                  "the queued span missed the faulting page");
+            Check(!writable(page), "a page opened before it was queued");
+          },
+          [&] { flushed = true; });
+      Check(!flushed, "a page without GPU data asked for a download");
+      return opened;
+    };
+    collect();
+    Check(uploaded == pages, "new pages were not all uploaded");
+
+    // Two pages written together, one that stays clean.
+    fault(1, true, 0);
+    fault(3, true, 0);
+    collect();
+    Check(uploaded == 2 && !writable(1) && !writable(3),
+          "written pages were not collected and closed");
+    Check(fault(1, true, 0).repeated == 1 && writable(1) && writable(3) && !writable(2),
+          "a fault did not open exactly the page written with it before");
+    collect();
+    Check(uploaded == 2, "an opened page was not uploaded");
+    // Its credit is used up: it has to fault again.
+    Check(fault(1, true, 0).repeated == 0 && !writable(3),
+          "a page opened more often than its level allows");
+    collect();
+
+    // Pages holding GPU data stay closed, whatever is written before them.
+    MarkGpuModified(tracker, base + 5 * page_size, page_size);
+    Check(fault(4, false, 3).sequential == 2 && writable(4) && !writable(5) && writable(6) &&
+              writable(7),
+          "a sequential run opened a page with GPU data");
+    Check(tracker.IsRegionGpuModified(base + 5 * page_size, page_size),
+          "a sequential run dropped a page's GPU data");
+    collect();
+    Check(uploaded == 3, "sequentially opened pages were not uploaded");
+    tracker.UnmarkRegionAsGpuModified(base + 5 * page_size, page_size);
+    tracker.MarkRegionAsCpuModified(base, pages * page_size);
+  }
+  Release(memory);
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && std::strcmp(argv[1], "--death") == 0) {
     RunDeathCase(argv[2]);
@@ -1246,6 +1313,7 @@ int main(int argc, char **argv) {
   TestDownloadDoesNotSerializeDisjointRegion();
   TestGpuUnmarkUsesRegionMask();
   TestFullRegionGpuUnmarkBatching();
+  TestBatchedWriteFaults();
   TestFatalPaths();
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
   TestFaultOnProtectedStack();
