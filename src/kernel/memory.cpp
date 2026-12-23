@@ -961,7 +961,9 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size, const char*
 		}
 		auto& buffers = GetGpuResources().GetBufferCache();
 		// A game thread may still be copying these bytes in (KYTY_OFFTHREAD_READBACK).
-		buffers.WaitReadbacksPublished(vaddr, size);
+		// A copy under way (KYTY_OFFTHREAD_COPY) is only waited for if the word cannot be guessed.
+		const bool under_way = buffers.GetSpecGuard() != nullptr && buffers.CopyUnderWay(vaddr, size);
+		if (!under_way) buffers.WaitReadbacksPublished(vaddr, size);
 		if (buffers.NeedsGpuSync(vaddr, size)) {
 			// KYTY_SPEC_SRT: an SRT walker word that held its value may be read now, guarded.
 			const bool walker = std::string_view {reason} == "gpu-thread-backing-read" &&
@@ -979,6 +981,12 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size, const char*
 					}
 				}
 				return true;
+			}
+			if (under_way) {
+				buffers.WaitReadbacksPublished(vaddr, size);
+				if (!buffers.NeedsGpuSync(vaddr, size)) {
+					return TryReadBacking(vaddr, data, size);
+				}
 			}
 			struct DryCheck {
 				Graphics::BufferCache& buffers;

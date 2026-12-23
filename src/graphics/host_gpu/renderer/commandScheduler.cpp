@@ -178,7 +178,7 @@ void CommandScheduler::Finish() {
 	PopPendingOperations();
 }
 
-void CommandScheduler::Wait(uint64_t tick) {
+void CommandScheduler::Wait(uint64_t tick, std::source_location where) {
 	KYTY_HOST_SCOPE("sched.wait");
 	EXIT_IF(tick > CurrentTick());
 	if (tick == CurrentTick()) {
@@ -188,10 +188,10 @@ void CommandScheduler::Wait(uint64_t tick) {
 		// resources are released only at the next GPU operation boundary.
 		const auto submitted_tick = Submit();
 		EXIT_IF(submitted_tick != tick);
-		m_master.Wait(tick);
+		m_master.Wait(tick, where);
 		BeginNext();
 	} else {
-		m_master.Wait(tick);
+		m_master.Wait(tick, where);
 	}
 }
 

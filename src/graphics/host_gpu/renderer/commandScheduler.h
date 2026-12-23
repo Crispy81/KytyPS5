@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
 
+#include <source_location>
 #include <memory>
 #include <string_view>
 #include <tuple>
@@ -54,7 +55,8 @@ public:
 	// Deferred callbacks can observe an externally owned drain, but cannot initiate shutdown:
 	// the priority runner cannot join itself.
 	void                      Shutdown();
-	void                      Wait(uint64_t tick);
+	void                      Wait(uint64_t             tick,
+	                               std::source_location where = std::source_location::current());
 	void                      PopPendingOperations();
 	// A guest draw or dispatch starts: nothing prepared for earlier ones is held any more.
 	void BeginGuestWork() {

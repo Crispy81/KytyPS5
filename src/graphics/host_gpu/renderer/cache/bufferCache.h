@@ -176,6 +176,15 @@ public:
 	}
 	// Waits until off-thread readbacks over the range have written their bytes to guest memory.
 	void WaitReadbacksPublished(uint64_t vaddr, uint64_t size) { WaitInflightPublished(vaddr, size); }
+	// The bytes of the range are on their way to guest memory by KYTY_OFFTHREAD_COPY.
+	[[nodiscard]] bool CopyUnderWay(uint64_t vaddr, uint64_t size) const {
+		return !m_copies.empty() && HasUnpublishedCopy(vaddr, size);
+	}
+	// Waits for the copies holding bytes of the range and opens their pages.
+	void SettleCopies(uint64_t vaddr, uint64_t size);
+	// KYTY_PREDICT_READBACK: copies out the blocks game threads read back every frame, where work
+	// recorded since the last call wrote them. GPU thread, right before a submission.
+	void StartPredictedReadbacks();
 	// Changes whenever a range gains GPU-written bytes, so a range seen clean (no NeedsGpuSync, no
 	// readback in flight) stays clean while it holds: readbacks only start over GPU-written
 	// bytes, and their windows publish only those.
@@ -268,6 +277,56 @@ private:
 	bool ReadMemoryOffThread(uint64_t vaddr, uint64_t size, bool is_write, const char* reason,
 	                         bool& profile_dirty);
 	void WaitInflightPublished(uint64_t vaddr, uint64_t size);
+
+	// KYTY_OFFTHREAD_COPY (speed item 4a): a readback a game thread asked for is a copy the GPU
+	// thread records and submits; the game thread waits for it, not the GPU thread. The priority
+	// thread publishes the bytes. The pages stay GPU-marked until FinishCopy, so nobody sees them
+	// before that. Unlike KYTY_OFFTHREAD_READBACK it needs no mapped VRAM.
+	// KYTY_PREDICT_READBACK (4b): the same copy, started before anyone asks.
+	struct CopyOut {
+		uint64_t                 start = 0;
+		uint64_t                 end   = 0;
+		uint64_t                 size  = 0; // Bytes copied.
+		RangeSet                 bytes;     // Which ones; no longer in m_gpu_modified_ranges.
+		std::atomic<bool>        published {false};
+		std::promise<void>       promise;
+		std::shared_future<void> future;
+		bool                     predicted = false;
+		bool                     asked     = false; // A game thread wanted it before its release.
+	};
+	struct CopyWindow {
+		BufferId id;
+		uint64_t start = 0;
+		uint64_t end   = 0;
+	};
+	// A block read back frame after frame.
+	struct Predicted {
+		uint64_t last_frame  = 0;
+		uint64_t hot_until   = 0; // 0: not predicted.
+		uint64_t cool_until  = 0;
+		uint32_t streak      = 0;
+		uint32_t overwritten = 0;
+	};
+	using CopyList = std::vector<std::shared_ptr<CopyOut>>;
+	[[nodiscard]] static bool CopyReadbacks();
+	[[nodiscard]] bool        PredictReadbacks() const;
+	bool ReadMemoryByCopy(uint64_t vaddr, uint64_t size, bool is_write, const char* reason,
+	                      bool& profile_dirty);
+	// One entry per window with GPU-written bytes, already in m_copies. The caller submits.
+	CopyList StartCopies(const std::vector<CopyWindow>& windows, bool predicted);
+	// Opens a published copy's pages, but for those written again or still owed by another copy.
+	void               FinishCopy(const std::shared_ptr<CopyOut>& copy);
+	void               PollCopies();
+	[[nodiscard]] bool HasUnpublishedCopy(uint64_t vaddr, uint64_t size) const;
+	void WaitCopies(uint64_t vaddr, uint64_t size);
+	void NotePredictable(uint64_t vaddr, uint64_t size);
+	void AgePredictions();
+	void ReportCopies();
+	// All GPU thread only.
+	CopyList                                m_copies;
+	std::unordered_map<uint64_t, Predicted> m_predicted; // By block address.
+	RangeSet                                m_hot_ranges;
+	RangeSet                                m_predict_due;
 
 	// KYTY_OFFTHREAD_READBACK: pages a game thread is reading back. Others wait for it to finish;
 	// the GPU thread waits only until its bytes are published.
