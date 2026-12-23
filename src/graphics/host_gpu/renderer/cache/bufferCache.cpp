@@ -651,6 +651,14 @@ bool CopyRangeEnabled() {
 	return enabled;
 }
 
+bool CopyAliasEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_COPY_ALIAS");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+
 // GPU thread: its own reads of GPU-written memory (KYTY_DIRECT_READ).
 struct DirectReadStats {
 	uint64_t pages = 0, exact = 0, bytes = 0, ns = 0; // Made (or, at level 2, possible).
@@ -669,8 +677,24 @@ struct CopyBufferStats {
 	uint64_t                to_image = 0, on_gpu = 0, gpu_bytes = 0;
 	uint64_t                opened = 0, open_ns = 0, copy_ns = 0, pages = 0, faults = 0;
 	std::array<uint64_t, 4> counts {}, bytes {}; // Up to a page, 64 KiB, 1 MiB, larger.
+	uint64_t                alias = 0, alias_refused = 0;
+	uint64_t                fills = 0, fill_bytes = 0, fill_ns = 0, fill_alias = 0;
+	// Sampled copies are compared around the copy, which warms the caches: timed apart.
+	uint64_t sampled = 0, sampled_ns = 0, sampled_bytes = 0, same_bytes = 0;
 };
 CopyBufferStats g_copy_buffer_stats;
+
+// GPU thread, KYTY_PERF_LOG: the large copies by destination, one report's worth.
+struct CopyTarget {
+	uint64_t src = 0, size = 0, count = 0, bytes = 0, repeats = 0;
+	uint64_t sampled_bytes = 0, same_bytes = 0;
+	bool     buffer = false, image = false; // Held by the caches when sampled.
+};
+std::unordered_map<uint64_t, CopyTarget> g_copy_targets;
+uint64_t                                 g_copy_sample    = 0;
+uint64_t                                 g_copy_different = 0; // Since the start.
+constexpr uint64_t                       CopyTargetSize   = 65536;
+constexpr uint64_t                       CopySampleEvery  = 17; // Not a divisor of copies a frame.
 
 // How many pages to open after this thread's fault: more with every fault that goes on where the
 // pages opened by the last one end, none for a fault elsewhere.
@@ -3095,8 +3119,17 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	(void)m_texture_cache.ClearMeta(vaddr);
 	if (!IsRegionGpuModified(vaddr, size)) {
 		(void)m_scheduler.Context().InvalidateMemory(vaddr, size);
-		auto* destination = reinterpret_cast<uint32_t*>(vaddr);
-		std::fill(destination, destination + size / sizeof(uint32_t), value);
+		auto&      stats = g_copy_buffer_stats;
+		const auto start = std::chrono::steady_clock::now();
+		if (CopyAliasEnabled() && LibKernel::Memory::TryFillBacking(vaddr, value, size)) {
+			stats.fill_alias++;
+		} else {
+			auto* destination = reinterpret_cast<uint32_t*>(vaddr);
+			std::fill(destination, destination + size / sizeof(uint32_t), value);
+		}
+		stats.fills++;
+		stats.fill_bytes += size;
+		stats.fill_ns += NsSince(start);
 		return;
 	}
 
@@ -3137,21 +3170,69 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		                   TRACKER_PAGE_SIZE;
 		const auto start = std::chrono::steady_clock::now();
 		// A page protected again before the copy reaches it still faults.
-		if (pages > 1 && CopyRangeEnabled()) {
-			(void)m_scheduler.Context().InvalidateMemory(dst_vaddr, size);
+		bool alias = false;
+		if (pages > 1 && (CopyRangeEnabled() || CopyAliasEnabled())) {
+			// The alias takes no faults, so it needs what they would do: the destination marked
+			// as written, and the source's pending write-backs landed. Only this thread uploads,
+			// so nothing takes the destination for clean before the copy is in it.
+			if (CopyAliasEnabled()) {
+				(void)m_scheduler.Context().WaitWriteBacks(src_vaddr, size);
+				WaitInflightPublished(src_vaddr, size);
+			}
+			const bool mapped = m_scheduler.Context().InvalidateMemory(dst_vaddr, size);
 			stats.opened++;
+			alias = CopyAliasEnabled() && mapped;
 		}
 		const auto opened = std::chrono::steady_clock::now();
-		stats.copying     = true;
-		std::memcpy(reinterpret_cast<void*>(dst_vaddr), reinterpret_cast<const void*>(src_vaddr),
-		            size);
-		stats.copying      = false;
+		CopyTarget* target = nullptr;
+		bool        sample = false;
+		if (size >= CopyTargetSize && ::Common::HostProfile::Enabled()) {
+			target = &g_copy_targets[dst_vaddr];
+			target->repeats += target->src == src_vaddr && target->size == size ? 1u : 0u;
+			target->src  = src_vaddr;
+			target->size = size;
+			target->count++;
+			target->bytes += size;
+			sample = ++g_copy_sample % CopySampleEvery == 0;
+			if (sample) {
+				const auto same = LibKernel::Memory::EqualBackingBytes(dst_vaddr, src_vaddr, size);
+				target->sampled_bytes += size;
+				target->same_bytes += same;
+				target->buffer = IsRegionRegistered(dst_vaddr, size);
+				target->image  = static_cast<bool>(m_texture_cache.FindImageFromRange(dst_vaddr, size));
+				stats.sampled++;
+				stats.sampled_bytes += size;
+				stats.same_bytes += same;
+			}
+		}
+		const auto copy_start = std::chrono::steady_clock::now();
+		if (alias) {
+			alias = LibKernel::Memory::TryCopyBacking(dst_vaddr, src_vaddr, size);
+			(alias ? stats.alias : stats.alias_refused)++;
+		}
+		if (!alias) {
+			stats.copying = true;
+			std::memcpy(reinterpret_cast<void*>(dst_vaddr),
+			            reinterpret_cast<const void*>(src_vaddr), size);
+			stats.copying = false;
+		}
 		const auto elapsed = [](auto from, auto to) {
 			return static_cast<uint64_t>(
 			    std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count());
 		};
 		stats.open_ns += elapsed(start, opened);
-		stats.copy_ns += elapsed(opened, std::chrono::steady_clock::now());
+		(sample ? stats.sampled_ns : stats.copy_ns) +=
+		    elapsed(copy_start, std::chrono::steady_clock::now());
+		if (sample && alias &&
+		    std::memcmp(reinterpret_cast<const void*>(dst_vaddr),
+		                reinterpret_cast<const void*>(src_vaddr), size) != 0 &&
+		    g_copy_different++ < 32) {
+			// The game may have written either side since; if so the alias shows it too.
+			const auto same = LibKernel::Memory::EqualBackingBytes(dst_vaddr, src_vaddr, size);
+			LOGF("CopyAlias: different after the copy: src=0x%016" PRIx64 " dst=0x%016" PRIx64
+			     " size=0x%" PRIx64 " same through the alias 0x%" PRIx64 "%s\n",
+			     src_vaddr, dst_vaddr, size, same, same == size ? " WRONG VIEW" : "");
+		}
 		stats.pages += pages;
 		const size_t bucket = size <= TRACKER_PAGE_SIZE ? 0u : size <= 65536u ? 1u : size <= 1048576u ? 2u : 3u;
 		stats.counts[bucket]++;
@@ -3588,6 +3669,29 @@ void BufferCache::ReportCopyBuffer(double seconds) {
 	     rate(s.opened), rate(s.open_ns) / 1e6, rate(s.counts[0]), mib(s.bytes[0]), rate(s.counts[1]),
 	     mib(s.bytes[1]), rate(s.counts[2]), mib(s.bytes[2]), rate(s.counts[3]), mib(s.bytes[3]),
 	     rate(s.on_gpu), mib(s.gpu_bytes), rate(s.to_image));
+	const auto percent = [](uint64_t part, uint64_t whole) {
+		return whole == 0 ? 0.0 : 100.0 * static_cast<double>(part) / static_cast<double>(whole);
+	};
+	LOGF("CopyAlias: alias %d, copies through it %.0f/s, refused %.0f/s | sampled %.1f/s %.1f MiB/s taking "
+	     "%.1f ms/s, already the same %.1f%%, different after %" PRIu64 " since the start | fills %.0f/s "
+	     "%.1f MiB/s taking %.1f ms/s, through it %.0f/s\n",
+	     CopyAliasEnabled() ? 1 : 0, rate(s.alias), rate(s.alias_refused), rate(s.sampled),
+	     mib(s.sampled_bytes), rate(s.sampled_ns) / 1e6, percent(s.same_bytes, s.sampled_bytes),
+	     g_copy_different, rate(s.fills), mib(s.fill_bytes), rate(s.fill_ns) / 1e6, rate(s.fill_alias));
+	std::vector<std::pair<uint64_t, CopyTarget>> targets(g_copy_targets.begin(), g_copy_targets.end());
+	g_copy_targets.clear();
+	const auto shown = std::min<size_t>(targets.size(), 8);
+	std::partial_sort(targets.begin(), targets.begin() + static_cast<ptrdiff_t>(shown), targets.end(),
+	                  [](const auto& a, const auto& b) { return a.second.bytes > b.second.bytes; });
+	for (size_t i = 0; i < shown; i++) {
+		const auto& [dst, t] = targets[i];
+		LOGF("CopyTarget: %zu of %zu dst=0x%016" PRIx64 " last src=0x%016" PRIx64 " size=0x%" PRIx64
+		     " %.1f/s %.1f MiB/s, same source again %.0f%%, sampled %.1f MiB already the same %.1f%%, "
+		     "buffer %d image %d\n",
+		     i + 1, targets.size(), dst, t.src, t.size, rate(t.count), mib(t.bytes),
+		     percent(t.repeats, t.count), static_cast<double>(t.sampled_bytes) / 1048576.0,
+		     percent(t.same_bytes, t.sampled_bytes), t.buffer ? 1 : 0, t.image ? 1 : 0);
+	}
 }
 
 void BufferCache::ReportBda() {

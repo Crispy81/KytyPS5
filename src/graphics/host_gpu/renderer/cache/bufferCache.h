@@ -103,6 +103,8 @@ public:
 	void FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds);
 	// KYTY_COPY_RANGE=1: a copy made on the CPU opens its whole destination first, as a fill does,
 	// instead of taking a write fault on each protected page.
+	// KYTY_COPY_ALIAS=1: copies and fills made on the CPU write through the unprotected alias. The
+	// first write to a page after a protection change is slow; the alias has none.
 	void CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
 	                bool src_gds);
 	// Cache-index and exact dirty-range queries require GPU-thread serialization.

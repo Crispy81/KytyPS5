@@ -83,14 +83,14 @@ public:
 	void DeleteInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id);
 	void TriggerInterrupt(int event_id, uint32_t context_id);
 
+	// Waits for the image write-backs over the range's pages; returns whether any overlapped.
+	bool WaitWriteBacks(uint64_t vaddr, uint64_t size);
+
 private:
 	struct InterruptEqRegistration {
 		LibKernel::EventQueue::KernelEqueue eq       = LibKernel::EventQueue::KERNEL_EQUEUE_INVALID;
 		int                                 event_id = 0;
 	};
-
-	// Waits for the image write-backs over the range's pages; returns whether any overlapped.
-	bool WaitWriteBacks(uint64_t vaddr, uint64_t size);
 
 	GraphicContext&           m_graphics;
 	Common::Mutex             m_mutex;

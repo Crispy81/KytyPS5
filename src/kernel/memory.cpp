@@ -851,6 +851,18 @@ bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return g_guest_address_space->TryReadBacking(vaddr, data, size);
 }
 
+bool TryCopyBacking(uint64_t dst, uint64_t src, uint64_t size) {
+	return g_guest_address_space->TryCopyBacking(dst, src, size);
+}
+
+bool TryFillBacking(uint64_t vaddr, uint32_t value, uint64_t size) {
+	return g_guest_address_space->TryFillBacking(vaddr, value, size);
+}
+
+uint64_t EqualBackingBytes(uint64_t first, uint64_t second, uint64_t size) {
+	return g_guest_address_space->EqualBackingBytes(first, second, size);
+}
+
 uint64_t ContiguousBackingAlias(uint64_t vaddr, uint64_t size) {
 	return g_guest_address_space->ContiguousAlias(vaddr, size);
 }

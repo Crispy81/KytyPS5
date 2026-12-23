@@ -138,6 +138,35 @@ public:
 		    [](uint64_t, uint64_t) {});
 	}
 
+	// Walks two backed spans of the same size together, as (destination, source, bytes) in the alias.
+	template <typename Func>
+	void ForEachAliasPair(uint64_t dst, uint64_t src, uint64_t size, Func&& func) const {
+		ForEachRun(
+		    src, size,
+		    [&](uint64_t src_offset, uint64_t src_start, uint64_t src_bytes) {
+			    const auto dst_begin = dst + (src_start - src);
+			    ForEachRun(
+			        dst_begin, src_bytes,
+			        [&](uint64_t dst_offset, uint64_t dst_start, uint64_t bytes) {
+				        func(m_backing_base + dst_offset,
+				             m_backing_base + src_offset + (dst_start - dst_begin), bytes);
+			        },
+			        [](uint64_t, uint64_t) {});
+		    },
+		    [](uint64_t, uint64_t) {});
+	}
+
+	// Callers hold the state lock and checked that the span is backed.
+	void FillBacking(uint64_t vaddr, uint32_t value, uint64_t size) {
+		ForEachRun(
+		    vaddr, size,
+		    [&](uint64_t offset, uint64_t, uint64_t bytes) {
+			    auto* words = reinterpret_cast<uint32_t*>(m_backing_base + offset);
+			    std::fill(words, words + bytes / sizeof(uint32_t), value);
+		    },
+		    [](uint64_t, uint64_t) {});
+	}
+
 	// Needs no lock: page entries are atomic and buckets live as long as the store.
 	[[nodiscard]] bool IsBacked(uint64_t vaddr, uint64_t size) const {
 		if (size == 0 || UINT64_MAX - vaddr < size) {
@@ -569,6 +598,49 @@ public:
 
 	bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 		return m_backing->TryReadBacking(vaddr, data, size);
+	}
+
+	// Copies between two spans that are backed throughout and do not overlap.
+	bool TryCopyBacking(uint64_t dst, uint64_t src, uint64_t size) {
+		std::shared_lock state(g_memory_state_mutex);
+		if (!m_backing->IsBacked(dst, size) || !m_backing->IsBacked(src, size) ||
+		    (dst < src + size && src < dst + size)) {
+			return false;
+		}
+		// Two addresses can share a physical page.
+		m_backing->ForEachAliasPair(dst, src, size,
+		                            [](uint8_t* to, const uint8_t* from, uint64_t bytes) {
+			                            std::memmove(to, from, bytes);
+		                            });
+		return true;
+	}
+
+	bool TryFillBacking(uint64_t vaddr, uint32_t value, uint64_t size) {
+		std::shared_lock state(g_memory_state_mutex);
+		if (((vaddr | size) & 3u) != 0 || !m_backing->IsBacked(vaddr, size)) {
+			return false;
+		}
+		m_backing->FillBacking(vaddr, value, size);
+		return true;
+	}
+
+	// The bytes of the 4 KiB blocks that are the same in both spans; zero when one is not backed.
+	[[nodiscard]] uint64_t EqualBackingBytes(uint64_t first, uint64_t second, uint64_t size) {
+		std::shared_lock state(g_memory_state_mutex);
+		if (!m_backing->IsBacked(first, size) || !m_backing->IsBacked(second, size)) {
+			return 0;
+		}
+		uint64_t equal = 0;
+		m_backing->ForEachAliasPair(
+		    first, second, size, [&](const uint8_t* a, const uint8_t* b, uint64_t bytes) {
+			    for (uint64_t at = 0; at < bytes; at += 4096u) {
+				    const auto part = std::min<uint64_t>(4096u, bytes - at);
+				    if (std::memcmp(a + at, b + at, part) == 0) {
+					    equal += part;
+				    }
+			    }
+		    });
+		return equal;
 	}
 
 	[[nodiscard]] bool IsBacked(uint64_t vaddr, uint64_t size) const {

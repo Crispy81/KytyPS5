@@ -140,6 +140,13 @@ int RemapIntoPrtMemory(uint64_t prt_vaddr, uint64_t old_vaddr, size_t size, int 
 int UnmapAmmMemory(uint64_t vaddr, size_t size);
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
+// KYTY_COPY_ALIAS: a copy or dword fill made through the writable alias, which has no page
+// protection. False, with nothing written, when a span is not backed throughout or the two
+// overlap. The caller marks the destination as written first.
+bool                   TryCopyBacking(uint64_t dst, uint64_t src, uint64_t size);
+bool                   TryFillBacking(uint64_t vaddr, uint32_t value, uint64_t size);
+// How many bytes two backed spans have in common, counted in 4 KiB blocks.
+[[nodiscard]] uint64_t EqualBackingBytes(uint64_t first, uint64_t second, uint64_t size);
 // The host address of the writable alias of a guest span backed by one contiguous run of direct
 // memory, or zero. Stays valid while the span stays mapped.
 [[nodiscard]] uint64_t ContiguousBackingAlias(uint64_t vaddr, uint64_t size);
