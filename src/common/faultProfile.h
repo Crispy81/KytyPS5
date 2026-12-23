@@ -32,6 +32,18 @@ enum Tag : uint32_t {
 };
 inline thread_local uint32_t t_tags = 0;
 
+// The instruction whose fault the calling thread is handling, or zero.
+inline thread_local uint64_t t_instruction = 0;
+struct InstructionScope {
+	explicit InstructionScope(uint64_t instruction) noexcept: before(t_instruction) {
+		t_instruction = instruction;
+	}
+	~InstructionScope() { t_instruction = before; }
+	InstructionScope(const InstructionScope&)            = delete;
+	InstructionScope& operator=(const InstructionScope&) = delete;
+	uint64_t          before;
+};
+
 // Times one handled fault on the calling thread.
 class Scope {
 public:

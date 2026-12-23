@@ -863,6 +863,11 @@ uint64_t EqualBackingBytes(uint64_t first, uint64_t second, uint64_t size) {
 	return g_guest_address_space->EqualBackingBytes(first, second, size);
 }
 
+bool FindBackingDifferences(uint64_t first, uint64_t second, uint64_t size,
+                            std::vector<BackingPart>& parts) {
+	return g_guest_address_space->FindBackingDifferences(first, second, size, parts);
+}
+
 uint64_t ContiguousBackingAlias(uint64_t vaddr, uint64_t size) {
 	return g_guest_address_space->ContiguousAlias(vaddr, size);
 }

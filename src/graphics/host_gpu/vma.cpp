@@ -433,6 +433,40 @@ uint64_t GraphicContext::LargestRequest() {
 	return g_largest_request.load(std::memory_order_relaxed);
 }
 
+GcLevels GraphicContext::GetGcLevels() const {
+	GcLevels levels;
+	if (!CanReportMemoryUsage() || allocator == nullptr) {
+		return levels;
+	}
+	const auto usage = GetDeviceMemoryUsage();
+	levels.budget    = GetTotalMemoryBudget();
+	levels.used      = usage - std::min(usage, GetPooledImageBytes());
+	VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
+	vmaGetHeapBudgets(allocator, budgets);
+	for (uint32_t heap = 0; heap < physical_device_memory_properties.memoryHeapCount; heap++) {
+		if (physical_device_memory_properties.memoryHeaps[heap].flags &
+		    vk::MemoryHeapFlagBits::eDeviceLocal) {
+			const auto& statistics = budgets[heap].statistics;
+			levels.slack += statistics.blockBytes -
+			                std::min(statistics.blockBytes, statistics.allocationBytes);
+		}
+	}
+	// Room for the largest single request seen (TLOU Part II: 0.4-5 GB).
+	constexpr int64_t GiB    = 1024ll * 1024 * 1024;
+	constexpr int64_t MiB    = 1024ll * 1024;
+	const auto        budget = static_cast<int64_t>(std::min<uint64_t>(levels.budget, INT64_MAX));
+	const auto        reserve =
+	    std::max<int64_t>(static_cast<int64_t>(std::min<uint64_t>(LargestRequest(), 4ull << 30u)) * 5 / 4,
+	                      GiB + GiB / 2);
+	const auto critical = std::max<int64_t>(
+	    std::min(budget - 2 * std::min<int64_t>(budget, 8 * GiB) / 10, budget - reserve), 3 * GiB);
+	// New images fill the blocks' free space first; count on half of it.
+	const auto reusable = static_cast<int64_t>(std::min<uint64_t>(levels.slack / 2, 1ull << 30u));
+	levels.critical     = static_cast<uint64_t>(critical);
+	levels.pressure = static_cast<uint64_t>(std::min(critical - GiB + reusable, critical - 256 * MiB));
+	return levels;
+}
+
 bool GraphicContext::FreePooledImages() const {
 	if (!ImagePoolEnabled() && !TargetPoolEnabled()) {
 		return false;

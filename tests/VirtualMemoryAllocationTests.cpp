@@ -3084,7 +3084,7 @@ void TestNonzeroDirectOffsetAliasesSharedBacking() {
 void TestCopyBackingAcrossSplitMappings() {
 	using namespace Libs::LibKernel::Memory;
 	const char*        test = "CopyBackingAcrossSplitMappings";
-	constexpr uint64_t page = SceKernelPageSize;
+	constexpr uint64_t page = 8 * SceKernelPageSize; // Two 64 KiB blocks.
 
 	int64_t phys = 0;
 	CheckOk(test,
@@ -3124,6 +3124,43 @@ void TestCopyBackingAcrossSplitMappings() {
 	      EqualBackingBytes(dst + 5, src + 9, 2 * page + 100) == 2 * page + 100 &&
 	          EqualBackingBytes(dst, src + 9, 3 * page - 9) < 3 * page - 9,
 	      "comparison is wrong");
+	{
+		constexpr uint64_t block = 65536;
+		constexpr uint64_t whole = 3 * page;
+		std::vector<BackingPart> parts;
+		const auto save = to[2 * page + 7];
+		CheckOk(test, KernelMprotect(to, whole, SceKernelProtCpuRw), "open destination");
+		std::memcpy(to, from, whole);
+		Check(test, FindBackingDifferences(dst, src, whole, parts) && parts.empty(),
+		      "equal spans have differences");
+		to[2 * page + 7] ^= 1u;
+		to[whole - 1] ^= 1u;
+		Check(test, FindBackingDifferences(dst, src, whole, parts) && !parts.empty(),
+		      "differences were missed");
+		uint64_t end = 0;
+		for (const auto& [offset, bytes]: parts) {
+			Check(test, offset >= end && bytes != 0 && offset + bytes <= whole, "part is out of order");
+			end = offset + bytes;
+			Check(test, TryCopyBacking(dst + offset, src + offset, bytes), "part copy was refused");
+		}
+		Check(test, std::memcmp(to, from, whole) == 0 && end == whole, "parts miss a difference");
+		// Far apart differences stay separate parts, in blocks of the first address.
+		to[3] ^= 1u;
+		to[whole - 1] ^= 1u;
+		Check(test, FindBackingDifferences(dst, src, whole, parts) && parts.size() == 2 &&
+		                parts[0].first == 0 && parts[0].second <= block,
+		      "far differences were joined");
+		to[3] ^= 1u;
+		to[whole - 1] ^= 1u;
+		Check(test,
+		      FindBackingDifferences(dst + 5, src + 9, 2 * page + 100, parts) && !parts.empty() &&
+		          !FindBackingDifferences(src + 16, src, page, parts) && parts.empty(),
+		      "unaligned or overlapping comparison is wrong");
+		std::memset(to, 0xee, whole);
+		std::memcpy(to + 5, from + 9, 2 * page + 100);
+		Check(test, to[2 * page + 7] == save, "test restored the wrong bytes");
+		CheckOk(test, KernelMprotect(to, whole, SceKernelProtCpuRead), "protect destination again");
+	}
 	Check(test, TryFillBacking(dst + page - 8, 0x11223344u, 16), "fill was refused");
 	const auto* words = reinterpret_cast<const uint32_t*>(dst + page - 8);
 	Check(test,

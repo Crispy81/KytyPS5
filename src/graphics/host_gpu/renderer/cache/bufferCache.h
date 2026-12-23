@@ -105,6 +105,7 @@ public:
 	// instead of taking a write fault on each protected page.
 	// KYTY_COPY_ALIAS=1: copies and fills made on the CPU write through the unprotected alias. The
 	// first write to a page after a protection change is slow; the alias has none.
+	// KYTY_COPY_SKIP=1: large copies compare first and write only what differs.
 	void CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
 	                bool src_gds);
 	// Cache-index and exact dirty-range queries require GPU-thread serialization.
@@ -545,6 +546,8 @@ private:
 		KeepBdaPages(vaddr, size, true);
 	}
 	void ReportReadOrigins();
+	// KYTY_COPY_SKIP: false, with nothing written, when the plain copy has to do it. GPU thread.
+	[[nodiscard]] bool CopyChangedParts(uint64_t dst, uint64_t src, uint64_t size);
 	void ReportBda();
 	static bool                   DirtyOriginEnabled();
 	void                          LogDirtyOrigin(const char* reason, uint64_t vaddr);

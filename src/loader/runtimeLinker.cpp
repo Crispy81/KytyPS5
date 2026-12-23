@@ -726,6 +726,7 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			return true;
 		}
 		Common::FaultProfile::Scope profile(info->access_violation_vaddr, info->exception_address);
+		const Common::FaultProfile::InstructionScope instruction(info->exception_address);
 		using CoreAccess = Common::HostException::AccessViolationType;
 		using GpuAccess  = Libs::Graphics::PageFaultAccess;
 		GpuAccess access;

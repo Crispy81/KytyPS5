@@ -22,7 +22,9 @@
 #include "common/hostException.h"
 
 #include <algorithm>
+#include <compare>
 #include <functional>
+#include <map>
 #include <utility>
 #include <vector>
 #include <xxhash.h>
@@ -659,6 +661,17 @@ bool CopyAliasEnabled() {
 	return enabled;
 }
 
+// KYTY_COPY_SKIP=1: a large copy compares first and writes only the parts that differ. Unreal Engine
+// copies the same tables every frame, and 95% of the bytes were already there (Jedi: Survivor,
+// surv_alias0/1); an untouched page stays clean, so the GPU's copy of it is not uploaded again.
+bool CopySkipEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_COPY_SKIP");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+
 // GPU thread: its own reads of GPU-written memory (KYTY_DIRECT_READ).
 struct DirectReadStats {
 	uint64_t pages = 0, exact = 0, bytes = 0, ns = 0; // Made (or, at level 2, possible).
@@ -681,6 +694,9 @@ struct CopyBufferStats {
 	uint64_t                fills = 0, fill_bytes = 0, fill_ns = 0, fill_alias = 0;
 	// Sampled copies are compared around the copy, which warms the caches: timed apart.
 	uint64_t sampled = 0, sampled_ns = 0, sampled_bytes = 0, same_bytes = 0;
+	// KYTY_COPY_SKIP.
+	uint64_t compared = 0, compared_bytes = 0, compare_ns = 0, unchanged = 0, parts = 0,
+	         part_bytes = 0, over_image = 0, not_backed = 0;
 };
 CopyBufferStats g_copy_buffer_stats;
 
@@ -915,6 +931,67 @@ constexpr uint64_t OriginWorkFill = 1;
 constexpr uint64_t OriginWorkCopy = 2;
 } // namespace
 
+namespace {
+// KYTY_READ_ORIGIN: which instruction on which thread waits for a page.
+struct ReadSite {
+	uint64_t page = 0, instruction = 0, thread = 0;
+	bool     write = false;
+	auto     operator<=>(const ReadSite&) const = default;
+};
+struct ReadSiteCount {
+	uint32_t count = 0;
+	uint64_t ns    = 0;
+};
+std::mutex                        g_read_sites_mutex;
+std::map<ReadSite, ReadSiteCount> g_read_sites;
+
+struct ReadSiteScope {
+	ReadSite                              site;
+	bool                                  on = false;
+	std::chrono::steady_clock::time_point start;
+	ReadSiteScope(uint64_t vaddr, bool write) {
+		if (!ReadOriginEnabled() || GuestGpu::IsGpuThread()) {
+			return;
+		}
+		on    = true;
+		site  = {Common::AlignDown(vaddr, TRACKER_PAGE_SIZE), ::Common::FaultProfile::t_instruction,
+		         static_cast<uint64_t>(::Common::Thread::GetThreadIdUnique()), write};
+		start = std::chrono::steady_clock::now();
+	}
+	~ReadSiteScope() {
+		if (!on) {
+			return;
+		}
+		const auto       ns = NsSince(start);
+		std::scoped_lock lock(g_read_sites_mutex);
+		if (g_read_sites.size() < 20000 || g_read_sites.contains(site)) {
+			auto& entry = g_read_sites[site];
+			entry.count++;
+			entry.ns += ns;
+		}
+	}
+	ReadSiteScope(const ReadSiteScope&)            = delete;
+	ReadSiteScope& operator=(const ReadSiteScope&) = delete;
+};
+
+// The readers of one page, slowest first.
+std::string ReadSitesOf(const std::map<ReadSite, ReadSiteCount>& sites, uint64_t page) {
+	std::vector<std::pair<ReadSite, ReadSiteCount>> found;
+	for (auto it = sites.lower_bound(ReadSite {page}); it != sites.end() && it->first.page == page; ++it) {
+		found.emplace_back(*it);
+	}
+	std::ranges::sort(found, [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
+	std::string text;
+	for (size_t i = 0; i < std::min<size_t>(found.size(), 6); i++) {
+		const auto& [site, entry] = found[i];
+		text += fmt::format(" {}@0x{:x} thread {} x{} {:.1f}ms", site.write ? "write" : "read",
+		                    site.instruction, site.thread, entry.count,
+		                    static_cast<double>(entry.ns) / 1e6);
+	}
+	return text;
+}
+} // namespace
+
 void BufferCache::NoteReadOrigin(const char* reason, uint64_t vaddr, const RangeSet& gpu_bytes) {
 	if (!ReadOriginEnabled()) {
 		return;
@@ -1060,8 +1137,14 @@ void BufferCache::ReportReadOrigins() {
 	});
 	LOGF("ReadOrigin: %.1f waits/s on %zu pages, %.1f/s on a byte the GPU wrote\n",
 	     static_cast<double>(accesses) / seconds, sorted.size(), static_cast<double>(exact) / seconds);
+	std::map<ReadSite, ReadSiteCount> sites;
+	{
+		std::scoped_lock lock(g_read_sites_mutex);
+		sites.swap(g_read_sites);
+	}
 	for (size_t i = 0; i < std::min<size_t>(sorted.size(), 10); i++) {
 		const auto& [page, origin] = sorted[i];
+		LOGF("ReadSite:   0x%012" PRIx64 " by%s\n", page, ReadSitesOf(sites, page).c_str());
 		std::string offsets, writers;
 		for (const auto offset: origin->offsets) {
 			offsets += fmt::format(" {:x}", offset);
@@ -1238,6 +1321,7 @@ void CheckLateWrite(uint64_t vaddr, uint64_t size, uint64_t tick) {
 } // namespace
 
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, const char* reason) {
+	const ReadSiteScope read_site(vaddr, is_write);
 	if (!GuestGpu::IsGpuThread() && !is_write) {
 		NoteLateRead(vaddr, size);
 	}
@@ -3168,6 +3252,14 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		const auto pages = (Common::AlignUp(dst_vaddr + size, TRACKER_PAGE_SIZE) -
 		                    Common::AlignDown(dst_vaddr, TRACKER_PAGE_SIZE)) /
 		                   TRACKER_PAGE_SIZE;
+		if (CopySkipEnabled() && size >= CopyTargetSize && CopyChangedParts(dst_vaddr, src_vaddr, size)) {
+			stats.pages += pages;
+			const size_t bucket = size <= 65536u ? 1u : size <= 1048576u ? 2u : 3u;
+			stats.counts[bucket]++;
+			stats.bytes[bucket] += size;
+			NoteCommandWrite(dst_vaddr, size, nullptr);
+			return;
+		}
 		const auto start = std::chrono::steady_clock::now();
 		// A page protected again before the copy reaches it still faults.
 		bool alias = false;
@@ -3256,6 +3348,81 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	                                    : std::pair {&m_gds_buffer, dst_vaddr};
 	NoteWork(0);
 	dst->CopyFrom(command, *src, src_offset, dst_offset, size);
+}
+
+bool BufferCache::CopyChangedParts(uint64_t dst, uint64_t src, uint64_t size) {
+	auto& stats   = g_copy_buffer_stats;
+	auto& context = m_scheduler.Context();
+	// An image over the destination can hold newer contents than guest memory: bytes that are the
+	// same there still have to replace it.
+	if (!context.IsMapped(dst, size) || m_texture_cache.IsRegionRegistered(dst, size)) {
+		stats.over_image++;
+		return false;
+	}
+	// Bytes still on their way to either side land before the comparison.
+	(void)context.WaitWriteBacks(src, size);
+	WaitInflightPublished(src, size);
+	(void)context.WaitWriteBacks(dst, size);
+	WaitInflightPublished(dst, size);
+	static std::vector<LibKernel::Memory::BackingPart> parts; // GPU thread only.
+	const auto start = std::chrono::steady_clock::now();
+	const bool found = LibKernel::Memory::FindBackingDifferences(dst, src, size, parts);
+	stats.compare_ns += NsSince(start);
+	if (!found) {
+		stats.not_backed++;
+		return false;
+	}
+	stats.compared++;
+	stats.compared_bytes += size;
+	stats.unchanged += parts.empty() ? 1u : 0u;
+	uint64_t changed = 0;
+	for (const auto& [offset, bytes]: parts) {
+		const auto open = std::chrono::steady_clock::now();
+		(void)context.InvalidateMemory(dst + offset, bytes);
+		stats.opened++;
+		stats.open_ns += NsSince(open);
+		const auto copy = std::chrono::steady_clock::now();
+		if (CopyAliasEnabled() && LibKernel::Memory::TryCopyBacking(dst + offset, src + offset, bytes)) {
+			stats.alias++;
+		} else {
+			stats.copying = true;
+			std::memcpy(reinterpret_cast<void*>(dst + offset),
+			            reinterpret_cast<const void*>(src + offset), bytes);
+			stats.copying = false;
+		}
+		stats.copy_ns += NsSince(copy);
+		changed += bytes;
+	}
+	stats.parts += parts.size();
+	stats.part_bytes += changed;
+	if (!::Common::HostProfile::Enabled()) {
+		return true;
+	}
+	auto& target = g_copy_targets[dst];
+	target.repeats += target.src == src && target.size == size ? 1u : 0u;
+	target.src  = src;
+	target.size = size;
+	target.count++;
+	target.bytes += size;
+	target.sampled_bytes += size;
+	target.same_bytes += size - changed;
+	target.buffer = IsRegionRegistered(dst, size);
+	if (++g_copy_sample % CopySampleEvery == 0) {
+		const auto check = std::chrono::steady_clock::now();
+		stats.sampled++;
+		stats.sampled_bytes += size;
+		stats.same_bytes += size - changed;
+		if (std::memcmp(reinterpret_cast<const void*>(dst), reinterpret_cast<const void*>(src), size) != 0 &&
+		    g_copy_different++ < 32) {
+			// The game may have written either side since; if so the alias shows it too.
+			const auto same = LibKernel::Memory::EqualBackingBytes(dst, src, size);
+			LOGF("CopySkip: different after the copy: src=0x%016" PRIx64 " dst=0x%016" PRIx64
+			     " size=0x%" PRIx64 " parts %zu, same through the alias 0x%" PRIx64 "%s\n",
+			     src, dst, size, parts.size(), same, same == size ? " WRONG VIEW" : "");
+		}
+		stats.sampled_ns += NsSince(check);
+	}
+	return true;
 }
 
 bool BufferCache::IsRegionRegistered(uint64_t vaddr, uint64_t size) {
@@ -3418,7 +3585,12 @@ void BufferCache::RunGarbageCollector() {
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
 	}
-	if (Config::LiveBudgetEnabled() && m_graphics.CanReportMemoryUsage()) {
+	if (Config::LateGcEnabled() && m_graphics.CanReportMemoryUsage()) {
+		const auto levels    = m_graphics.GetGcLevels();
+		m_total_used_memory  = levels.used;
+		m_trigger_gc_memory  = levels.pressure;
+		m_critical_gc_memory = levels.critical;
+	} else if (Config::LiveBudgetEnabled() && m_graphics.CanReportMemoryUsage()) {
 		// Same levels as the image collector (KYTY_LIVE_BUDGET): the current budget, less room for
 		// the largest single allocation seen.
 		constexpr int64_t GiB    = 1024ll * 1024 * 1024;
@@ -3678,6 +3850,22 @@ void BufferCache::ReportCopyBuffer(double seconds) {
 	     CopyAliasEnabled() ? 1 : 0, rate(s.alias), rate(s.alias_refused), rate(s.sampled),
 	     mib(s.sampled_bytes), rate(s.sampled_ns) / 1e6, percent(s.same_bytes, s.sampled_bytes),
 	     g_copy_different, rate(s.fills), mib(s.fill_bytes), rate(s.fill_ns) / 1e6, rate(s.fill_alias));
+	LOGF("CopySkip: skip %d, compared %.0f/s %.1f MiB/s taking %.1f ms/s, unchanged %.0f/s | written "
+	     "%.0f parts/s %.1f MiB/s (%.1f%% of the bytes) | left to the plain copy: image or unmapped "
+	     "%.0f/s, not backed %.0f/s\n",
+	     CopySkipEnabled() ? 1 : 0, rate(s.compared), mib(s.compared_bytes), rate(s.compare_ns) / 1e6,
+	     rate(s.unchanged), rate(s.parts), mib(s.part_bytes), percent(s.part_bytes, s.compared_bytes),
+	     rate(s.over_image), rate(s.not_backed));
+	{
+		using ::Common::DebugCounters::Counter;
+		static uint64_t buffers = 0, textures = 0;
+		const auto      now_buffers  = ::Common::DebugCounters::Get(Counter::BufferUploadBytes);
+		const auto      now_textures = ::Common::DebugCounters::Get(Counter::TextureUploadBytes);
+		LOGF("Uploads: buffers %.1f MiB/s, textures %.1f MiB/s\n", mib(now_buffers - buffers),
+		     mib(now_textures - textures));
+		buffers  = now_buffers;
+		textures = now_textures;
+	}
 	std::vector<std::pair<uint64_t, CopyTarget>> targets(g_copy_targets.begin(), g_copy_targets.end());
 	g_copy_targets.clear();
 	const auto shown = std::min<size_t>(targets.size(), 8);

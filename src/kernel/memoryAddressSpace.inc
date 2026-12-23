@@ -643,6 +643,53 @@ public:
 		return equal;
 	}
 
+	bool FindBackingDifferences(uint64_t first, uint64_t second, uint64_t size,
+	                            std::vector<BackingPart>& parts) {
+		constexpr uint64_t Block = 65536;
+		parts.clear();
+		std::shared_lock state(g_memory_state_mutex);
+		if (!m_backing->IsBacked(first, size) || !m_backing->IsBacked(second, size) ||
+		    (first < second + size && second < first + size)) {
+			return false;
+		}
+		// Whole 4 KiB at a time without a branch per word, so the compiler can use vectors.
+		const auto same = [](const uint8_t* a, const uint8_t* b, uint64_t bytes) {
+			for (; bytes >= 4096u; bytes -= 4096u, a += 4096u, b += 4096u) {
+				uint64_t difference = 0;
+				for (uint64_t i = 0; i < 4096u; i += sizeof(uint64_t)) {
+					uint64_t x = 0, y = 0;
+					std::memcpy(&x, a + i, sizeof(x));
+					std::memcpy(&y, b + i, sizeof(y));
+					difference |= x ^ y;
+				}
+				if (difference != 0) {
+					return false;
+				}
+			}
+			return bytes == 0 || std::memcmp(a, b, bytes) == 0;
+		};
+		uint64_t offset = 0; // The pairs come in order and leave no gaps.
+		m_backing->ForEachAliasPair(
+		    first, second, size, [&](const uint8_t* a, const uint8_t* b, uint64_t bytes) {
+			    while (bytes != 0) {
+				    const auto part = std::min(Block - ((first + offset) & (Block - 1u)), bytes);
+				    if (!same(a, b, part)) {
+					    if (!parts.empty() &&
+					        offset - (parts.back().first + parts.back().second) <= Block) {
+						    parts.back().second = offset + part - parts.back().first;
+					    } else {
+						    parts.emplace_back(offset, part);
+					    }
+				    }
+				    a += part;
+				    b += part;
+				    offset += part;
+				    bytes -= part;
+			    }
+		    });
+		return true;
+	}
+
 	[[nodiscard]] bool IsBacked(uint64_t vaddr, uint64_t size) const {
 		return m_backing->IsBacked(vaddr, size);
 	}

@@ -21,6 +21,16 @@ struct VulkanImage;
 
 inline constexpr uint32_t VULKAN_TARGET_API_VERSION = VK_API_VERSION_1_3;
 
+// KYTY_LATE_GC: device memory in use and the levels the caches start to free at (pressure) and free
+// hard at (critical), from the driver's current budget.
+struct GcLevels {
+	uint64_t budget   = 0;
+	uint64_t used     = 0; // Without pooled images.
+	uint64_t slack    = 0; // Free space inside the allocator's blocks, part of used.
+	uint64_t pressure = 0;
+	uint64_t critical = 0;
+};
+
 struct GraphicContext {
 	vk::Instance                       instance                              = nullptr;
 	vk::DebugUtilsMessengerEXT         debug_messenger                       = nullptr;
@@ -139,6 +149,7 @@ struct GraphicContext {
 	// keeping room for the largest single allocation seen (TLOU Part II: 0.4-5 GB requests).
 	static void            NoteLargeRequest(uint64_t bytes);
 	[[nodiscard]] static uint64_t LargestRequest();
+	[[nodiscard]] GcLevels GetGcLevels() const;
 	void                   DeleteImage(VulkanImage& image);
 
 	uint32_t screen_width  = 0;

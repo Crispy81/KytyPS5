@@ -42,6 +42,7 @@ void TextureCacheTraceNoteWritten(Common::SlotId id);
 
 
 struct GraphicContext;
+struct GcLevels;
 class Buffer;
 class BufferCache;
 class CommandBuffer;
@@ -144,6 +145,8 @@ public:
 	void RunGarbageCollector();
 
 private:
+	void               CollectLate(uint64_t tick, const GcLevels& levels);
+	[[nodiscard]] bool IsSuperseded(const Image& owner);
 	struct MetaDataInfo {
 		// PS5 DB_DEPTH_VIEW encodes 13-bit base and last array-slice indices.
 		std::bitset<8192> clear_mask;
@@ -278,7 +281,7 @@ private:
 	void                      RegisterImage(ImageId id);
 	void                      UnregisterImage(ImageId id);
 	void                      DeleteImage(ImageId id);
-	void                      EraseReplacedImage(ImageId id);
+	void                      EraseReplacedImage(ImageId id, uint64_t bytes);
 	void                      FreeImage(ImageId id, const char* why = "other");
 	void                      TouchImage(Image& image);
 	void                      TrackImage(ImageId id);
@@ -383,6 +386,7 @@ private:
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;
 	uint64_t m_critical_gc_memory      = 3ull * 1024 * 1024 * 1024;
 	uint64_t m_gc_tick                 = 0;
+	uint64_t m_pending_free_bytes      = 0; // Deleted images the GPU may still use.
 	uint64_t m_superseded_frees        = 0;
 	bool     m_readback_linear_images  = false;
 	bool     m_track_layer_writes      = false;

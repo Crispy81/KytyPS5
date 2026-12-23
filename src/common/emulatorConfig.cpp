@@ -482,6 +482,16 @@ bool LiveBudgetEnabled() {
 	return on;
 }
 
+bool LateGcEnabled() {
+	// KYTY_LATE_GC=1: the caches free nothing until device memory is nearly full, and then only as
+	// much as is needed (off by default).
+	static const bool on = [] {
+		const char* text = std::getenv("KYTY_LATE_GC");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return on;
+}
+
 uint32_t ImageGcIdleTicks() {
 	// KYTY_IMAGE_GC_IDLE=N sets it for any title (0 = default ages).
 	static const uint32_t value = [] {

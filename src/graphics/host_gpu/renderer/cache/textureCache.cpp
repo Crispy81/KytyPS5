@@ -899,20 +899,23 @@ void TextureCache::DeleteImage(ImageId id) {
 	}
 	UnregisterImage(id);
 	if (m_scheduler.Active()) {
-		m_scheduler.DeferOperation([this, id] { EraseReplacedImage(id); });
+		const auto bytes = image.AccountedSize();
+		m_pending_free_bytes += bytes;
+		m_scheduler.DeferOperation([this, id, bytes] { EraseReplacedImage(id, bytes); });
 	} else {
 		m_slot_images.erase(id);
 	}
 }
 
-void TextureCache::EraseReplacedImage(ImageId id) {
+void TextureCache::EraseReplacedImage(ImageId id, uint64_t bytes) {
 	// Preparing a draw can submit the scheduler after the draw chose to keep this image.
 	auto& keep = m_slot_images[id].binding.keep_replaced;
 	if (keep != 0) {
 		keep--;
-		m_scheduler.DeferOperation([this, id] { EraseReplacedImage(id); });
+		m_scheduler.DeferOperation([this, id, bytes] { EraseReplacedImage(id, bytes); });
 		return;
 	}
+	m_pending_free_bytes -= bytes;
 	m_slot_images.erase(id);
 }
 
@@ -3828,6 +3831,139 @@ bool TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	return written_back;
 }
 
+// True when images accessed after owner and written by the GPU cover owner's guest range: the game
+// carved the same memory into new targets, so owner's contents are stale.
+bool TextureCache::IsSuperseded(const Image& owner) {
+	const auto begin = owner.info.data.address;
+	const auto end   = owner.info.data.End();
+	std::vector<std::pair<uint64_t, uint64_t>> covers;
+	ForEachImageInRegion(begin, owner.info.data.size, [&](ImageId, Image& other) {
+		if (&other == &owner || !other.registered || !other.IsGpuModified() ||
+		    other.tick_accessed_last <= owner.tick_accessed_last) {
+			return;
+		}
+		covers.emplace_back(std::max(begin, other.info.data.address),
+		                    std::min(end, other.info.data.End()));
+	});
+	std::ranges::sort(covers);
+	uint64_t reached = begin;
+	for (const auto& [from, to]: covers) {
+		if (from > reached) return false;
+		reached = std::max(reached, to);
+	}
+	return reached >= end;
+}
+
+// KYTY_LATE_GC: free nothing while there is room, then the least recently used images until enough
+// memory is on its way back. The driver's figure only drops once the GPU is done with an image, so
+// images already freed or being written back count as gone.
+void TextureCache::CollectLate(uint64_t tick, const GcLevels& levels) {
+	struct Stats {
+		std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+		uint64_t frames = 0, pressured = 0, critical = 0, short_of = 0, freed = 0, freed_bytes = 0,
+		         written_back = 0, superseded = 0, peak = 0;
+	};
+	static Stats stats; // Under m_lock.
+	const auto   underway = m_pending_free_bytes + m_eviction_bytes;
+	const auto   used     = levels.used - std::min(levels.used, underway);
+	const bool   critical = used >= levels.critical;
+	stats.frames++;
+	stats.peak = std::max(stats.peak, levels.used);
+	if (used >= levels.pressure) {
+		stats.pressured++;
+		stats.critical += critical ? 1u : 0u;
+		// A little below the level, so that not every frame collects.
+		constexpr uint64_t Margin = uint64_t {128} << 20u;
+		const uint64_t     wanted = used - (levels.pressure - Margin);
+		// Images in use keep out of reach: recreating one every frame costs more than it frees.
+		uint64_t idle = critical ? 8 : 16;
+		if (Config::ImageGcIdleTicks() != 0u) {
+			idle = std::min<uint64_t>(idle, Config::ImageGcIdleTicks());
+		}
+		uint64_t gained = 0;
+		// Each image can cost a write-back, so one frame does not take them all.
+		size_t               deletions = critical ? 256 : 64;
+		std::vector<ImageId> candidates;
+		m_lru_cache.ForEachItemBelow(tick - std::min<uint64_t>(2, tick),
+		                             [&](ImageId id) { candidates.push_back(id); });
+		for (const auto id: candidates) {
+			if (deletions == 0 || gained >= wanted) {
+				break;
+			}
+			auto* owner = m_slot_images.try_get(id);
+			if (owner == nullptr || !owner->registered || owner->depth_id || m_evictions.contains(id)) {
+				continue;
+			}
+			if (owner->heap_refs.load(std::memory_order_relaxed) != 0u) {
+				// Resident heaps sample it without touching it.
+				TouchImage(*owner);
+				continue;
+			}
+			const auto  bytes = owner->AccountedSize();
+			const char* why   = "gc-pressure";
+			if (Config::ImageGcIdleTicks() != 0u && IsSuperseded(*owner)) {
+				// Its guest memory now belongs to the newer images: nothing to write back.
+				why = "gc-superseded";
+				++m_superseded_frees;
+				stats.superseded++;
+			} else if (tick - owner->tick_accessed_last < idle) {
+				continue;
+			} else if (owner->SafeToDownload()) {
+				if (owner->info.HasStencil()) {
+					continue;
+				}
+				if (SafeEvictionsEnabled()) {
+					constexpr uint64_t MaxEvictionBytes = uint64_t {512} << 20u;
+					if (m_eviction_bytes != 0 &&
+					    m_eviction_bytes + owner->info.data.size > MaxEvictionBytes) {
+						continue;
+					}
+					auto eviction           = std::make_shared<Eviction>();
+					eviction->range         = owner->info.data;
+					eviction->tick_accessed = owner->tick_accessed_last;
+					if (DownloadImageMemory(id, eviction)) {
+						// FinishEvictions frees it when the copy is there.
+						m_eviction_bytes += eviction->range.size;
+						m_evictions.emplace(id, std::move(eviction));
+						--deletions;
+						gained += bytes;
+						stats.written_back++;
+						continue;
+					}
+					if (Config::ImageGcIdleTicks() == 0u) {
+						continue; // Only titles with an idle limit give up contents.
+					}
+				} else if (!DownloadImageMemory(id)) {
+					continue;
+				}
+			}
+			--deletions;
+			gained += bytes;
+			stats.freed++;
+			stats.freed_bytes += bytes;
+			FreeImage(id, why);
+			Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
+		}
+		stats.short_of += gained < wanted ? 1u : 0u;
+	}
+	const auto now     = std::chrono::steady_clock::now();
+	const auto seconds = std::chrono::duration<double>(now - stats.last).count();
+	if (seconds < 5.0 || !ImageChurn::Enabled()) {
+		return;
+	}
+	LOGF("LateGc: budget %" PRIu64 " MiB, used %" PRIu64 " (peak %" PRIu64 ", block space %" PRIu64
+	     "), frees from %" PRIu64 ", hard from %" PRIu64 ", on its way %" PRIu64 " MiB | frames %" PRIu64
+	     ": pressure %" PRIu64 ", hard %" PRIu64 ", not enough %" PRIu64
+	     " | freed %.1f/s %.1f MiB/s (superseded %.1f/s), written back first %.1f/s\n",
+	     levels.budget >> 20u, levels.used >> 20u, stats.peak >> 20u, levels.slack >> 20u,
+	     levels.pressure >> 20u, levels.critical >> 20u, underway >> 20u, stats.frames, stats.pressured,
+	     stats.critical, stats.short_of, static_cast<double>(stats.freed) / seconds,
+	     static_cast<double>(stats.freed_bytes) / 1048576.0 / seconds,
+	     static_cast<double>(stats.superseded) / seconds,
+	     static_cast<double>(stats.written_back) / seconds);
+	stats = Stats {};
+}
+
 void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;
@@ -3842,7 +3978,14 @@ void TextureCache::RunGarbageCollector() {
 		TextureTrace::g_frames.store(pending, std::memory_order_relaxed);
 		LOGF("TextureTrace ===== start of frame %" PRIu64 " =====\n", tick + 1);
 	}
-	if (Config::LiveBudgetEnabled() && m_graphics.CanReportMemoryUsage()) {
+	const bool late = Config::LateGcEnabled() && m_graphics.CanReportMemoryUsage();
+	GcLevels   levels;
+	if (late) {
+		levels               = m_graphics.GetGcLevels();
+		m_trigger_gc_memory  = levels.pressure;
+		m_pressure_gc_memory = levels.pressure;
+		m_critical_gc_memory = levels.critical;
+	} else if (Config::LiveBudgetEnabled() && m_graphics.CanReportMemoryUsage()) {
 		// The driver budget shrinks when other programs take video memory, and single requests can
 		// be gigabytes (TLOU Part II): collect hard early enough to leave room for the largest one.
 		constexpr int64_t GiB    = 1024ll * 1024 * 1024;
@@ -3969,6 +4112,10 @@ void TextureCache::RunGarbageCollector() {
 		}
 		m_graphics.LogMemoryBudget();
 	}
+	if (late) {
+		CollectLate(tick, levels);
+		return;
+	}
 	if (m_total_used_memory < m_trigger_gc_memory) {
 		return;
 	}
@@ -3996,28 +4143,6 @@ void TextureCache::RunGarbageCollector() {
 			deletions = std::max<size_t>(deletions, 256);
 		}
 		age = std::min(age, tick);
-		// True when images accessed after owner and written by the GPU cover owner's guest range:
-		// the game carved the same memory into new targets, so owner's contents are stale.
-		const auto superseded = [&](const Image& owner) {
-			const auto begin = owner.info.data.address;
-			const auto end   = owner.info.data.End();
-			std::vector<std::pair<uint64_t, uint64_t>> covers;
-			ForEachImageInRegion(begin, owner.info.data.size, [&](ImageId, Image& other) {
-				if (&other == &owner || !other.registered || !other.IsGpuModified() ||
-				    other.tick_accessed_last <= owner.tick_accessed_last) {
-					return;
-				}
-				covers.emplace_back(std::max(begin, other.info.data.address),
-				                    std::min(end, other.info.data.End()));
-			});
-			std::ranges::sort(covers);
-			uint64_t reached = begin;
-			for (const auto& [from, to]: covers) {
-				if (from > reached) return false;
-				reached = std::max(reached, to);
-			}
-			return reached >= end;
-		};
 		std::vector<ImageId> candidates;
 		// Deleting depth recursively deletes its stencil association, so finish LRU traversal
 		// first.
@@ -4036,7 +4161,7 @@ void TextureCache::RunGarbageCollector() {
 				continue;
 			}
 			if (supersede) {
-				if (superseded(*owner)) {
+				if (IsSuperseded(*owner)) {
 					// Its guest memory now belongs to the newer images: nothing to write back.
 					--deletions;
 					FreeImage(id, "gc-superseded");

@@ -7,6 +7,8 @@
 
 #include <array>
 #include <span>
+#include <utility>
+#include <vector>
 
 namespace Libs::Graphics {
 class RenderContext;
@@ -147,6 +149,12 @@ bool                   TryCopyBacking(uint64_t dst, uint64_t src, uint64_t size)
 bool                   TryFillBacking(uint64_t vaddr, uint32_t value, uint64_t size);
 // How many bytes two backed spans have in common, counted in 4 KiB blocks.
 [[nodiscard]] uint64_t EqualBackingBytes(uint64_t first, uint64_t second, uint64_t size);
+// KYTY_COPY_SKIP: the parts of two backed spans that differ, as (offset, bytes), in 64 KiB blocks of
+// first's addresses; parts at most one block apart are joined. False, with no parts, when a span is
+// not backed throughout or the two overlap.
+using BackingPart = std::pair<uint64_t, uint64_t>;
+[[nodiscard]] bool     FindBackingDifferences(uint64_t first, uint64_t second, uint64_t size,
+                                              std::vector<BackingPart>& parts);
 // The host address of the writable alias of a guest span backed by one contiguous run of direct
 // memory, or zero. Stays valid while the span stays mapped.
 [[nodiscard]] uint64_t ContiguousBackingAlias(uint64_t vaddr, uint64_t size);
