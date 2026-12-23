@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "graphics/host_gpu/writeTimes.h"
 
 #include <string_view>
 #include <algorithm>
@@ -492,6 +493,28 @@ private:
 	void NoteGraphicsWait(const char* reason, uint64_t vaddr, const RangeSet& gpu_bytes);
 	void ReportGraphicsWaits(double seconds);
 	void ReportCopyBuffer(double seconds);
+	// KYTY_DIRECT_READ. GPU thread only.
+	WriteTimes m_write_times;
+	size_t     m_write_times_limit = 16384; // Merged past this many.
+	struct DirectSample {
+		uint64_t             vaddr = 0;
+		uint64_t             tick  = 0;
+		std::vector<uint8_t> bytes;
+	};
+	// Brings the GPU-written bytes of the pages under the range to guest memory from the buffer's
+	// mapping and opens the pages. While other bytes of the pages are still being written, only the
+	// range's own bytes, and the pages stay closed (not for a fault, which needs the page open).
+	// False: the copy has to be made. At level 2 it only takes `samples`, for CheckDirectRead.
+	[[nodiscard]] bool TryDirectRead(Buffer& buffer, uint64_t vaddr, uint64_t size, bool fault,
+	                                 std::vector<DirectSample>& samples);
+	void CheckDirectRead(const std::vector<DirectSample>& samples, const char* reason);
+	void ReportDirectRead(double seconds);
+	// A GPU write to a guest buffer that ObtainBuffer does not see.
+	void NoteUnboundWrite(uint64_t vaddr, uint64_t size) {
+		if (DirectReadLevel() != 0) {
+			m_write_times.Bind(vaddr, size);
+		}
+	}
 	void ReportReadOrigins();
 	void ReportBda();
 	static bool                   DirtyOriginEnabled();

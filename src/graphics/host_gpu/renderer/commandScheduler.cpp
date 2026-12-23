@@ -905,7 +905,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		                                  m_gpu_time_pool,
 		                                  (m_gpu_time_slot % GpuTimeSlots) * 2u + 1u);
 	}
-	if (BarReadbackEnabled() || ZeroCopyRequested()) {
+	if (MappedGuestBuffers() || ZeroCopyRequested()) {
 		// Device writes reach mapped VRAM and imported guest memory only through a host-domain
 		// dependency.
 		const vk::MemoryBarrier host_barrier {.srcAccessMask = vk::AccessFlagBits::eMemoryWrite,

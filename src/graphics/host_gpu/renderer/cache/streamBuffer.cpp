@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "kernel/memory.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <atomic>
 #include <cstdlib>
@@ -71,6 +72,18 @@ bool BarReadbackEnabled() {
 		return text != nullptr && *text != '\0' && *text != '0';
 	}();
 	return enabled;
+}
+
+int DirectReadLevel() {
+	static const int level = [] {
+		const char* text = std::getenv("KYTY_DIRECT_READ");
+		return text == nullptr || ZeroCopyRequested() ? 0 : std::clamp(std::atoi(text), 0, 2);
+	}();
+	return level;
+}
+
+bool MappedGuestBuffers() {
+	return BarReadbackEnabled() || DirectReadLevel() != 0;
 }
 
 bool HotSysmemEnabled() {
@@ -442,7 +455,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		     m_host_cached ? "in cached system memory" : "could not use system memory");
 	}
 	if (result != vk::Result::eSuccess && usage == MemoryUsage::DeviceLocal && cpu_address != 0 &&
-	    BarReadbackEnabled()) {
+	    MappedGuestBuffers()) {
 		// Guest buffers try mappable VRAM first and fall back to plain VRAM.
 		auto mapped_info = allocation_info;
 		mapped_info.flags |=

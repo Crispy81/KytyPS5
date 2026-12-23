@@ -3131,6 +3131,7 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 	if (raw && Config::StencilRawReadsEnabled()) {
 		std::scoped_lock lock {m_texture_cache.m_lock};
 		if (m_texture_cache.SyncStencilToBuffer(buffer, vaddr, size)) {
+			NoteUnboundWrite(vaddr, size);
 			return true;
 		}
 	}
@@ -3212,6 +3213,7 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 		}
 	}
 	m_texture_cache.DownloadImage(image, buffer, buf_offset, copy_size, levels);
+	NoteUnboundWrite(image.info.data.address, copy_size);
 	image.raw_sync_serial = image.gpu_write_serial;
 	return true;
 }

@@ -2,7 +2,10 @@
 #include "common/virtualMemory.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
+#include "graphics/host_gpu/writeTimes.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -42,6 +45,7 @@ using Libs::Graphics::GuestRange;
 using Libs::Graphics::MemoryTracker;
 using Libs::Graphics::PageManager;
 using Libs::Graphics::RangeSet;
+using Libs::Graphics::WriteTimes;
 using Libs::Graphics::TRACKER_ADDRESS_SIZE;
 
 void Check(bool value, const char *text) {
@@ -273,6 +277,52 @@ void MarkGpuModified(MemoryTracker &tracker, uint64_t address, uint64_t size) {
   tracker.ForEachUploadRange(
       address, size, true, [](uint64_t, uint64_t) noexcept {},
       []() noexcept {});
+}
+
+void TestWriteTimes() {
+  WriteTimes times;
+  // Random writes against a byte-per-address model.
+  std::array<uint64_t, 96> model{};
+  uint32_t seed = 12345;
+  const auto next = [&seed](uint32_t limit) {
+    seed = seed * 1664525u + 1013904223u;
+    return (seed >> 8u) % limit;
+  };
+  for (uint64_t tick = 1; tick <= 3000; ++tick) {
+    for (uint32_t i = next(3); i != 0; --i) {
+      const uint64_t begin = next(90);
+      const uint64_t size = 1 + next(6);
+      times.Bind(begin, size);
+      Check(times.Newest(begin, 1) == WriteTimes::Pending,
+            "a bound write has no tick yet");
+      std::fill_n(model.data() + begin, size, tick);
+    }
+    times.Record(tick);
+    if (next(16) == 0) {
+      // Merged neighbours may report a later finished tick, never an earlier one.
+      const uint64_t finished = tick - std::min<uint64_t>(tick, next(8));
+      times.Merge(finished);
+      for (auto &value : model) {
+        if (value != 0 && value <= finished) {
+          value = 1;
+        }
+      }
+    }
+    const uint64_t begin = next(90);
+    const uint64_t size = 1 + next(6);
+    uint64_t expected = 0;
+    bool known = true;
+    for (uint64_t i = begin; i < begin + size; ++i) {
+      known = known && model[i] != 0;
+      expected = std::max(expected, model[i]);
+    }
+    const uint64_t found = times.Newest(begin, size);
+    Check(known ? found >= expected && found != WriteTimes::Pending
+                : found == WriteTimes::Unknown,
+          "write time lookup matches the model");
+    Check(!known || expected == 1 || found == expected,
+          "an unfinished write keeps its own tick");
+  }
 }
 
 void TestRangeSet() {
@@ -1297,6 +1347,7 @@ int main(int argc, char **argv) {
   }
   TestGuestRange();
   TestRangeSet();
+  TestWriteTimes();
   TestQueriesDoNotRequireMappedOwnership();
   TestConcurrentRegionPublication();
   TestCpuDirtyUpload();

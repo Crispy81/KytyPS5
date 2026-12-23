@@ -640,6 +640,18 @@ bool CopyRangeEnabled() {
 	return enabled;
 }
 
+// GPU thread: its own reads of GPU-written memory (KYTY_DIRECT_READ).
+struct DirectReadStats {
+	uint64_t pages = 0, exact = 0, bytes = 0, ns = 0; // Made (or, at level 2, possible).
+	uint64_t waited = 0, wait_ns = 0;                 // The writer was submitted but not done.
+	uint64_t unmapped = 0, large = 0, pending = 0, recording = 0, joined = 0, unknown = 0;
+	uint64_t checked = 0, checked_bytes = 0;
+	uint64_t different = 0; // Since the start.
+};
+DirectReadStats g_direct_read_stats;
+
+uint64_t NsSince(std::chrono::steady_clock::time_point start);
+
 // GPU thread: the guest's own memory copies (CopyBuffer).
 struct CopyBufferStats {
 	bool                    copying = false; // Inside a copy made on the CPU.
@@ -1285,8 +1297,9 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, const
 		return;
 	}
 	const char* tagged_reason = t_readback_reason;
+	const bool  own_read      = GuestGpu::IsGpuThread() && !is_write;
 	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write, &profile_dirty, reason,
-	                                                tagged_reason] {
+	                                                tagged_reason, own_read] {
 		struct Tag {
 			const char* previous;
 			~Tag() { t_readback_reason = previous; }
@@ -1316,6 +1329,11 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, const
 				m_readback_buffers.push_back(buffer_id);
 			}
 			LogDirtyOrigin(reason, vaddr);
+			std::vector<DirectSample> samples;
+			if (own_read && DirectReadLevel() != 0 &&
+			    TryDirectRead(buffer, vaddr, size, std::string_view {reason} == "fault", samples)) {
+				return;
+			}
 			// Mapped VRAM reads cost per byte, so they take only the pages asked for.
 			const bool mapped = BarReadbackEnabled() && !buffer.Mapped().empty() &&
 			                    buffer.IsCoherent();
@@ -1331,6 +1349,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, const
 			// The window's GPU bytes are in guest memory now. With none to copy (CPU patches
 			// replaced them), its pages still lose their GPU mark before a CPU mark.
 			(void)DownloadBufferMemory<false>(buffer, start, end - start);
+			CheckDirectRead(samples, reason);
 			WatchAddressLog("gpu-release-sync", start, end - start, is_write ? 1u : 0u);
 			m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
 		}
@@ -1339,6 +1358,150 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, const
 			QueueBdaSync(vaddr, size);
 		}
 	});
+}
+
+bool BufferCache::TryDirectRead(Buffer& buffer, uint64_t vaddr, uint64_t size, bool fault,
+                                std::vector<DirectSample>& samples) {
+	constexpr uint64_t MaxSize = 64ull * 1024; // Reads of the mapping cost per byte.
+	auto&              stats   = g_direct_read_stats;
+	if (buffer.Mapped().empty() || !buffer.IsCoherent()) {
+		stats.unmapped++;
+		return false;
+	}
+	const auto start = std::chrono::steady_clock::now();
+	auto       first = std::max(Common::AlignDown(vaddr, TRACKER_PAGE_SIZE), buffer.CpuAddress());
+	auto       last  = std::min(Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE),
+	                            buffer.CpuAddress() + buffer.Size());
+	if (last - first > MaxSize) {
+		stats.large++;
+		return false;
+	}
+	if (!m_copies.empty()) {
+		// The pages open below, so copies over them publish first.
+		WaitCopies(first, last - first);
+	}
+	// Bytes game threads stored since are newer than the GPU's.
+	ApplyCpuPatches();
+
+	// The tick that finishes the GPU's bytes in a range, or why there is none.
+	const auto current = m_scheduler.CurrentTick();
+	const auto newest  = [&](uint64_t begin, uint64_t end, uint64_t*& refused) {
+		uint64_t tick = buffer.join_tick;
+		refused       = tick >= current ? &stats.joined : nullptr;
+		m_gpu_modified_ranges.ForEachInRange(begin, end - begin, [&](uint64_t from, uint64_t to) {
+			const auto written = m_write_times.Newest(from, to - from);
+			if (written == WriteTimes::Pending) {
+				refused = &stats.pending;
+			} else if (written == WriteTimes::Unknown) {
+				refused = &stats.unknown;
+			} else if (written >= current) {
+				refused = &stats.recording;
+			}
+			tick = std::max(tick, written);
+		});
+		return tick;
+	};
+	uint64_t* refused = nullptr;
+	auto      tick    = newest(first, last, refused);
+	bool      exact   = false;
+	if (refused != nullptr && !fault) {
+		exact = true;
+		first = vaddr;
+		last  = std::min(vaddr + size, last);
+		tick  = newest(first, last, refused);
+	}
+	if (refused != nullptr) {
+		(*refused)++;
+		return false;
+	}
+	if (tick != 0) {
+		if (!m_scheduler.IsFree(tick)) {
+			const auto wait_start = std::chrono::steady_clock::now();
+			m_scheduler.Wait(tick);
+			stats.waited++;
+			stats.wait_ns += NsSince(wait_start);
+		}
+		// Image write-backs older than these bytes land before them.
+		m_scheduler.WaitPriorityOperations(tick);
+	}
+
+	const auto sample = [&](uint64_t from, uint64_t to) {
+		samples.push_back({from, tick, std::vector<uint8_t>(to - from)});
+		const auto* source = buffer.Mapped().data() + (from - buffer.CpuAddress());
+		if (buffer.IsHostCached()) {
+			std::memcpy(samples.back().bytes.data(), source, to - from);
+		} else {
+			CopyFromMappedVram(samples.back().bytes.data(), source, to - from);
+		}
+		stats.bytes += to - from;
+	};
+	(exact ? stats.exact : stats.pages)++;
+	if (DirectReadLevel() == 2) {
+		m_gpu_modified_ranges.ForEachInRange(first, last - first, sample);
+		stats.ns += NsSince(start);
+		return false;
+	}
+	const auto unpublished = BeginUnpublished();
+	std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	TakeGpuBytes(first, last - first, *unpublished,
+	             [&](uint64_t from, uint64_t to) { ranges.emplace_back(from, to); });
+	for (const auto& [from, to]: ranges) {
+		sample(from, to);
+	}
+	for (const auto& taken: samples) {
+		PublishBacking(taken.vaddr, taken.bytes.data(), taken.bytes.size());
+	}
+	unpublished->done.store(true, std::memory_order_release);
+	ForgetColorMetadataChecks(first, last - first);
+	if (!exact) {
+		WatchAddressLog("gpu-release-direct", first, last - first, 0);
+		m_memory_tracker.UnmarkRegionAsGpuModified(first, last - first);
+	}
+	stats.ns += NsSince(start);
+	return true;
+}
+
+void BufferCache::CheckDirectRead(const std::vector<DirectSample>& samples, const char* reason) {
+	auto& stats = g_direct_read_stats;
+	for (const auto& sample: samples) {
+		std::vector<uint8_t> copied(sample.bytes.size());
+		if (m_gpu_modified_ranges.Intersects(sample.vaddr, sample.bytes.size()) ||
+		    !LibKernel::Memory::TryReadBacking(sample.vaddr, copied.data(), copied.size())) {
+			continue; // The copy did not bring these bytes.
+		}
+		stats.checked++;
+		stats.checked_bytes += copied.size();
+		const auto [direct, other] = std::ranges::mismatch(sample.bytes, copied);
+		if (direct == sample.bytes.end()) {
+			continue;
+		}
+		if (stats.different++ < 64) {
+			const auto address = sample.vaddr + static_cast<uint64_t>(direct - sample.bytes.begin());
+			LOGF("DirectRead: DIFFERENT at 0x%016" PRIx64 " (0x%016" PRIx64 "+0x%zx, %s): direct 0x%02x "
+			     "copied 0x%02x, written in tick %" PRIu64 ", now %" PRIu64 "\n",
+			     address, sample.vaddr, copied.size(), reason, *direct, *other, sample.tick,
+			     m_scheduler.CurrentTick());
+			LogDirtyOriginAlways("direct-read", address);
+		}
+	}
+}
+
+void BufferCache::ReportDirectRead(double seconds) {
+	if (DirectReadLevel() == 0) {
+		return;
+	}
+	const auto s        = g_direct_read_stats;
+	g_direct_read_stats = {};
+	g_direct_read_stats.different = s.different;
+	const auto rate = [seconds](uint64_t value) { return static_cast<double>(value) / seconds; };
+	LOGF("DirectRead: level %d, pages %.0f/s, exact ranges %.0f/s, %.1f KiB/s taking %.1f ms/s, of it "
+	     "waiting for a submitted writer %.0f/s %.1f ms/s | left to the copy: not submitted %.0f/s, still "
+	     "recording %.0f/s, buffer just joined %.0f/s, no write time %.0f/s, not mapped %.0f/s, large "
+	     "%.0f/s | compared %.0f/s %.1f KiB/s, different so far %" PRIu64 " | write times kept %zu\n",
+	     DirectReadLevel(), rate(s.pages), rate(s.exact), rate(s.bytes) / 1024.0, rate(s.ns) / 1e6,
+	     rate(s.waited), rate(s.wait_ns) / 1e6, rate(s.pending), rate(s.recording), rate(s.joined),
+	     rate(s.unknown), rate(s.unmapped), rate(s.large), rate(s.checked),
+	     rate(s.checked_bytes) / 1024.0, s.different, m_write_times.Count());
 }
 
 bool BufferCache::ZeroCopyEnabled() const {
@@ -2510,6 +2673,7 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	}
 	// Joining copies the old buffers' GPU-written bytes in this tick.
 	buffer.gpu_write_tick = m_scheduler.CurrentTick();
+	buffer.join_tick      = m_scheduler.CurrentTick();
 	SetVulkanObjectNameF(m_graphics.device, buffer.Handle(),
 	                     "Kyty.GameBuffer[guest=0x{:016x} size=0x{:x}]", overlap.begin,
 	                     overlap.end - overlap.begin);
@@ -2850,6 +3014,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 				m_gpu_modified_ranges.Add(vaddr, size);
 				m_dirty_generation.fetch_add(1, std::memory_order_acq_rel);
 			}
+		}
+		if (DirectReadLevel() != 0) {
+			m_write_times.Bind(vaddr, size);
 		}
 		if (!buffer.write_pending) {
 			buffer.write_pending = true;
@@ -3420,6 +3587,7 @@ void BufferCache::ReportBda() {
 		return static_cast<double>(std::exchange(value, 0)) / elapsed;
 	};
 	ReportCopyBuffer(elapsed);
+	ReportDirectRead(elapsed);
 	const auto epochs = m_guest_epoch - std::exchange(s.epoch, m_guest_epoch);
 	LOGF("BdaSync: epochs %.0f/s (CPU waits %.0f/s, GPU waits %.0f/s), syncs %.0f/s, with uploads %.0f/s, "
 	     "due again %.0f/s, pages %.0f/s in %.0f runs/s %.1f MiB/s, bulk %.1f MiB/s | pages synced "
@@ -4375,6 +4543,13 @@ bool BufferCache::TryReadMappedBytes(uint64_t vaddr, void* data, uint64_t size) 
 }
 
 void BufferCache::CommitWriteTicks(uint64_t tick) {
+	if (DirectReadLevel() != 0) {
+		m_write_times.Record(tick);
+		if (m_write_times.Count() > m_write_times_limit) {
+			m_write_times.Merge(m_scheduler.GetMasterSemaphore().KnownGpuTick());
+			m_write_times_limit = std::max<size_t>(16384, m_write_times.Count() * 2);
+		}
+	}
 	for (const auto id: m_pending_write_buffers) {
 		if (IsBufferInvalid(id)) {
 			continue;

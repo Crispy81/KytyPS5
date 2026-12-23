@@ -33,6 +33,14 @@ enum class MemoryUsage : uint8_t {
 // offers it (resizable BAR), so a readback of GPU-written bytes waits only for the work that wrote
 // them and reads the mapping, rather than draining the queue behind a copy.
 [[nodiscard]] bool BarReadbackEnabled();
+// KYTY_DIRECT_READ: the GPU thread's own reads of GPU-written guest memory come from mapped video
+// memory, waiting only for the work that last wrote those bytes, not for a copy at the end of the
+// queue. 0 (default): off. 1: on. 2: off, but each read it would make is compared with the copied
+// bytes. Without mappable video memory (resizable BAR) the copy stays.
+[[nodiscard]] int  DirectReadLevel();
+// Guest buffers go to mapped video memory where the device has it, and submissions make their
+// writes visible there.
+[[nodiscard]] bool MappedGuestBuffers();
 // KYTY_HOT_SYSMEM=1 (with KYTY_BAR_READBACK): guest buffers read back often move to CPU-cached
 // system memory, where the CPU reads them fast.
 [[nodiscard]] bool HotSysmemEnabled();
@@ -108,6 +116,8 @@ public:
 	// The last tick whose commands may write the buffer; write_pending until that work records.
 	uint64_t gpu_write_tick = 0;
 	bool     write_pending  = false;
+	// KYTY_DIRECT_READ: when its contents were last copied from other buffers.
+	uint64_t join_tick = 0;
 	// The guest draw or dispatch that last obtained it (CommandScheduler::GuestWork).
 	uint64_t guest_work = 0;
 	// Readbacks since the last garbage collection (KYTY_HOT_SYSMEM).
