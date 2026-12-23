@@ -18,6 +18,8 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "kernel/memory.h"
+#include "loader/x64InstructionEmulator.h"
+#include "common/hostException.h"
 
 #include <algorithm>
 #include <functional>
@@ -407,19 +409,24 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size     = 0;
 	const auto                  buffer_address = buffer.CpuAddress();
+	const auto                  unpublished    = BeginUnpublished();
+	struct Published {
+		Unpublished* entry;
+		~Published() {
+			if (entry != nullptr) {
+				entry->done.store(true, std::memory_order_release);
+			}
+		}
+	} published {unpublished.get()};
 	m_memory_tracker.ForEachDownloadRange<false>(
 	    vaddr, size, [&](uint64_t address, uint64_t bytes) noexcept {
 		    m_memory_tracker.ValidateGpuDirtyPages(m_gpu_modified_ranges, address, bytes,
 		                                           "buffer download");
-		    m_gpu_modified_ranges.ForEachInRange(address, bytes, [&](uint64_t start, uint64_t end) {
+		    TakeGpuBytes(address, bytes, *unpublished, [&](uint64_t start, uint64_t end) {
 			    copies.emplace_back(start - buffer_address, total_size, end - start);
 			    // Start each packed range on its own 64-byte cache line.
 			    total_size += Common::AlignUp(end - start, 64);
 		    });
-		    {
-			    std::unique_lock modified_lock(m_gpu_modified_mutex);
-			    m_gpu_modified_ranges.Subtract(address, bytes);
-		    }
 		    ForgetColorMetadataChecks(address, bytes);
 	    });
 	if (copies.empty()) {
@@ -502,15 +509,17 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	    bar_staging.empty() ? std::vector<vk::BufferCopy> {} : copies;
 	const uint8_t* publish_mapped = download.mapped;
 	const uint64_t publish_offset = download.offset;
-	auto publish = [total_size, buffer_address, copies = std::move(copies),
+	auto publish = [total_size, buffer_address, unpublished, copies = std::move(copies),
 	                download = std::move(download)] {
 		download.buffer->Invalidate(download.offset, total_size);
 		for (const auto& copy: copies) {
 			PublishBacking(buffer_address + copy.srcOffset,
 			               download.mapped + (copy.dstOffset - download.offset), copy.size);
 		}
+		unpublished->done.store(true, std::memory_order_release);
 	};
 	if constexpr (async) {
+		published.entry = nullptr;
 		m_scheduler.DeferPriorityOperation(std::move(publish));
 	} else {
 		const auto tick = m_scheduler.CurrentTick();
@@ -1455,6 +1464,7 @@ bool BufferCache::ReadMemoryOffThread(uint64_t vaddr, uint64_t size, bool is_wri
 		bool                         host_cached    = false;
 		std::shared_ptr<std::promise<void>> published;
 		std::shared_ptr<std::promise<void>> finished;
+		std::shared_ptr<Unpublished>        unpublished;
 	};
 	auto& gpu = m_scheduler.Context().GetGpu();
 	for (;;) {
@@ -1498,15 +1508,12 @@ bool BufferCache::ReadMemoryOffThread(uint64_t vaddr, uint64_t size, bool is_wri
 			plan.buffer_address = buffer.CpuAddress();
 			plan.host_cached    = buffer.IsHostCached();
 			ApplyCpuPatches();
+			plan.unpublished = BeginUnpublished();
 			m_memory_tracker.ForEachDownloadRange<false>(
 			    plan.start, plan.end - plan.start, [&](uint64_t address, uint64_t bytes) noexcept {
-				    m_gpu_modified_ranges.ForEachInRange(address, bytes, [&](uint64_t first, uint64_t last) {
+				    TakeGpuBytes(address, bytes, *plan.unpublished, [&](uint64_t first, uint64_t last) {
 					    plan.copies.emplace_back(first - plan.buffer_address, 0, last - first);
 				    });
-				    {
-					    std::unique_lock modified_lock(m_gpu_modified_mutex);
-					    m_gpu_modified_ranges.Subtract(address, bytes);
-				    }
 				    ForgetColorMetadataChecks(address, bytes);
 			    });
 			plan.tick = buffer.write_pending || buffer.gpu_write_tick == 0 ? m_scheduler.CurrentTick()
@@ -1550,6 +1557,7 @@ bool BufferCache::ReadMemoryOffThread(uint64_t vaddr, uint64_t size, bool is_wri
 				PublishBacking(plan.buffer_address + copy.srcOffset, staging.data(), copy.size);
 			}
 		}
+		plan.unpublished->done.store(true, std::memory_order_release);
 		plan.published->set_value();
 		// The pages: the GPU thread releases them unless it recorded new writes to them since.
 		const auto start = plan.start;
@@ -1684,7 +1692,8 @@ BufferCache::CopyList BufferCache::StartCopies(const std::vector<CopyWindow>& wi
 	};
 	std::vector<Group> groups;
 	CopyList           entries;
-	uint64_t           total = 0;
+	uint64_t           total       = 0;
+	const auto         unpublished = BeginUnpublished();
 	for (const auto& window: windows) {
 		auto& buffer = m_slot_buffers[window.id];
 		Group group {buffer.Handle(), buffer.CpuAddress(), {}, std::make_shared<CopyOut>()};
@@ -1695,16 +1704,12 @@ BufferCache::CopyList BufferCache::StartCopies(const std::vector<CopyWindow>& wi
 		entry.future    = entry.promise.get_future().share();
 		m_memory_tracker.ForEachDownloadRange<false>(
 		    window.start, window.end - window.start, [&](uint64_t address, uint64_t bytes) noexcept {
-			    m_gpu_modified_ranges.ForEachInRange(address, bytes, [&](uint64_t first, uint64_t last) {
+			    TakeGpuBytes(address, bytes, *unpublished, [&](uint64_t first, uint64_t last) {
 				    group.copies.emplace_back(first - group.address, total, last - first);
 				    entry.bytes.Add(first, last - first);
 				    entry.size += last - first;
 				    total += Common::AlignUp(last - first, 64);
 			    });
-			    {
-				    std::unique_lock modified_lock(m_gpu_modified_mutex);
-				    m_gpu_modified_ranges.Subtract(address, bytes);
-			    }
 			    ForgetColorMetadataChecks(address, bytes);
 		    });
 		if (group.copies.empty()) {
@@ -1714,6 +1719,7 @@ BufferCache::CopyList BufferCache::StartCopies(const std::vector<CopyWindow>& wi
 		groups.push_back(std::move(group));
 	}
 	if (groups.empty()) {
+		unpublished->done.store(true, std::memory_order_release);
 		return entries;
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total);
@@ -1747,7 +1753,7 @@ BufferCache::CopyList BufferCache::StartCopies(const std::vector<CopyWindow>& wi
 		m_dirty_generation.fetch_add(1, std::memory_order_acq_rel);
 	}
 	m_scheduler.DeferPriorityOperation(
-	    [groups = std::move(groups), download = std::move(download), total] {
+	    [groups = std::move(groups), download = std::move(download), total, unpublished] {
 		    download.buffer->Invalidate(download.offset, total);
 		    for (const auto& group: groups) {
 			    for (const auto& copy: group.copies) {
@@ -1757,6 +1763,7 @@ BufferCache::CopyList BufferCache::StartCopies(const std::vector<CopyWindow>& wi
 			    group.entry->published.store(true, std::memory_order_release);
 			    group.entry->promise.set_value();
 		    }
+		    unpublished->done.store(true, std::memory_order_release);
 	    });
 	return entries;
 }
@@ -2922,6 +2929,7 @@ void BufferCache::RunGarbageCollector() {
 	}
 	const auto tick = m_gc_tick++;
 	ReportReadOrigins();
+	ReportShared();
 	ReportBda();
 	if (CopyReadbacks()) {
 		AgePredictions();
@@ -3606,6 +3614,374 @@ bool BufferCache::EndPreciseAccess() {
 	return true;
 }
 
+namespace {
+using SharedClock = std::chrono::steady_clock;
+
+struct SharedStep {
+	bool     active  = false;
+	bool     writes  = false;
+	bool     restore = false; // The base register; the instruction did not replace it.
+	uint8_t  base    = 0;
+	uint64_t value   = 0;
+	uint64_t vaddr   = 0;
+	uint64_t size    = 0;
+};
+thread_local SharedStep t_shared_step;
+
+enum SharedReason : int {
+	SharedOff,         // Would have been served with KYTY_SHARED_ACCESS=1.
+	SharedGpuLoad,     // Loads GPU-written bytes: a real wait.
+	SharedGpuStore,    // Plain store over GPU-written bytes: served with KYTY_SHARED_ACCESS=2.
+	SharedGpuOther,    // Another store that touches GPU-written bytes.
+	SharedUnderWay,    // Touches bytes a download is bringing in.
+	SharedUndecoded,   // Not one plain access of its own (string instructions, two operands).
+	SharedFixedBase,   // Its address cannot be moved to the alias.
+	SharedCrossesPage,
+	SharedBusyPage,    // Too many accesses to the page in a short time.
+	SharedNoAlias,
+	SharedReasonCount
+};
+constexpr const char* SharedReasonNames[SharedReasonCount] = {
+    "switched-off", "gpu-load",   "gpu-plain-store", "gpu-other-store", "under-way",
+    "undecoded",    "fixed-base", "crosses-page",    "busy-page",       "no-alias"};
+
+struct SharedStats {
+	std::atomic<uint64_t> loads {0}, stores {0}, over_gpu {0}, steps {0}, ns {0}, asked {0};
+	struct Reason {
+		std::atomic<uint64_t> count {0}, ns {0};
+	};
+	std::array<Reason, SharedReasonCount> waits {};
+	SharedClock::time_point               last = SharedClock::now();
+};
+SharedStats g_shared_stats;
+
+// Accesses per page and time window. After SharedCopyAfter the GPU thread copies the page out, so
+// it opens while the accesses go on; a page used far more than that waits as before.
+struct SharedPage {
+	std::atomic<uint64_t> tag {0};
+	std::atomic<uint32_t> count {0};
+};
+constexpr int64_t  SharedWindowMs   = 64;
+constexpr uint32_t SharedCopyAfter  = 64;
+constexpr uint32_t SharedPageBudget = 4096;
+std::array<SharedPage, 1024> g_shared_pages {};
+
+uint32_t CountSharedAccess(uint64_t page) {
+	const auto window = static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::milliseconds>(SharedClock::now().time_since_epoch())
+	        .count() / SharedWindowMs);
+	const auto number = page / TRACKER_PAGE_SIZE;
+	const auto tag    = (number << 24u) ^ (window & 0xffffffu);
+	auto&      slot   = g_shared_pages[(number * 0x9e3779b97f4a7c15ull) >> 54u];
+	auto       seen   = slot.tag.load(std::memory_order_relaxed);
+	if (seen != tag && slot.tag.compare_exchange_strong(seen, tag, std::memory_order_relaxed)) {
+		slot.count.store(0, std::memory_order_relaxed);
+	}
+	return slot.count.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+// One host access for the widths the guest's own instruction would make atomic.
+void StoreAlias(uint64_t alias, const uint8_t* value, uint32_t size) {
+	const auto store = [&]<typename T>(T) {
+		T typed {};
+		std::memcpy(&typed, value, sizeof(typed));
+		*reinterpret_cast<volatile T*>(alias) = typed;
+	};
+	switch (size) {
+		case 1: store(uint8_t {}); break;
+		case 2: store(uint16_t {}); break;
+		case 4: store(uint32_t {}); break;
+		case 8: store(uint64_t {}); break;
+		case 16:
+			_mm_storeu_si128(reinterpret_cast<__m128i*>(alias),
+			                 _mm_loadu_si128(reinterpret_cast<const __m128i*>(value)));
+			break;
+		default: std::memcpy(reinterpret_cast<void*>(alias), value, size); break;
+	}
+}
+
+bool LoadAlias(uint64_t alias, uint32_t size, uint64_t& value) {
+	switch (size) {
+		case 1: value = *reinterpret_cast<const volatile uint8_t*>(alias); return true;
+		case 2: value = *reinterpret_cast<const volatile uint16_t*>(alias); return true;
+		case 4: value = *reinterpret_cast<const volatile uint32_t*>(alias); return true;
+		case 8: value = *reinterpret_cast<const volatile uint64_t*>(alias); return true;
+		default: return false;
+	}
+}
+
+// The kinds of instructions that had to wait although the wait was not for their bytes.
+void LogSharedInstruction(SharedReason reason, const char* name, uint32_t size) {
+	static std::mutex                      mutex;
+	static std::unordered_set<std::string> seen;
+	if (reason != SharedUndecoded && reason != SharedFixedBase && reason != SharedNoAlias &&
+	    reason != SharedGpuOther) {
+		return;
+	}
+	const std::scoped_lock lock(mutex);
+	if (seen.size() < 64 &&
+	    seen.insert(std::string(SharedReasonNames[reason]) + " " + name).second) {
+		LOGF("SharedAccess: %s instruction: %s, %u bytes\n", SharedReasonNames[reason], name, size);
+	}
+}
+} // namespace
+
+int BufferCache::SharedAccessLevel() {
+	static const int level = [] {
+		const char* text = std::getenv("KYTY_SHARED_ACCESS");
+		const auto  value =
+		    text == nullptr ? 0 : static_cast<int>(std::strtol(text, nullptr, 10));
+		// Zero-copy pages have no GPU-written bytes on record, and precise faults open pages.
+		return PreciseFaultsEnabled() || ZeroCopyRequested() ? 0 : std::clamp(value, 0, 2);
+	}();
+	return level;
+}
+
+bool BufferCache::SharedAccessWatched() {
+	return SharedAccessLevel() != 0 || (::Common::HostProfile::Enabled() && !ZeroCopyRequested());
+}
+
+BufferCache::SharedWait::~SharedWait() {
+	if (reason >= 0) {
+		auto& wait = g_shared_stats.waits[static_cast<size_t>(reason)];
+		wait.count.fetch_add(1, std::memory_order_relaxed);
+		wait.ns.fetch_add(NsSince(start), std::memory_order_relaxed);
+	}
+}
+
+std::shared_ptr<BufferCache::Unpublished> BufferCache::BeginUnpublished() {
+	auto             entry = std::make_shared<Unpublished>();
+	std::unique_lock lock(m_gpu_modified_mutex);
+	std::erase_if(m_unpublished, [](const auto& old) {
+		return old->done.load(std::memory_order_acquire);
+	});
+	m_unpublished.push_back(entry);
+	return entry;
+}
+
+bool BufferCache::IsUnpublished(uint64_t vaddr, uint64_t size) const {
+	return std::ranges::any_of(m_unpublished, [&](const auto& entry) {
+		return !entry->done.load(std::memory_order_acquire) && entry->bytes.Intersects(vaddr, size);
+	});
+}
+
+bool BufferCache::TrySharedAccess(uint64_t fault_vaddr, bool is_write, void* native_context,
+                                  SharedWait&                                    wait,
+                                  const std::function<void(uint64_t, uint64_t)>& invalidate) {
+	namespace Emulator = Loader::X64InstructionEmulator;
+	const auto page = Common::AlignDown(fault_vaddr, TRACKER_PAGE_SIZE);
+	// Without GPU-written bytes there is nothing to wait for; the usual path is cheaper.
+	if (t_shared_step.active || !m_memory_tracker.IsRegionGpuModified(page, TRACKER_PAGE_SIZE)) {
+		return false;
+	}
+	wait.start = SharedClock::now();
+	Emulator::MemoryAccess access;
+	const auto             reject = [&](SharedReason reason) {
+        wait.reason = reason;
+        LogSharedInstruction(reason, access.name, access.size);
+        return false;
+	};
+	if (!Emulator::DecodeAccess(native_context, access) || fault_vaddr < access.address ||
+	    fault_vaddr - access.address >= access.size || (is_write && !access.writes)) {
+		return reject(SharedUndecoded);
+	}
+	if (access.address < page || access.size > page + TRACKER_PAGE_SIZE - access.address) {
+		return reject(SharedCrossesPage);
+	}
+	const auto level = SharedAccessLevel();
+	// What the access touches. Under the lock: a download takes its bytes under the exclusive one,
+	// so a store recorded while it is held is either seen by the download or waits for it.
+	const auto touches = [&]() -> int {
+		if (IsUnpublished(access.address, access.size)) {
+			return SharedUnderWay;
+		}
+		if (!m_gpu_modified_ranges.Intersects(access.address, access.size)) {
+			return -1;
+		}
+		if (level >= 2) {
+			std::scoped_lock patch_lock(m_cpu_patch_mutex);
+			if (m_cpu_patches.Contains(access.address, access.size)) {
+				return -1; // A game thread stored these bytes since.
+			}
+		}
+		if (!access.writes) {
+			return SharedGpuLoad;
+		}
+		return access.plain_store ? SharedGpuStore : SharedGpuOther;
+	};
+	const auto allowed = [level](int found) {
+		return found == -1 || (found == SharedGpuStore && level >= 2);
+	};
+	{
+		std::shared_lock lock(m_gpu_modified_mutex);
+		const auto       found = touches();
+		if (!allowed(found)) {
+			lock.unlock();
+			return reject(static_cast<SharedReason>(found));
+		}
+	}
+	const bool direct = access.plain_store || access.plain_load;
+	if (!direct && !access.redirectable) {
+		return reject(SharedFixedBase);
+	}
+	const auto alias = LibKernel::Memory::ContiguousBackingAlias(access.address, access.size);
+	if (alias == 0) {
+		return reject(SharedNoAlias);
+	}
+	if (level == 0) {
+		return reject(SharedOff);
+	}
+	const auto count = CountSharedAccess(page);
+	if (count == SharedCopyAfter) {
+		RequestSharedCopy(page);
+	}
+	if (count > SharedPageBudget) {
+		return reject(SharedBusyPage);
+	}
+
+	auto& stats = g_shared_stats;
+	if (access.writes) {
+		// Before, for the images' own GPU data, and again after, for one uploaded in between.
+		invalidate(access.address, access.size);
+	}
+	if (!direct) {
+		auto& step   = t_shared_step;
+		step.writes  = access.writes;
+		step.restore = !access.base_replaced;
+		step.base    = access.base_register;
+		step.value   = access.base_value;
+		step.vaddr   = access.address;
+		step.size    = access.size;
+		Emulator::SetRegister(native_context, step.base, step.value + (alias - access.address));
+		if (!::Common::HostException::RequestSingleStep(native_context)) {
+			Emulator::SetRegister(native_context, step.base, step.value);
+			return reject(SharedFixedBase);
+		}
+		step.active = true;
+		stats.steps.fetch_add(1, std::memory_order_relaxed);
+	} else if (access.plain_store) {
+		{
+			std::shared_lock lock(m_gpu_modified_mutex);
+			const auto       found = touches();
+			if (!allowed(found)) {
+				lock.unlock();
+				return reject(static_cast<SharedReason>(found));
+			}
+			StoreAlias(alias, access.value.data(), access.size);
+			std::scoped_lock patch_lock(m_cpu_patch_mutex);
+			m_cpu_patches.Add(access.address, access.size);
+			m_cpu_patches_pending.store(true, std::memory_order_release);
+			if (found == SharedGpuStore) {
+				stats.over_gpu.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+		invalidate(access.address, access.size);
+		Emulator::SkipInstruction(native_context, access.length);
+	} else {
+		uint64_t value = 0;
+		if (!LoadAlias(alias, access.size, value)) {
+			return reject(SharedUndecoded);
+		}
+		Emulator::SetRegister(native_context, access.load_register, value);
+		Emulator::SkipInstruction(native_context, access.length);
+	}
+	(access.writes ? stats.stores : stats.loads).fetch_add(1, std::memory_order_relaxed);
+	stats.ns.fetch_add(NsSince(wait.start), std::memory_order_relaxed);
+	return true;
+}
+
+bool BufferCache::EndSharedStep(void* native_context, uint64_t& vaddr, uint64_t& size) {
+	auto& step = t_shared_step;
+	if (!step.active) {
+		return false;
+	}
+	step.active = false;
+	if (step.restore) {
+		Loader::X64InstructionEmulator::SetRegister(native_context, step.base, step.value);
+	}
+	vaddr = step.vaddr;
+	size  = step.writes ? step.size : 0;
+	if (step.writes) {
+		std::scoped_lock lock(m_cpu_patch_mutex);
+		m_cpu_patches.Add(step.vaddr, step.size);
+		m_cpu_patches_pending.store(true, std::memory_order_release);
+	}
+	return true;
+}
+
+void BufferCache::RequestSharedCopy(uint64_t page) {
+	if (!CopyReadbacks()) {
+		return; // The page then waits as before once its budget is used up.
+	}
+	g_shared_stats.asked.fetch_add(1, std::memory_order_relaxed);
+	m_scheduler.Context().GetGpu().SendCommand([this, page] {
+		PollCopies();
+		if (!IsRegionRegistered(page, TRACKER_PAGE_SIZE) ||
+		    !IsRegionGpuModified(page, TRACKER_PAGE_SIZE) ||
+		    HasUnpublishedCopy(page, TRACKER_PAGE_SIZE) ||
+		    !m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE)) {
+			return;
+		}
+		const auto buffer_id = FindBuffer(page, TRACKER_PAGE_SIZE);
+		auto&      buffer    = m_slot_buffers[buffer_id];
+		if (buffer.IsZeroCopy()) {
+			return;
+		}
+		NotePredictable(page, 1);
+		const std::vector<CopyWindow> window {
+		    CopyWindow {buffer_id, page, page + TRACKER_PAGE_SIZE}};
+		if (!StartCopies(window, false).empty()) {
+			m_scheduler.Flush();
+		}
+	});
+}
+
+void BufferCache::ReportShared() {
+	if (!SharedAccessWatched() || !::Common::HostProfile::Enabled()) {
+		return;
+	}
+	auto&      stats   = g_shared_stats;
+	const auto now     = SharedClock::now();
+	const auto elapsed = std::chrono::duration<double>(now - stats.last).count();
+	if (elapsed < 5.0) {
+		return;
+	}
+	stats.last      = now;
+	const auto rate = [elapsed](std::atomic<uint64_t>& value) {
+		return static_cast<double>(value.exchange(0, std::memory_order_relaxed)) / elapsed;
+	};
+	std::string waits;
+	for (size_t i = 0; i < stats.waits.size(); i++) {
+		const auto count = rate(stats.waits[i].count);
+		const auto ms    = rate(stats.waits[i].ns) / 1e6;
+		if (count > 0) {
+			char text[96];
+			std::snprintf(text, sizeof(text), " %s %.1f ms/s %.1f/s,", SharedReasonNames[i], ms, count);
+			waits += text;
+		}
+	}
+	LOGF("SharedAccess: level %d, loads %.0f/s, stores %.0f/s (over GPU bytes %.0f/s), stepped %.0f/s, "
+	     "%.1f ms/s, copies asked %.0f/s | waited:%s\n",
+	     SharedAccessLevel(), rate(stats.loads), rate(stats.stores), rate(stats.over_gpu),
+	     rate(stats.steps), rate(stats.ns) / 1e6, rate(stats.asked), waits.c_str());
+}
+
+template <typename Func>
+void BufferCache::TakeGpuBytes(uint64_t vaddr, uint64_t size, Unpublished& entry, Func&& func) {
+	std::unique_lock lock(m_gpu_modified_mutex);
+	if (m_cpu_patches_pending.load(std::memory_order_acquire)) {
+		std::scoped_lock patch_lock(m_cpu_patch_mutex);
+		m_cpu_patches.ForEachInRange(vaddr, size, [&](uint64_t first, uint64_t last) {
+			m_gpu_modified_ranges.Subtract(first, last - first);
+		});
+	}
+	m_gpu_modified_ranges.ForEachInRange(vaddr, size, [&](uint64_t first, uint64_t last) {
+		entry.bytes.Add(first, last - first);
+		func(first, last);
+	});
+	m_gpu_modified_ranges.Subtract(vaddr, size);
+}
+
 void BufferCache::ApplyCpuPatches() {
 	if (!m_cpu_patches_pending.load(std::memory_order_acquire)) {
 		return;
@@ -3626,7 +4002,10 @@ void BufferCache::ApplyCpuPatches() {
 			m_gpu_modified_ranges.Subtract(begin, end - begin);
 			for (auto page = Common::AlignDown(begin, TRACKER_PAGE_SIZE); page < end;
 			     page += TRACKER_PAGE_SIZE) {
-				if (!m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE)) {
+				// A page whose bytes are still on their way to guest memory stays closed; the
+				// download that carries them opens it.
+				if (!m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE) &&
+				    !IsUnpublished(page, TRACKER_PAGE_SIZE)) {
 					emptied.push_back(page);
 				}
 			}
@@ -3681,6 +4060,13 @@ bool BufferCache::TryReadMappedBytes(uint64_t vaddr, void* data, uint64_t size) 
 	}
 	if (!m_gpu_modified_ranges.Intersects(vaddr, size)) {
 		return true;
+	}
+	if (m_cpu_patches_pending.load(std::memory_order_acquire)) {
+		// A game thread's newer store has yet to reach the buffer; the usual path puts it there.
+		std::scoped_lock patch_lock(m_cpu_patch_mutex);
+		if (m_cpu_patches.Intersects(vaddr, size)) {
+			return false;
+		}
 	}
 	// Only the work that last wrote the buffer has to finish; the bytes stay GPU-owned.
 	const auto tick = buffer.write_pending || buffer.gpu_write_tick == 0

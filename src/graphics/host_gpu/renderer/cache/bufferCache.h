@@ -18,6 +18,7 @@
 #include <atomic>
 #include <chrono>
 #include <unordered_set>
+#include <functional>
 #include <unordered_map>
 #include <future>
 #include <memory>
@@ -167,6 +168,30 @@ public:
 	// Ends this thread's precise access, if one is open. False when none is.
 	[[nodiscard]] bool EndPreciseAccess();
 	[[nodiscard]] static bool PreciseFaultsEnabled();
+	// KYTY_SHARED_ACCESS: a game access that faults on a page with GPU-written bytes, but does not
+	// need them, is made through the page's writable alias instead of waiting for the GPU. Unlike
+	// KYTY_PRECISE_FAULTS the page never opens, so no other thread can see stale GPU bytes.
+	// 1: accesses to bytes the GPU did not write. 2: also plain stores over bytes it did, which
+	// replace them. 0 (default): off.
+	[[nodiscard]] static int SharedAccessLevel();
+	// Also true when the switch is off but KYTY_HOST_PROFILE reports what the waits were for.
+	[[nodiscard]] static bool SharedAccessWatched();
+	// Why a game access has to wait. Times the rest of the fault handler, by reason.
+	struct SharedWait {
+		int                                   reason = -1;
+		std::chrono::steady_clock::time_point start;
+		SharedWait() = default;
+		~SharedWait();
+		SharedWait(const SharedWait&)            = delete;
+		SharedWait& operator=(const SharedWait&) = delete;
+	};
+	// Game threads. True when the access is done or armed to run as a single step; `invalidate`
+	// marks the images over the bytes it writes. False: `wait` says why.
+	[[nodiscard]] bool
+	TrySharedAccess(uint64_t fault_vaddr, bool is_write, void* native_context, SharedWait& wait,
+	                const std::function<void(uint64_t, uint64_t)>& invalidate);
+	// Ends this thread's armed step, if any; `size` is then what it wrote, or 0.
+	[[nodiscard]] bool EndSharedStep(void* native_context, uint64_t& vaddr, uint64_t& size);
 	// KYTY_ZERO_COPY: buffers import guest memory, so the GPU reads and writes guest bytes in place.
 	[[nodiscard]] bool ZeroCopyEnabled() const;
 	void               UnmapZeroCopy(uint64_t vaddr, uint64_t size);
@@ -286,6 +311,21 @@ private:
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
 	// Uploads the CPU bytes precise accesses changed. GPU thread.
 	void ApplyCpuPatches();
+	// GPU-written bytes a download took out of m_gpu_modified_ranges, until guest memory holds them.
+	struct Unpublished {
+		RangeSet          bytes; // Under m_gpu_modified_mutex.
+		std::atomic<bool> done {false};
+	};
+	// GPU thread, for every download, before its first TakeGpuBytes.
+	[[nodiscard]] std::shared_ptr<Unpublished> BeginUnpublished();
+	// Moves the range's GPU-written bytes to `entry` and names each run. Bytes a game thread has
+	// stored over since are the CPU's and stay out.
+	template <typename Func>
+	void TakeGpuBytes(uint64_t vaddr, uint64_t size, Unpublished& entry, Func&& func);
+	// Under m_gpu_modified_mutex.
+	[[nodiscard]] bool IsUnpublished(uint64_t vaddr, uint64_t size) const;
+	void               RequestSharedCopy(uint64_t page);
+	void               ReportShared();
 	void MigrateHotBuffers();
 	[[nodiscard]] static bool OffThreadReadbacks();
 	bool ReadMemoryOffThread(uint64_t vaddr, uint64_t size, bool is_write, const char* reason,
@@ -391,6 +431,7 @@ private:
 	// The GPU thread writes m_gpu_modified_ranges under the exclusive lock and reads it without;
 	// other threads read under the shared lock.
 	mutable std::shared_mutex                         m_gpu_modified_mutex;
+	std::vector<std::shared_ptr<Unpublished>>         m_unpublished; // Under the same mutex.
 	std::mutex                                        m_cpu_patch_mutex;
 	RangeSet                                          m_cpu_patches;
 	std::atomic_bool                                  m_cpu_patches_pending {false};

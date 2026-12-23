@@ -63,7 +63,7 @@ public:
 	[[nodiscard]] bool HandleFault(PageFaultAccess access, uint64_t fault_vaddr,
 	                               void* native_context = nullptr) noexcept;
 	// Completes a precise access the calling thread's fault opened. False when none is open.
-	[[nodiscard]] bool HandleStep() noexcept;
+	[[nodiscard]] bool HandleStep(void* native_context) noexcept;
 	[[nodiscard]] bool InvalidateMemory(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
 	[[nodiscard]] bool IsAnyMapped(uint64_t vaddr, uint64_t size) const noexcept;

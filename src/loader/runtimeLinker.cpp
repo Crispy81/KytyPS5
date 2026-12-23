@@ -711,7 +711,7 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		    Libs::LibKernel::Memory::NoteGuestBlockWrite(info->native_context, GuestCallers(*info))) {
 			return true;
 		}
-		return Libs::LibKernel::Memory::HandleGpuStep();
+		return Libs::LibKernel::Memory::HandleGpuStep(info->native_context);
 	}
 
 	if (info->type == Common::HostException::ExceptionType::IllegalInstruction &&

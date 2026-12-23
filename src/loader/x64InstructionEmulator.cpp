@@ -431,6 +431,27 @@ struct Context {
 			ymm[index] = {};
 		}
 	}
+
+	[[nodiscard]] bool ReadUpperYmm(uint8_t index, void* out) const {
+		if ((native->ContextFlags & CONTEXT_XSTATE) != CONTEXT_XSTATE) {
+			return false;
+		}
+		std::memset(out, 0, sizeof(M128A));
+		DWORD64 features = 0;
+		if (!GetXStateFeaturesMask(native, &features)) {
+			return false;
+		}
+		if ((features & XSTATE_MASK_AVX) == 0) {
+			return true; // An absent AVX component means zeroes.
+		}
+		DWORD       size = 0;
+		const auto* ymm  = static_cast<const M128A*>(LocateXStateFeature(native, XSTATE_AVX, &size));
+		if (ymm == nullptr || size < (index + 1u) * sizeof(M128A)) {
+			return false;
+		}
+		std::memcpy(out, ymm + index, sizeof(M128A));
+		return true;
+	}
 #elif defined(__APPLE__)
 	ucontext_t* native;
 
@@ -524,6 +545,10 @@ struct Context {
 			std::memset(state + 576 + index * 16, 0, 16);
 		}
 	}
+#endif
+
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+	[[nodiscard]] bool ReadUpperYmm(uint8_t /*index*/, void* /*out*/) const { return false; }
 #endif
 
 	void LoadGprs(uint64_t (&gpr)[16]) const {
@@ -899,6 +924,208 @@ bool DecodeStore(void* native_context, uint32_t& width, bool& write_only) {
 	width      = store->size / 8u;
 	write_only = (store->actions & ZYDIS_OPERAND_ACTION_MASK_READ) == 0;
 	return true;
+}
+
+static bool IsPlainVectorMove(ZydisMnemonic mnemonic) {
+	switch (mnemonic) {
+		case ZYDIS_MNEMONIC_MOVD:
+		case ZYDIS_MNEMONIC_MOVQ:
+		case ZYDIS_MNEMONIC_MOVSS:
+		case ZYDIS_MNEMONIC_MOVSD:
+		case ZYDIS_MNEMONIC_MOVUPS:
+		case ZYDIS_MNEMONIC_MOVUPD:
+		case ZYDIS_MNEMONIC_MOVAPS:
+		case ZYDIS_MNEMONIC_MOVAPD:
+		case ZYDIS_MNEMONIC_MOVDQU:
+		case ZYDIS_MNEMONIC_MOVDQA:
+		case ZYDIS_MNEMONIC_MOVNTPS:
+		case ZYDIS_MNEMONIC_MOVNTPD:
+		case ZYDIS_MNEMONIC_MOVNTDQ:
+		case ZYDIS_MNEMONIC_VMOVD:
+		case ZYDIS_MNEMONIC_VMOVQ:
+		case ZYDIS_MNEMONIC_VMOVSS:
+		case ZYDIS_MNEMONIC_VMOVSD:
+		case ZYDIS_MNEMONIC_VMOVUPS:
+		case ZYDIS_MNEMONIC_VMOVUPD:
+		case ZYDIS_MNEMONIC_VMOVAPS:
+		case ZYDIS_MNEMONIC_VMOVAPD:
+		case ZYDIS_MNEMONIC_VMOVDQU:
+		case ZYDIS_MNEMONIC_VMOVDQA:
+		case ZYDIS_MNEMONIC_VMOVNTPS:
+		case ZYDIS_MNEMONIC_VMOVNTPD:
+		case ZYDIS_MNEMONIC_VMOVNTDQ: return true;
+		default: return false;
+	}
+}
+
+// The bytes a plain store writes, taken from its register or immediate operand.
+static bool ReadStoreSource(const Context& context, const ZydisDecodedInstruction& instruction,
+                            const ZydisDecodedOperand& source, uint32_t size, uint8_t* out) {
+	if (source.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+		if (instruction.mnemonic != ZYDIS_MNEMONIC_MOV || size > 8) {
+			return false;
+		}
+		const uint64_t value = source.imm.value.u; // Sign-extended when the encoding is.
+		std::memcpy(out, &value, size);
+		return true;
+	}
+	if (source.type != ZYDIS_OPERAND_TYPE_REGISTER) {
+		return false;
+	}
+	const auto reg_class = ZydisRegisterGetClass(source.reg.value);
+	const auto id        = ZydisRegisterGetId(source.reg.value);
+	if (id < 0) {
+		return false;
+	}
+	if (instruction.mnemonic == ZYDIS_MNEMONIC_MOV || instruction.mnemonic == ZYDIS_MNEMONIC_MOVNTI ||
+	    instruction.mnemonic == ZYDIS_MNEMONIC_MOVD || instruction.mnemonic == ZYDIS_MNEMONIC_MOVQ ||
+	    instruction.mnemonic == ZYDIS_MNEMONIC_VMOVD || instruction.mnemonic == ZYDIS_MNEMONIC_VMOVQ) {
+		if (reg_class == ZYDIS_REGCLASS_GPR8) {
+			// Zydis lists AL CL DL BL, AH CH DH BH, SPL BPL SIL DIL, R8B to R15B.
+			const auto order = static_cast<uint32_t>(source.reg.value - ZYDIS_REGISTER_AL);
+			if (size != 1 || order >= 20) {
+				return false;
+			}
+			const bool     high  = order >= 4 && order < 8;
+			const auto     index = static_cast<uint8_t>(order < 4 ? order : order - 4);
+			const uint64_t whole = static_cast<uint64_t>(context.Gpr(index));
+			out[0] = static_cast<uint8_t>(high ? whole >> 8u : whole);
+			return true;
+		}
+		if (reg_class == ZYDIS_REGCLASS_GPR16 || reg_class == ZYDIS_REGCLASS_GPR32 ||
+		    reg_class == ZYDIS_REGCLASS_GPR64) {
+			if (id >= 16 || size > 8) {
+				return false;
+			}
+			const auto value = static_cast<uint64_t>(context.Gpr(static_cast<uint8_t>(id)));
+			std::memcpy(out, &value, size);
+			return true;
+		}
+	}
+	if (!IsPlainVectorMove(instruction.mnemonic) || id >= 16 ||
+	    (reg_class != ZYDIS_REGCLASS_XMM && reg_class != ZYDIS_REGCLASS_YMM)) {
+		return false;
+	}
+	const auto* xmm = context.Xmm(static_cast<uint8_t>(id));
+	if (xmm == nullptr) {
+		return false;
+	}
+	if (size <= 16) {
+		std::memcpy(out, xmm, size);
+		return true;
+	}
+	std::memcpy(out, xmm, 16);
+	return size == 32 && context.ReadUpperYmm(static_cast<uint8_t>(id), out + 16);
+}
+
+bool DecodeAccess(void* native_context, MemoryAccess& access) {
+	access = {};
+	if (native_context == nullptr) {
+		return false;
+	}
+	Context                 context {static_cast<decltype(Context::native)>(native_context)};
+	ZydisDecoder            decoder {};
+	ZydisDecodedInstruction instruction {};
+	ZydisDecodedOperand     operands[ZYDIS_MAX_OPERAND_COUNT] {};
+	if (!ZYAN_SUCCESS(
+	        ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64)) ||
+	    !ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, reinterpret_cast<const void*>(context.Rip()),
+	                                         ZYDIS_MAX_INSTRUCTION_LENGTH, &instruction,
+	                                         operands))) {
+		return false;
+	}
+	access.name   = ZydisMnemonicGetString(instruction.mnemonic);
+	access.length = instruction.length;
+	// String instructions step their registers and may repeat.
+	if (instruction.meta.category == ZYDIS_CATEGORY_STRINGOP ||
+	    instruction.mnemonic == ZYDIS_MNEMONIC_XLAT || instruction.address_width != 64) {
+		return false;
+	}
+	uint32_t memory_index = ZYDIS_MAX_OPERAND_COUNT;
+	for (uint32_t i = 0; i < instruction.operand_count; i++) {
+		if (operands[i].type != ZYDIS_OPERAND_TYPE_MEMORY) {
+			continue;
+		}
+		if (memory_index != ZYDIS_MAX_OPERAND_COUNT) {
+			return false;
+		}
+		memory_index = i;
+	}
+	if (memory_index == ZYDIS_MAX_OPERAND_COUNT) {
+		return false;
+	}
+	const auto& memory = operands[memory_index];
+	if (memory.mem.type != ZYDIS_MEMOP_TYPE_MEM || memory.size == 0 || memory.size % 8 != 0 ||
+	    memory.mem.segment == ZYDIS_REGISTER_FS || memory.mem.segment == ZYDIS_REGISTER_GS) {
+		return false;
+	}
+	ZydisRegisterContext registers {};
+	for (uint8_t i = 0; i < 16; ++i) {
+		registers.values[ZYDIS_REGISTER_RAX + i] = static_cast<uint64_t>(context.Gpr(i));
+	}
+	if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddressEx(&instruction, &memory, context.Rip(), &registers,
+	                                             &access.address))) {
+		return false;
+	}
+	access.size   = memory.size / 8u;
+	access.reads  = (memory.actions & ZYDIS_OPERAND_ACTION_MASK_READ) != 0;
+	access.writes = (memory.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) != 0;
+
+	if (memory_index == 0 && instruction.operand_count_visible == 2 && access.writes &&
+	    !access.reads && access.size <= access.value.size() &&
+	    (instruction.mnemonic == ZYDIS_MNEMONIC_MOV || instruction.mnemonic == ZYDIS_MNEMONIC_MOVNTI ||
+	     IsPlainVectorMove(instruction.mnemonic))) {
+		access.plain_store =
+		    ReadStoreSource(context, instruction, operands[1], access.size, access.value.data());
+	}
+	if (memory_index == 1 && instruction.operand_count_visible == 2 && !access.writes &&
+	    operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+	    (instruction.mnemonic == ZYDIS_MNEMONIC_MOV ||
+	     instruction.mnemonic == ZYDIS_MNEMONIC_MOVZX)) {
+		const auto reg_class = ZydisRegisterGetClass(operands[0].reg.value);
+		const auto id        = ZydisRegisterGetId(operands[0].reg.value);
+		if ((reg_class == ZYDIS_REGCLASS_GPR32 || reg_class == ZYDIS_REGCLASS_GPR64) && id >= 0 &&
+		    id < 16 && access.size <= 8) {
+			access.plain_load    = true;
+			access.load_register = static_cast<uint8_t>(id);
+		}
+	}
+
+	// Moving the base register must change nothing but the address. The stack pointer never moves:
+	// the exception that ends the step uses it.
+	const auto base = memory.mem.base;
+	if (ZydisRegisterGetClass(base) != ZYDIS_REGCLASS_GPR64 || base == ZYDIS_REGISTER_RSP ||
+	    memory.mem.index == base) {
+		return true;
+	}
+	bool replaced = false;
+	for (uint32_t i = 0; i < instruction.operand_count; i++) {
+		const auto& operand = operands[i];
+		if (operand.type != ZYDIS_OPERAND_TYPE_REGISTER ||
+		    ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, operand.reg.value) != base) {
+			continue;
+		}
+		if ((operand.actions & ZYDIS_OPERAND_ACTION_MASK_READ) != 0 ||
+		    (operand.actions & ZYDIS_OPERAND_ACTION_CONDWRITE) != 0 || operand.size < 32) {
+			return true;
+		}
+		replaced = true;
+	}
+	access.redirectable  = true;
+	access.base_replaced = replaced;
+	access.base_register = static_cast<uint8_t>(ZydisRegisterGetId(base));
+	access.base_value    = static_cast<uint64_t>(context.Gpr(access.base_register));
+	return true;
+}
+
+void SetRegister(void* native_context, uint8_t index, uint64_t value) {
+	Context context {static_cast<decltype(Context::native)>(native_context)};
+	context.Gpr(index) = value;
+}
+
+void SkipInstruction(void* native_context, size_t length) {
+	Context context {static_cast<decltype(Context::native)>(native_context)};
+	context.Advance(length);
 }
 
 void CompleteLoad(void* native_context, size_t length, uint32_t value) {

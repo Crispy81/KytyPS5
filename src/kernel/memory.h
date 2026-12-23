@@ -190,7 +190,7 @@ bool NoteGuestBlockWrite(void* native_context, const HistoryCallers& callers) no
 void                   InstallGpuResources(Graphics::RenderContext* renderer) noexcept;
 [[nodiscard]] bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr,
                                   void* native_context = nullptr) noexcept;
-[[nodiscard]] bool HandleGpuStep() noexcept;
+[[nodiscard]] bool HandleGpuStep(void* native_context) noexcept;
 
 int KYTY_SYSV_ABI KernelMapNamedFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags,
                                                const char* name);

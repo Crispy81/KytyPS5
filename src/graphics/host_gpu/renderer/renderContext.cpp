@@ -517,7 +517,16 @@ VideoOut::VideoOutDriver& RenderContext::GetVideoOut() const {
 	return *m_video_out;
 }
 
-bool RenderContext::HandleStep() noexcept {
+bool RenderContext::HandleStep(void* native_context) noexcept {
+	uint64_t vaddr = 0;
+	uint64_t size  = 0;
+	if (m_buffer_cache.EndSharedStep(native_context, vaddr, size)) {
+		if (size != 0) {
+			m_texture_cache.InvalidateMemory(vaddr, size);
+			m_image_heap.InvalidateMemory(vaddr, size);
+		}
+		return true;
+	}
 	return m_buffer_cache.EndPreciseAccess();
 }
 
@@ -532,6 +541,21 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr,
 	// The access retries once the image write-backs over its page land.
 	if (WaitWriteBacks(fault_vaddr, fault_size)) {
 		return true;
+	}
+	// KYTY_SHARED_ACCESS: an access to a page with GPU-written bytes that does not need them is
+	// made through the page's writable alias, and the page stays closed. What is left waits below.
+	BufferCache::SharedWait shared_wait;
+	if (native_context != nullptr && access != PageFaultAccess::Execute &&
+	    !GuestGpu::IsGpuThread() && !CommandScheduler::InDeferredOperation() &&
+	    BufferCache::SharedAccessWatched()) {
+		if (m_buffer_cache.TrySharedAccess(
+		        fault_vaddr, access == PageFaultAccess::Write, native_context, shared_wait,
+		        [this](uint64_t vaddr, uint64_t size) {
+			        m_texture_cache.InvalidateMemory(vaddr, size);
+			        m_image_heap.InvalidateMemory(vaddr, size);
+		        })) {
+			return true;
+		}
 	}
 	// KYTY_PRECISE_FAULTS=1: an access to bytes the GPU did not write runs with its page open
 	// for one instruction, rather than waiting on the GPU for the page's other bytes.

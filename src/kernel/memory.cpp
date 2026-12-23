@@ -1615,8 +1615,8 @@ bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr,
 	       g_gpu_resources->HandleFault(access, fault_vaddr, native_context);
 }
 
-bool HandleGpuStep() noexcept {
-	return g_gpu_resources != nullptr && g_gpu_resources->HandleStep();
+bool HandleGpuStep(void* native_context) noexcept {
+	return g_gpu_resources != nullptr && g_gpu_resources->HandleStep(native_context);
 }
 
 struct PrtAperture {
