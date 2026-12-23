@@ -82,6 +82,14 @@ int DirectReadLevel() {
 	return level;
 }
 
+int BdaReadsLevel() {
+	static const int level = [] {
+		const char* text = std::getenv("KYTY_BDA_READS");
+		return text == nullptr || ZeroCopyRequested() ? 0 : std::clamp(std::atoi(text), 0, 2);
+	}();
+	return level;
+}
+
 bool MappedGuestBuffers() {
 	return BarReadbackEnabled() || DirectReadLevel() != 0;
 }

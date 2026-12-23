@@ -363,6 +363,14 @@ void BufferCache::ChangeRegister(BufferId id) {
 		for (uint64_t i = 0; i < size_pages; ++i) {
 			addresses.push_back(buffer.BufferDeviceAddress() + (i << CACHING_PAGEBITS));
 		}
+		if (BdaReadsLevel() != 0) {
+			m_bda_reads.Own(pages.first, pages.last_exclusive, BdaFrame());
+			for (uint64_t i = 0; i < size_pages; ++i) {
+				if (BdaReads::Tagged(m_bda_reads.StateOf(pages.first + i))) {
+					addresses[i] |= 1u; // Shaders report a read of the page.
+				}
+			}
+		}
 		WriteDataBuffer(m_bda_pagetable_buffer, table_offset,
 		                addresses.data(), addresses.size() * sizeof(vk::DeviceAddress));
 		QueueBdaSync(buffer.CpuAddress(), buffer.Size());
@@ -370,6 +378,9 @@ void BufferCache::ChangeRegister(BufferId id) {
 		m_buffers.erase(m_buffers.find(buffer.CpuAddress()));
 		m_total_used_memory -= buffer.Size();
 		m_lru_cache.Free(buffer.lru_id);
+		if (BdaReadsLevel() != 0) {
+			m_bda_reads.Disown(pages.first, pages.last_exclusive);
+		}
 		m_bda_pagetable_buffer.Fill(table_offset,
 		                            size_pages * sizeof(vk::DeviceAddress), 0);
 		if (BdaFallbackRequested()) {
@@ -2907,6 +2918,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	KYTY_HOST_SCOPE("buf.obtain");
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
 	ApplyCpuPatches();
+	if (is_written) {
+		ReleaseSkippedPages(vaddr, size);
+	}
+	if (m_bda_sampling) {
+		m_bda_sample_bound.Add(vaddr, size);
+	}
 	if (!is_written && g_address_watch.end != 0) {
 		g_watch_last_read = {vaddr, size, m_memory_tracker.IsRegionGpuModified(vaddr, size)};
 	}
@@ -3543,6 +3560,7 @@ void BufferCache::NoteCommandWrite(uint64_t vaddr, uint64_t size, const void* da
 		std::memcpy(&value, data, sizeof(value));
 		m_command_writes[(vaddr >> 2u) % m_command_writes.size()] = {vaddr, value};
 	}
+	KeepBdaPages(vaddr, size, false);
 	// The page may be open since a game thread's write, so this store did not fault.
 	if (BdaEpochEnabled()) {
 		QueueBdaSync(vaddr, size);
@@ -3588,6 +3606,7 @@ void BufferCache::ReportBda() {
 	};
 	ReportCopyBuffer(elapsed);
 	ReportDirectRead(elapsed);
+	ReportBdaReads(elapsed);
 	const auto epochs = m_guest_epoch - std::exchange(s.epoch, m_guest_epoch);
 	LOGF("BdaSync: epochs %.0f/s (CPU waits %.0f/s, GPU waits %.0f/s), syncs %.0f/s, with uploads %.0f/s, "
 	     "due again %.0f/s, pages %.0f/s in %.0f runs/s %.1f MiB/s, bulk %.1f MiB/s | pages synced "
@@ -3612,7 +3631,17 @@ void BufferCache::ReportBda() {
 	     rate(s.older_frame), rate(s.first_time));
 }
 
+// The guest bytes a left-out page's entry points at may be others from here on.
+void BufferCache::QueueBdaRemap(uint64_t vaddr, uint64_t size) {
+	if (BdaReadsLevel() != 1 || size == 0) {
+		return;
+	}
+	std::lock_guard lock(m_bda_remapped_mutex);
+	m_bda_remapped.Add(vaddr, size);
+}
+
 void BufferCache::QueueBdaFallback(uint64_t vaddr, uint64_t size) {
+	QueueBdaRemap(vaddr, size);
 	if (!BdaFallbackRequested()) {
 		return;
 	}
@@ -3623,6 +3652,7 @@ void BufferCache::QueueBdaFallback(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::ClearBdaFallback(uint64_t vaddr, uint64_t size) {
+	QueueBdaRemap(vaddr, size);
 	if (!BdaFallbackRequested()) {
 		return;
 	}
@@ -3640,7 +3670,6 @@ void BufferCache::ClearBdaFallback(uint64_t vaddr, uint64_t size) {
 void BufferCache::WriteBdaFallback(uint64_t vaddr, uint64_t size, bool clear) {
 	const auto begin      = Common::AlignDown(vaddr, CACHING_PAGESIZE);
 	const auto end        = Common::AlignUp(vaddr + size, CACHING_PAGESIZE);
-	const auto store_base = LibKernel::Memory::BackingAliasBase();
 	std::vector<vk::DeviceAddress> run;
 	uint64_t                       run_start = 0;
 	const auto flush = [&] {
@@ -3658,11 +3687,8 @@ void BufferCache::WriteBdaFallback(uint64_t vaddr, uint64_t size, bool clear) {
 		}
 		vk::DeviceAddress entry = 0;
 		if (!clear) {
-			const auto alias = LibKernel::Memory::ContiguousBackingAlias(page, CACHING_PAGESIZE);
-			const auto address = alias != 0 && ((alias - store_base) & (CACHING_PAGESIZE - 1)) == 0
-			                         ? BackingDeviceAddress(m_graphics, alias)
-			                         : vk::DeviceAddress {0};
-			if (address != 0 && (address & 3u) == 0) {
+			const auto address = GuestPageAddress(page);
+			if (address != 0) {
 				entry = address | 1u;
 				m_bda_fallback_pages++;
 			}
@@ -3675,7 +3701,248 @@ void BufferCache::WriteBdaFallback(uint64_t vaddr, uint64_t size, bool clear) {
 	flush();
 }
 
+namespace {
+// GPU thread, since the last report. Pages are of 4 KiB unless named otherwise.
+struct BdaReadStats {
+	uint64_t reports = 0, returned = 0, entries = 0, writes = 0;
+	uint64_t skips = 0, left_out = 0, refused = 0, gpu_bytes = 0; // Guest pages of 16 KiB.
+	// Level 2: uploaded pages by what is known of them, and the uploaded runs.
+	uint64_t watching = 0, read = 0, kept = 0, unowned = 0, unread = 0, unread_gpu = 0;
+	uint64_t unread_no_import = 0, runs = 0, runs_unread = 0;
+	uint64_t sampled = 0, sampled_bound = 0;
+};
+BdaReadStats g_bda_read_stats;
+} // namespace
+
+vk::DeviceAddress BufferCache::GuestPageAddress(uint64_t vaddr) {
+	const auto alias = LibKernel::Memory::ContiguousBackingAlias(vaddr, CACHING_PAGESIZE);
+	if (alias == 0 ||
+	    ((alias - LibKernel::Memory::BackingAliasBase()) & (CACHING_PAGESIZE - 1)) != 0) {
+		return 0;
+	}
+	const auto address = BackingDeviceAddress(m_graphics, alias);
+	return (address & 3u) == 0 ? address : vk::DeviceAddress {0};
+}
+
+bool BufferCache::NoteBdaRead(uint64_t vaddr) {
+	if (BdaReadsLevel() == 0) {
+		return false;
+	}
+	const bool owned =
+	    m_bda_reads.NoteRead(vaddr >> CACHING_PAGEBITS, BdaFrame(), [this](uint64_t page) {
+		    g_bda_read_stats.returned++;
+		    QueueBdaSync(page << CACHING_PAGEBITS, CACHING_PAGESIZE);
+	    });
+	g_bda_read_stats.reports += owned ? 1u : 0u;
+	return owned;
+}
+
+void BufferCache::ReleaseSkippedPages(uint64_t vaddr, uint64_t size) {
+	if (BdaReadsLevel() == 0 || size == 0) {
+		return;
+	}
+	m_bda_reads.Release(vaddr >> CACHING_PAGEBITS, ((vaddr + size - 1) >> CACHING_PAGEBITS) + 1,
+	                    BdaFrame(), [this](uint64_t page) {
+		                    QueueBdaSync(page << CACHING_PAGEBITS, CACHING_PAGESIZE);
+	                    });
+}
+
+void BufferCache::KeepBdaPages(uint64_t vaddr, uint64_t size, bool forever) {
+	if (BdaReadsLevel() == 0 || size == 0) {
+		return;
+	}
+	m_bda_reads.Keep(vaddr >> CACHING_PAGEBITS, ((vaddr + size - 1) >> CACHING_PAGEBITS) + 1,
+	                 BdaFrame(), forever, [this](uint64_t page) {
+		                 QueueBdaSync(page << CACHING_PAGEBITS, CACHING_PAGESIZE);
+	                 });
+}
+
+// Whether the page a game write queued stays out of this upload.
+bool BufferCache::SkipBdaPage(uint64_t page) {
+	const auto use = m_bda_reads.Check(page, BdaFrame());
+	if (use == BdaReads::Use::Skipped) {
+		g_bda_read_stats.left_out++;
+		return true;
+	}
+	if (use != BdaReads::Use::Unread || BdaReadsLevel() != 1) {
+		return false;
+	}
+	const auto vaddr = page << CACHING_PAGEBITS;
+	if (m_memory_tracker.IsRegionGpuModified(vaddr, CACHING_PAGESIZE)) {
+		g_bda_read_stats.gpu_bytes++;
+		return false;
+	}
+	if (GuestPageAddress(vaddr) == 0) {
+		g_bda_read_stats.refused++;
+		KeepBdaPages(vaddr, CACHING_PAGESIZE, false);
+		return false;
+	}
+	m_bda_reads.Skip(page, BdaFrame());
+	g_bda_read_stats.skips++;
+	g_bda_read_stats.left_out++;
+	return true;
+}
+
+// Points the changed pages' table entries at their buffer or at guest memory, in one copy.
+void BufferCache::WriteChangedBdaEntries() {
+	if (!m_bda_reads.HasChanges()) {
+		return;
+	}
+	KYTY_HOST_SCOPE("bda.entries");
+	std::vector<vk::DeviceAddress> entries;
+	std::vector<vk::BufferCopy>    regions;
+	for (const auto page: m_bda_reads.TakeChanged()) {
+		const auto  state = m_bda_reads.StateOf(page);
+		const auto* owner = m_page_table.Find(page);
+		if (state == BdaReads::State::None || owner == nullptr || !*owner) {
+			continue; // Unregistering wrote the entry.
+		}
+		const auto        vaddr  = page << CACHING_PAGEBITS;
+		const auto&       buffer = m_slot_buffers[*owner];
+		vk::DeviceAddress entry  = buffer.BufferDeviceAddress() + (vaddr - buffer.CpuAddress());
+		if (state == BdaReads::State::Watched) {
+			entry |= 1u;
+		} else if (state == BdaReads::State::Skipped) {
+			if (const auto address = GuestPageAddress(vaddr); address != 0) {
+				entry = address | 1u;
+			} else {
+				KeepBdaPages(vaddr, CACHING_PAGESIZE, false);
+			}
+		}
+		const auto source = entries.size() * sizeof(vk::DeviceAddress);
+		const auto target = PageIndex(vaddr) * sizeof(vk::DeviceAddress);
+		entries.push_back(entry);
+		if (!regions.empty() && regions.back().dstOffset + regions.back().size == target) {
+			regions.back().size += sizeof(vk::DeviceAddress);
+		} else {
+			regions.emplace_back(source, target, sizeof(vk::DeviceAddress));
+		}
+	}
+	if (entries.empty()) {
+		return;
+	}
+	g_bda_read_stats.entries += entries.size();
+	g_bda_read_stats.writes++;
+	const auto offset = m_staging_buffer.Copy(entries.data(), entries.size() * sizeof(entries[0]), 8);
+	for (auto& region: regions) {
+		region.srcOffset += offset;
+	}
+	m_scheduler.EndRendering();
+	const auto              command = m_scheduler.Current().Handle();
+	const vk::MemoryBarrier before {
+	    .srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
+	    .dstAccessMask = vk::AccessFlagBits::eTransferWrite};
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                        vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
+	                        1, &before, 0, nullptr, 0, nullptr);
+	command.copyBuffer(m_staging_buffer.Handle(), m_bda_pagetable_buffer.Handle(),
+	                   static_cast<uint32_t>(regions.size()), regions.data());
+	const vk::MemoryBarrier after {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+	                               .dstAccessMask = vk::AccessFlagBits::eMemoryRead |
+	                                                vk::AccessFlagBits::eMemoryWrite};
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                        vk::PipelineStageFlagBits::eAllCommands,
+	                        vk::DependencyFlagBits::eByRegion, 1, &after, 0, nullptr, 0, nullptr);
+}
+
+// KYTY_BDA_READS=2: sorts the pages of an uploaded run by whether shaders read them.
+void BufferCache::MeasureBdaRun(uint64_t vaddr, uint64_t size) {
+	auto& stats  = g_bda_read_stats;
+	bool  unread = true;
+	stats.runs++;
+	for (auto begin = vaddr; begin < vaddr + size;) {
+		const auto page  = begin >> CACHING_PAGEBITS;
+		const auto end   = std::min((page + 1) << CACHING_PAGEBITS, vaddr + size);
+		const auto count = (end - begin) / TRACKER_PAGE_SIZE;
+		const auto use   = m_bda_reads.Check(page, BdaFrame());
+		auto*      field = &stats.unowned;
+		switch (use) {
+			case BdaReads::Use::Watching: field = &stats.watching; break;
+			case BdaReads::Use::Read: field = &stats.read; break;
+			case BdaReads::Use::Kept: field = &stats.kept; break;
+			case BdaReads::Use::Unread: {
+				const auto start = page << CACHING_PAGEBITS;
+				field = m_memory_tracker.IsRegionGpuModified(start, CACHING_PAGESIZE) ? &stats.unread_gpu
+				        : LibKernel::Memory::ContiguousBackingAlias(start, CACHING_PAGESIZE) == 0
+				            ? &stats.unread_no_import
+				            : &stats.unread;
+				break;
+			}
+			default: break;
+		}
+		*field += count;
+		if (field != &stats.unread) {
+			unread = false;
+		} else if (m_bda_sampling) {
+			m_bda_sample_unread.Add(begin, end - begin);
+		}
+		begin = end;
+	}
+	stats.runs_unread += unread ? 1u : 0u;
+}
+
+// KYTY_BDA_READS=2: how many pages that could be left out ordinary bindings use in the same frame;
+// their upload would only move there.
+void BufferCache::SampleBdaBindings() {
+	const bool sampling = BdaFrame() % 16u == 0;
+	if (m_bda_sampling && !sampling) {
+		m_bda_sample_unread.ForEach([this](uint64_t begin, uint64_t end) {
+			for (auto page = begin; page < end; page += TRACKER_PAGE_SIZE) {
+				g_bda_read_stats.sampled++;
+				g_bda_read_stats.sampled_bound +=
+				    m_bda_sample_bound.Intersects(page, TRACKER_PAGE_SIZE) ? 1u : 0u;
+			}
+		});
+		m_bda_sample_unread = {};
+		m_bda_sample_bound  = {};
+	}
+	m_bda_sampling = sampling;
+}
+
+void BufferCache::ReportBdaReads(double seconds) {
+	if (BdaReadsLevel() == 0) {
+		return;
+	}
+	const auto s     = std::exchange(g_bda_read_stats, {});
+	const auto rate  = [seconds](uint64_t value) { return static_cast<double>(value) / seconds; };
+	const auto pages = s.watching + s.read + s.kept + s.unowned + s.unread + s.unread_gpu +
+	                   s.unread_no_import;
+	const auto share = [](uint64_t part, uint64_t whole) {
+		return whole == 0 ? 0.0 : 100.0 * static_cast<double>(part) / static_cast<double>(whole);
+	};
+	LOGF("BdaReads: level %d, read reports %.0f/s, table entries %.0f/s in %.0f writes/s | left out now "
+	     "%zu pages of 16 KiB (new %.0f/s, back after a read %.0f/s), kept out of uploads %.0f/s, not "
+	     "possible: GPU bytes %.0f/s, no import %.0f/s\n",
+	     BdaReadsLevel(), rate(s.reports), rate(s.entries), rate(s.writes), m_bda_reads.SkippedCount(),
+	     rate(s.skips), rate(s.returned), rate(s.left_out), rate(s.gpu_bytes), rate(s.refused));
+	if (BdaReadsLevel() == 2) {
+		LOGF("BdaReads: uploaded pages %.0f/s: could stay out %.1f%% | read by shaders %.1f%%, still "
+		     "watched %.1f%%, kept %.1f%%, GPU bytes %.1f%%, no import %.1f%%, no buffer %.1f%% | runs "
+		     "%.0f/s, wholly able to stay out %.1f%% | of those pages also bound in the frame %.1f%% of "
+		     "%" PRIu64 "\n",
+		     rate(pages), share(s.unread, pages), share(s.read, pages), share(s.watching, pages),
+		     share(s.kept, pages), share(s.unread_gpu, pages), share(s.unread_no_import, pages),
+		     share(s.unowned, pages), rate(s.runs), share(s.runs_unread, s.runs),
+		     share(s.sampled_bound, s.sampled), s.sampled);
+	}
+}
+
 void BufferCache::SynchronizeBda(const RangeSet& mapped) {
+	if (BdaReadsLevel() == 2) {
+		SampleBdaBindings();
+	} else if (BdaReadsLevel() == 1) {
+		const auto remapped = [this] {
+			std::lock_guard lock(m_bda_remapped_mutex);
+			return std::exchange(m_bda_remapped, {});
+		}();
+		remapped.ForEach(
+		    [this](uint64_t begin, uint64_t end) { ReleaseSkippedPages(begin, end - begin); });
+	}
+	CollectBda(mapped);
+	WriteChangedBdaEntries();
+}
+
+void BufferCache::CollectBda(const RangeSet& mapped) {
 	ApplyCpuPatches();
 	if (BdaFallbackRequested()) {
 		const auto fallback = [this] {
@@ -3725,7 +3992,7 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 	std::vector<vk::BufferCopy> copies;
 	std::vector<BufferUpload>   uploads;
 	uint64_t                    total_size = 0;
-	const auto collect = [&](uint64_t begin, uint64_t end) {
+	const auto collect_all = [&](uint64_t begin, uint64_t end) {
 		g_bda_stats.ranges++;
 		g_bda_stats.range_bytes += end - begin;
 		mapped.ForEachInRange(begin, end - begin, [&](uint64_t start, uint64_t finish) {
@@ -3759,6 +4026,25 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 				}
 			}
 		});
+	};
+	const auto collect = [&](uint64_t begin, uint64_t end) {
+		if (BdaReadsLevel() != 1) {
+			collect_all(begin, end);
+			return;
+		}
+		// Pages left out stay open and CPU-written: a binding that uses them uploads them.
+		for (auto page = begin >> CACHING_PAGEBITS; (page << CACHING_PAGEBITS) < end; ++page) {
+			if (!SkipBdaPage(page)) {
+				continue;
+			}
+			if (const auto start = page << CACHING_PAGEBITS; begin < start) {
+				collect_all(begin, start);
+			}
+			begin = std::min(end, (page + 1) << CACHING_PAGEBITS);
+		}
+		if (begin < end) {
+			collect_all(begin, end);
+		}
 	};
 	{
 		KYTY_HOST_SCOPE("bda.collect"); // Protects the pages again.
@@ -3799,6 +4085,18 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 	}
 	if (copies.empty()) {
 		return;
+	}
+	if (profiled && BdaReadsLevel() == 2) {
+		size_t index = 0;
+		for (const auto& upload: uploads) {
+			for (; index < upload.end; ++index) {
+				// Whole new buffers would hide the pages games keep writing, as in AddRun.
+				if (copies[index].size <= 1024 * 1024) {
+					MeasureBdaRun(upload.buffer->CpuAddress() + copies[index].dstOffset,
+					              copies[index].size);
+				}
+			}
+		}
 	}
 	g_bda_stats.uploads++;
 	KYTY_HOST_SCOPE("bda.upload");

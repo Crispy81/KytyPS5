@@ -1,5 +1,6 @@
 #include "common/hostException.h"
 #include "common/virtualMemory.h"
+#include "graphics/host_gpu/bdaReads.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/writeTimes.h"
@@ -41,6 +42,7 @@
 
 namespace {
 
+using Libs::Graphics::BdaReads;
 using Libs::Graphics::GuestRange;
 using Libs::Graphics::MemoryTracker;
 using Libs::Graphics::PageManager;
@@ -323,6 +325,69 @@ void TestWriteTimes() {
     Check(!known || expected == 1 || found == expected,
           "an unfinished write keeps its own tick");
   }
+}
+
+void TestBdaReads() {
+  using State = BdaReads::State;
+  using Use = BdaReads::Use;
+  constexpr uint32_t Observe = BdaReads::ObserveFrames;
+  constexpr uint32_t Hold = BdaReads::HoldFrames;
+  BdaReads reads;
+  std::vector<uint64_t> resumed;
+  const auto resume = [&resumed](uint64_t page) { resumed.push_back(page); };
+
+  Check(!reads.NoteRead(5, 0, resume) && reads.Check(5, 0) == Use::Unowned,
+        "a page without a buffer is not tracked");
+  reads.Own(4, 8, 10);
+  Check(!reads.HasChanges() && reads.Check(4, 10) == Use::Watching &&
+            reads.Check(4, 10 + Observe - 1) == Use::Watching &&
+            reads.Check(4, 10 + Observe) == Use::Unread,
+        "a page counts as unread only after the observation time");
+
+  // A read page loses its tag, is held, then is watched again.
+  Check(reads.NoteRead(5, 20, resume) && reads.StateOf(5) == State::Read &&
+            reads.TakeChanged() == std::vector<uint64_t>{5} && resumed.empty(),
+        "a read removes the tag");
+  Check(reads.Check(5, 20 + Hold - 1) == Use::Read && !reads.HasChanges() &&
+            reads.Check(5, 20 + Hold) == Use::Watching &&
+            reads.TakeChanged() == std::vector<uint64_t>{5} &&
+            reads.Check(5, 20 + Hold + Observe - 1) == Use::Watching,
+        "a held page is watched for the whole time again");
+
+  // A left-out page comes back on a read, a release and a keep, each time uploading again.
+  reads.Skip(4, 200);
+  reads.Skip(6, 200);
+  reads.Skip(7, 200);
+  Check(reads.SkippedCount() == 3 && reads.Check(4, 9000) == Use::Skipped &&
+            reads.TakeChanged() == std::vector<uint64_t>{4, 6, 7},
+        "skipped pages stay out");
+  Check(reads.NoteRead(4, 210, resume) && resumed == std::vector<uint64_t>{4} &&
+            reads.StateOf(4) == State::Read,
+        "a read brings a skipped page back");
+  reads.Release(0, 7, 220, resume);
+  Check(resumed == std::vector<uint64_t>{4, 6} && reads.StateOf(6) == State::Watched &&
+            reads.Check(6, 220 + Observe - 1) == Use::Watching,
+        "a release brings back only the pages in range");
+  reads.Keep(7, 8, 230, false, resume);
+  Check(resumed == std::vector<uint64_t>{4, 6, 7} && reads.SkippedCount() == 0 &&
+            reads.TakeChanged() == std::vector<uint64_t>{4, 6, 7},
+        "a keep brings a skipped page back");
+  Check(reads.NoteRead(7, 231, resume) && reads.StateOf(7) == State::Kept,
+        "a late report leaves a kept page alone");
+  reads.Skip(7, 232);
+  Check(reads.StateOf(7) == State::Kept && reads.Check(7, 230 + Hold) == Use::Watching,
+        "a held page cannot be skipped, but is watched again later");
+
+  // Kept for good: also under the next buffer.
+  reads.Keep(4, 5, 300, true, resume);
+  Check(reads.Check(4, 300 + 2 * Hold) == Use::Kept, "a page kept for good stays");
+  reads.Skip(6, 400);
+  reads.Disown(4, 8);
+  Check(reads.SkippedCount() == 0 && reads.StateOf(6) == State::None,
+        "a removed buffer leaves nothing skipped");
+  reads.Own(4, 8, 500);
+  Check(reads.StateOf(4) == State::Kept && reads.StateOf(6) == State::Watched,
+        "a new buffer keeps the page and watches the rest");
 }
 
 void TestRangeSet() {
@@ -1348,6 +1413,7 @@ int main(int argc, char **argv) {
   TestGuestRange();
   TestRangeSet();
   TestWriteTimes();
+  TestBdaReads();
   TestQueriesDoNotRequireMappedOwnership();
   TestConcurrentRegionPublication();
   TestCpuDirtyUpload();

@@ -38,6 +38,10 @@ enum class MemoryUsage : uint8_t {
 // queue. 0 (default): off. 1: on. 2: off, but each read it would make is compared with the copied
 // bytes. Without mappable video memory (resizable BAR) the copy stays.
 [[nodiscard]] int  DirectReadLevel();
+// KYTY_BDA_READS: 0 uploads every page the game wrote before a shader that reads raw addresses; 1
+// leaves out the pages such shaders have not read for a while (needs VK_EXT_external_memory_host);
+// 2 uploads all and measures how many are read.
+[[nodiscard]] int  BdaReadsLevel();
 // Guest buffers go to mapped video memory where the device has it, and submissions make their
 // writes visible there.
 [[nodiscard]] bool MappedGuestBuffers();

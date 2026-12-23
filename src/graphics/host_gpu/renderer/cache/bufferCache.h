@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "graphics/host_gpu/bdaReads.h"
 #include "graphics/host_gpu/writeTimes.h"
 
 #include <string_view>
@@ -157,6 +158,12 @@ public:
 	// GPU thread: an unmapped range's pages without a buffer read zero again.
 	void ClearBdaFallback(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] static int BdaPinMode();
+	// KYTY_BDA_READS. GPU thread. A shader reported reading the page through a raw address; false
+	// when no buffer owns it.
+	bool NoteBdaRead(uint64_t vaddr);
+	// Pages left out of the uploads in the range are uploaded again: the GPU writes there, or other
+	// memory may be mapped.
+	void ReleaseSkippedPages(uint64_t vaddr, uint64_t size);
 	// Experimental (KYTY_ASYNC_READBACKS=1): a guest CPU read of GPU-written memory starts
 	// the download and returns at once with the bytes already in memory.
 	void ReadMemoryAsync(uint64_t vaddr, uint64_t size);
@@ -433,6 +440,24 @@ private:
 	BufferMap                                         m_buffers;
 	PageTable                                         m_page_table;
 	void       WriteBdaFallback(uint64_t vaddr, uint64_t size, bool clear);
+	// The device address of the guest's own bytes of a page, or zero.
+	[[nodiscard]] vk::DeviceAddress GuestPageAddress(uint64_t vaddr);
+	BdaReads   m_bda_reads;
+	std::mutex m_bda_remapped_mutex;
+	RangeSet   m_bda_remapped; // Mapped or unmapped since the last synchronization; any thread.
+	void       QueueBdaRemap(uint64_t vaddr, uint64_t size);
+	// KYTY_BDA_READS=2, every 16th frame: pages that would be left out, and all ranges bound.
+	RangeSet   m_bda_sample_unread;
+	RangeSet   m_bda_sample_bound;
+	bool       m_bda_sampling = false;
+	void               CollectBda(const RangeSet& mapped);
+	[[nodiscard]] bool SkipBdaPage(uint64_t page);
+	void               KeepBdaPages(uint64_t vaddr, uint64_t size, bool forever);
+	void               WriteChangedBdaEntries();
+	void               MeasureBdaRun(uint64_t vaddr, uint64_t size);
+	void               SampleBdaBindings();
+	void               ReportBdaReads(double seconds);
+	[[nodiscard]] uint32_t BdaFrame() const { return static_cast<uint32_t>(m_gc_tick); }
 	std::mutex m_bda_fallback_mutex;
 	RangeSet   m_bda_fallback;
 	uint64_t   m_bda_fallback_pages  = 0;
@@ -514,6 +539,8 @@ private:
 		if (DirectReadLevel() != 0) {
 			m_write_times.Bind(vaddr, size);
 		}
+		// The buffer is newer than guest memory there, and nothing marks it.
+		KeepBdaPages(vaddr, size, true);
 	}
 	void ReportReadOrigins();
 	void ReportBda();
