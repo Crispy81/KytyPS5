@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/guestSync.h"
+#include "common/busyThreadSampler.h"
 #include "common/hostProfile.h"
 #include "common/threadSampler.h"
 #include "common/threadUsage.h"
@@ -541,6 +542,7 @@ void GuestGpu::ThreadRun(void* data) {
 	EXIT_IF(gpu == nullptr);
 	KYTY_PROFILER_THREAD("Thread_Gpu");
 	Common::ThreadSampler::StartForCurrentThread("gpu");
+	Common::BusyThreadSampler::Start();
 	Common::ThreadUsage::NameCurrentThread("kyty-gpu");
 	g_gpu_state = gpu;
 	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(); processor >= 0) {

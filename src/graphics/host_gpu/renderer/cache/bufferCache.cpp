@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/specGuard.h"
+#include "common/faultProfile.h"
 #include "common/hostProfile.h"
 
 #include "common/alignment.h"
@@ -945,6 +946,9 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, const
 		std::chrono::steady_clock::time_point start;
 		const char*                            reason;
 		~ProfileScope() {
+			if (dirty) {
+				::Common::FaultProfile::t_tags |= ::Common::FaultProfile::TagReadback;
+			}
 			g_readback_profile.Add(
 			    reason, vaddr, size, is_write, dirty,
 			    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1481,9 +1485,10 @@ constexpr uint64_t PredictBlockSize = 64 * 1024;
 constexpr uint64_t PredictHotFrames = 120; // Then one real readback has to confirm it.
 constexpr size_t   PredictMaxBlocks = 64;  // Per submission.
 
-bool SwitchOn(const char* name) {
+// On unless the switch says 0.
+bool SwitchNotOff(const char* name) {
 	const char* text = std::getenv(name);
-	return text != nullptr && *text != '\0' && *text != '0';
+	return text == nullptr || *text == '\0' || *text != '0';
 }
 
 struct CopyStats {
@@ -1511,14 +1516,15 @@ uint64_t NsSince(std::chrono::steady_clock::time_point start) {
 
 bool BufferCache::CopyReadbacks() {
 	// Mapped VRAM has its own off-thread path, and precise or zero-copy pages follow other rules.
+	// KYTY_OFFTHREAD_COPY=0 turns off predictions too: they are the same copies.
 	static const bool enabled =
-	    (SwitchOn("KYTY_OFFTHREAD_COPY") || SwitchOn("KYTY_PREDICT_READBACK")) &&
+	    SwitchNotOff("KYTY_OFFTHREAD_COPY") &&
 	    !BarReadbackEnabled() && !PreciseFaultsEnabled() && !ZeroCopyRequested();
 	return enabled;
 }
 
 bool BufferCache::PredictReadbacks() const {
-	static const bool enabled = CopyReadbacks() && SwitchOn("KYTY_PREDICT_READBACK");
+	static const bool enabled = CopyReadbacks() && SwitchNotOff("KYTY_PREDICT_READBACK");
 	return enabled;
 }
 

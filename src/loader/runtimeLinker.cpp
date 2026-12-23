@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/faultProfile.h"
 #include "common/file.h"
 #include "common/fpEnv.h"
 #include "common/hostException.h"
@@ -14,6 +15,7 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "kernel/fileSystem.h"
@@ -719,6 +721,11 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 	}
 
 	if (info->type == Common::HostException::ExceptionType::AccessViolation) {
+		if (Common::FaultProfile::Enabled() &&
+		    Common::FaultProfile::HandleProbe(info->access_violation_vaddr)) {
+			return true;
+		}
+		Common::FaultProfile::Scope profile(info->access_violation_vaddr, info->exception_address);
 		using CoreAccess = Common::HostException::AccessViolationType;
 		using GpuAccess  = Libs::Graphics::PageFaultAccess;
 		GpuAccess access;
@@ -728,6 +735,13 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			case CoreAccess::Execute: access = GpuAccess::Execute; break;
 			case CoreAccess::Unknown: return false;
 		}
+		{
+			using FaultKind       = Common::FaultProfile::Kind;
+			const bool gpu_thread = Libs::Graphics::GuestGpu::IsGpuThread();
+			profile.SetKind(access == GpuAccess::Write
+			                    ? (gpu_thread ? FaultKind::GpuThreadWrite : FaultKind::GameWrite)
+			                    : (gpu_thread ? FaultKind::GpuThreadRead : FaultKind::GameRead));
+		}
 		if (const auto length = Libs::Graphics::ShaderRecompiler::IR::SrtWalkerLoadLength(
 		        info->exception_address)) {
 			// The backing serves an SRT walker load, so false sharing with GPU-written bytes
@@ -735,6 +749,7 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			// reads zero.
 			uint32_t value = 0;
 			NoteWalkerFault();
+			profile.SetKind(Common::FaultProfile::Kind::WalkerLoad);
 			if (!Libs::LibKernel::Memory::TryReadBufferBacking(info->r10, &value, sizeof(value)) &&
 			    Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);

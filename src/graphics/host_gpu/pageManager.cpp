@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/pageManager.h"
 
 #include "common/alignment.h"
+#include "common/hostProfile.h"
 #include "common/virtualMemory.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "kernel/memory.h"
@@ -51,6 +52,10 @@ constexpr uint64_t REGION_PAGES = REGION_SIZE / PAGE_SIZE;
 class SpinGuard final {
 public:
 	explicit SpinGuard(std::atomic_flag& lock): m_lock(lock) {
+		if (!m_lock.test_and_set(std::memory_order_acquire)) {
+			return;
+		}
+		KYTY_HOST_SCOPE("pages.lock-wait");
 		while (m_lock.test_and_set(std::memory_order_acquire)) {
 #if defined(__x86_64__) || defined(_M_X64)
 			_mm_pause();
@@ -190,6 +195,11 @@ struct PageManager::Impl {
 	}
 
 	void Protect(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode) noexcept {
+		// Faults open pages; closing them again is what makes the next access fault.
+		static auto* const open_slot  = ::Common::HostProfile::Register("pages.protect-open");
+		static auto* const close_slot = ::Common::HostProfile::Register("pages.protect-close");
+		const ::Common::HostProfile::Scope scope(
+		    mode == Common::VirtualMemory::Mode::ReadWrite ? open_slot : close_slot);
 		if (!Libs::LibKernel::Memory::ProtectGuestHostMemory(vaddr, size, mode)) {
 			Fatal("address-space protection failed at 0x%016" PRIx64 ", mode=0x%08" PRIx32, vaddr,
 			      static_cast<uint32_t>(mode));

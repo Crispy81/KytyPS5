@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 
 #include "common/liveSwitches.h"
+#include "common/faultProfile.h"
 #include "common/hostProfile.h"
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -3491,12 +3492,19 @@ bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size)
 }
 
 void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
-	std::scoped_lock lock {m_lock};
+	std::unique_lock lock {m_lock, std::defer_lock};
+	{
+		KYTY_HOST_SCOPE("tex.invalidate-lock");
+		lock.lock();
+	}
 	const auto       page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
 	const auto       page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
 	Common::SmallVector<ImageId, 8> image_ids;
 	ForEachImageInRegion(page_begin, page_end - page_begin,
 	                     [&](ImageId id, Image&) { image_ids.push_back(id); });
+	if (!image_ids.empty()) {
+		::Common::FaultProfile::t_tags |= ::Common::FaultProfile::TagImage;
+	}
 	for (const auto id: image_ids) {
 		auto& owner = m_slot_images[id];
 		if (owner.Overlaps(address, size)) {

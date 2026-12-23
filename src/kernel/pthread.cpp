@@ -8,6 +8,7 @@
 #include "common/logging/log.h"
 #include "common/singleton.h"
 #include "common/stringUtils.h"
+#include "common/threadUsage.h"
 #include "common/threads.h"
 #include "common/timer.h"
 #include "kernel/memory.h"
@@ -3183,6 +3184,7 @@ static void* RunThread(void* arg) {
 	os_thread_id = GetHostThreadId();
 #endif
 	thread->host_thread_id = os_thread_id;
+	Common::ThreadUsage::NameCurrentThread(thread->name.c_str());
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 	// A thread created inside a guest signal handler starts with the dispatch signal blocked.
 	Common::HostException::SetGuestSignalDispatchBlocked(false);

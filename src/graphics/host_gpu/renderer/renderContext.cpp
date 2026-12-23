@@ -3,6 +3,7 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/hostException.h"
+#include "common/hostProfile.h"
 #include "loader/x64InstructionEmulator.h"
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -557,10 +558,18 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr,
 	}
 	if (access == PageFaultAccess::Write) {
 		WatchAddressLog("cpu-write-fault", fault_vaddr, fault_size, 0);
-		m_buffer_cache.InvalidateMemory(fault_vaddr, fault_size);
-		m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
+		{
+			KYTY_HOST_SCOPE("fault.write.buffers");
+			m_buffer_cache.InvalidateMemory(fault_vaddr, fault_size);
+		}
+		{
+			KYTY_HOST_SCOPE("fault.write.textures");
+			m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
+		}
+		KYTY_HOST_SCOPE("fault.write.heap");
 		m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
 	} else {
+		KYTY_HOST_SCOPE("fault.read");
 		static const bool async_readbacks = [] {
 			const char* text  = std::getenv("KYTY_ASYNC_READBACKS");
 			const char* relax = std::getenv("KYTY_RELAXED_SYNC");
@@ -581,6 +590,7 @@ bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
 	if (tick == 0) {
 		return false;
 	}
+	KYTY_HOST_SCOPE("fault.write-back-wait");
 	// The GPU thread can fault inside a draw, so it submits without running deferred operations.
 	if (GuestGpu::IsGpuThread()) {
 		m_command_scheduler.Wait(tick);

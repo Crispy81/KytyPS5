@@ -278,11 +278,11 @@ private:
 	                         bool& profile_dirty);
 	void WaitInflightPublished(uint64_t vaddr, uint64_t size);
 
-	// KYTY_OFFTHREAD_COPY (speed item 4a): a readback a game thread asked for is a copy the GPU
+	// KYTY_OFFTHREAD_COPY (speed item 4a, default on; 0 turns off 4b too): a readback a game thread asked for is a copy the GPU
 	// thread records and submits; the game thread waits for it, not the GPU thread. The priority
 	// thread publishes the bytes. The pages stay GPU-marked until FinishCopy, so nobody sees them
 	// before that. Unlike KYTY_OFFTHREAD_READBACK it needs no mapped VRAM.
-	// KYTY_PREDICT_READBACK (4b): the same copy, started before anyone asks.
+	// KYTY_PREDICT_READBACK (4b, default on): the same copy, started before anyone asks.
 	struct CopyOut {
 		uint64_t                 start = 0;
 		uint64_t                 end   = 0;

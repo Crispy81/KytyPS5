@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/guestSync.h"
+#include "common/faultProfile.h"
 #include "common/hostProfile.h"
 #include "common/threadUsage.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
@@ -395,6 +396,7 @@ void PerfLog() {
 			LOGF("HostProfile: %-28s %8.1f ms/s %9.0f/s\n", name, ms, count);
 		});
 	}
+	::Common::FaultProfile::Report(seconds);
 	const auto frames = ::Common::FrameTiming::Take();
 	LOGF("PerfLog: flips %.1f/s, GPU thread busy %.0f ms/s, GPU waits %.0f ms/s (%.0f/s), "
 	     "present %.0f ms/s, submits %.0f/s, draws %.0f/s, dispatches %.0f/s, faults %.0f/s, "

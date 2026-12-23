@@ -154,7 +154,7 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size,
 bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value, bool clean_only = false);
 // KYTY_SPEC_SRT=3: drops a word from the GPU thread's table of words read without waiting.
 void ForgetSpeculatedWalkerWord(uint64_t vaddr);
-// KYTY_WALKER_INLINE=1: generated walker code reads pages in the clean-page memo itself.
+// KYTY_WALKER_INLINE (default on; 0 for the old way): generated walker code reads pages in the clean-page memo itself.
 [[nodiscard]] bool WalkerInlineEnabled();
 // Trace: logs which path serves each SRT walker word on this thread while set.
 void SetWalkerTrace(bool enabled) noexcept;

@@ -1114,26 +1114,44 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	BuildHtileFromDepth(buffer, input_info.stage);
 	buffer.EndRendering();
 	KYTY_HOST_SCOPE("dispatch.bind");
+	// The steps of dispatch.bind, one after another.
+	std::optional<::Common::HostProfile::Scope> step;
+	const auto begin_step = [&step](::Common::HostProfile::Slot* slot) {
+		step.reset();
+		step.emplace(slot);
+	};
+	static auto* const pipeline_step = ::Common::HostProfile::Register("dispatch.bind.pipeline");
+	static auto* const prepare_step  = ::Common::HostProfile::Register("dispatch.bind.prepare");
+	static auto* const find_step     = ::Common::HostProfile::Register("dispatch.bind.find-buffers");
+	static auto* const images_step   = ::Common::HostProfile::Register("dispatch.bind.images");
+	static auto* const buffers_step  = ::Common::HostProfile::Register("dispatch.bind.buffers");
+	static auto* const commit_step   = ::Common::HostProfile::Register("dispatch.bind.commit");
+	begin_step(pipeline_step);
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
+	begin_step(prepare_step);
 	PrepareBindings(input_info.stage, bindings);
 	if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
 		std::copy(std::begin(input_info.dispatch_threads_num), std::end(input_info.dispatch_threads_num),
 		          bindings.shader_data.begin() + program.bindings.dispatch_thread_dword);
 	}
 	PreparedBindings* descriptor_stage = &bindings;
+	begin_step(find_step);
 	CacheDmaBases(m_context, input_info.stage);
 	FindBuffers(std::span {&descriptor_stage, 1u});
 	if (program.info.uses_dma) {
 		m_context.PrepareBda();
 	}
 	PrepareRayQuery(m_context, input_info.stage, bindings);
+	begin_step(images_step);
 	if (program.info.uses_image_heap) {
 		m_context.GetImageHeap().Rebind(*this);
 	}
 	RebindImages(bindings);
+	begin_step(buffers_step);
 	BindSharedMemory(m_context, input_info, bindings);
 	RebindBuffers(bindings);
+	begin_step(commit_step);
 
 	auto* spec_guard = m_context.GetBufferCache().GetSpecGuard();
 	if (spec_guard != nullptr && spec_guard->HasGuard()) {

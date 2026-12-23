@@ -1164,7 +1164,7 @@ bool TryReadWalkerWord(uint64_t vaddr, uint32_t* value, bool clean_only) {
 bool WalkerInlineEnabled() {
 	static const bool enabled = [] {
 		const char* text = std::getenv("KYTY_WALKER_INLINE");
-		return text != nullptr && *text != '\0' && *text != '0' &&
+		return (text == nullptr || *text == '\0' || *text != '0') &&
 		       Graphics::BufferCache::WalkerMemoLevel() >= 1;
 	}();
 	return enabled;
@@ -1193,7 +1193,7 @@ Graphics::ShaderRecompiler::IR::SrtWalkerFastMemo* ProvideWalkerFastMemo() {
 	return true;
 }();
 
-// KYTY_WALKER_HOOK=1 (speed item 3c, off by default): in games without KYTY_SPEC_SRT, walker
+// KYTY_WALKER_HOOK (speed item 3c, default on; 0 for the old way): in games without KYTY_SPEC_SRT, walker
 // loads call this instead of a plain load that faults on protected pages (TLOU1: ~100k faults/s,
 // each a host exception). It serves them as the fault handler does, without speculation: the
 // clean-page memo (KYTY_WALKER_INLINE), the buffer path, then guest memory itself; an address
@@ -1221,7 +1221,7 @@ uint32_t PlainWalkerLoad(uint64_t address) {
 Graphics::ShaderRecompiler::IR::SrtWalkerLoadHook ResolveWalkerHook() {
 	static const bool enabled = [] {
 		const char* text = std::getenv("KYTY_WALKER_HOOK");
-		return text != nullptr && *text != '\0' && *text != '0';
+		return text == nullptr || *text == '\0' || *text != '0';
 	}();
 	return enabled ? &PlainWalkerLoad : nullptr;
 }

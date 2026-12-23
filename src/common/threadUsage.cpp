@@ -61,11 +61,15 @@ void Log(double seconds) {
 	}
 	struct Row {
 		double      ms_per_s;
+		double      kernel; // The part spent in the host kernel: page faults, waits, protection.
 		DWORD       tid;
 		std::string name;
 	};
 	std::vector<Row>                    rows;
 	std::unordered_map<DWORD, uint64_t> current;
+	static std::unordered_map<DWORD, uint64_t> previous_kernel;
+	std::unordered_map<DWORD, uint64_t>        current_kernel;
+	double                                     total_kernel = 0;
 	double                              total = 0;
 	THREADENTRY32                       entry {};
 	entry.dwSize = sizeof(entry);
@@ -82,10 +86,18 @@ void Log(double seconds) {
 			const auto ticks = (uint64_t {kernel.dwHighDateTime} << 32u | kernel.dwLowDateTime) +
 			                   (uint64_t {user.dwHighDateTime} << 32u | user.dwLowDateTime);
 			current[entry.th32ThreadID] = ticks;
+			const auto kernel_ticks = uint64_t {kernel.dwHighDateTime} << 32u | kernel.dwLowDateTime;
+			current_kernel[entry.th32ThreadID] = kernel_ticks;
 			const auto it    = previous.find(entry.th32ThreadID);
 			const auto delta = it == previous.end() || ticks < it->second ? 0 : ticks - it->second;
 			const auto ms    = static_cast<double>(delta) / 1e4 / seconds; // 100 ns units
 			total += ms;
+			const auto kernel_it = previous_kernel.find(entry.th32ThreadID);
+			const auto kernel_ms =
+			    delta == 0 || kernel_it == previous_kernel.end() || kernel_ticks < kernel_it->second
+			        ? 0.0
+			        : static_cast<double>(kernel_ticks - kernel_it->second) / 1e4 / seconds;
+			total_kernel += kernel_ms;
 			if (ms >= 5.0) {
 				auto name = Describe(thread);
 				if (name.empty()) {
@@ -94,20 +106,22 @@ void Log(double seconds) {
 						name = named->second;
 					}
 				}
-				rows.push_back({ms, entry.th32ThreadID, std::move(name)});
+				rows.push_back({ms, kernel_ms, entry.th32ThreadID, std::move(name)});
 			}
 		}
 		CloseHandle(thread);
 	}
 	CloseHandle(snapshot);
-	previous = std::move(current);
+	previous        = std::move(current);
+	previous_kernel = std::move(current_kernel);
 	std::sort(rows.begin(), rows.end(),
 	          [](const Row& a, const Row& b) { return a.ms_per_s > b.ms_per_s; });
-	LOGF("ThreadUsage: %.0f ms/s CPU over all threads (1000 = one full core)\n", total);
+	LOGF("ThreadUsage: %.0f ms/s CPU over all threads (1000 = one full core), %.0f of it in the kernel\n",
+	     total, total_kernel);
 	for (size_t i = 0; i < std::min<size_t>(rows.size(), 16); i++) {
-		LOGF("ThreadUsage:   %6.0f ms/s tid=%-6lu %s\n", rows[i].ms_per_s,
+		LOGF("ThreadUsage:   %6.0f ms/s tid=%-6lu %s, kernel %.0f\n", rows[i].ms_per_s,
 		     static_cast<unsigned long>(rows[i].tid),
-		     rows[i].name.empty() ? "(unnamed)" : rows[i].name.c_str());
+		     rows[i].name.empty() ? "(unnamed)" : rows[i].name.c_str(), rows[i].kernel);
 	}
 }
 
