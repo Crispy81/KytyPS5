@@ -1,6 +1,7 @@
 #include "common/freezeTrace.h"
 
 #include "common/debugCounters.h"
+#include "common/drawBreakdown.h"
 #include "common/hostProfile.h"
 #include "common/logging/log.h"
 
@@ -87,7 +88,8 @@ void OnFlip(uint64_t frame_ns) {
 	std::scoped_lock  lock(mutex);
 	Totals            now;
 	Read(now);
-	if (frame_ns >= LongFrameNs && logged < 200) {
+	const bool        long_frame = frame_ns >= LongFrameNs && logged < 200;
+	if (long_frame) {
 		logged++;
 		std::string line;
 		char        text[96];
@@ -126,6 +128,7 @@ void OnFlip(uint64_t frame_ns) {
 		}
 		LOGF("Freeze:   scopes:%s\n", line.c_str());
 	}
+	DrawBreakdown::OnFlip(frame_ns, long_frame);
 	previous = now;
 }
 

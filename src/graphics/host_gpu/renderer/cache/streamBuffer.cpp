@@ -510,6 +510,9 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		}
 	}
 	if (result != vk::Result::eSuccess) {
+		if (usage == MemoryUsage::DeviceLocal && graphics.RequiresVideoMemory()) {
+			allocation_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+		}
 		native_buffer = VK_NULL_HANDLE;
 		result        = static_cast<vk::Result>(vmaCreateBuffer(
             graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
@@ -524,6 +527,11 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	// Joining guest buffers needs the old and the new copy at once, which may pass the budget for a
 	// moment (The Last of Us Part II: a 2 GiB buffer, tlou2_31).
 	if (result != vk::Result::eSuccess && graphics.FreePooledImages()) {
+		retry();
+	}
+	if (result != vk::Result::eSuccess && allocation_info.requiredFlags != 0) {
+		// KYTY_REQUIRE_VRAM: any memory within the budget, as without the switch.
+		allocation_info.requiredFlags = 0;
 		retry();
 	}
 	if (result != vk::Result::eSuccess) {
@@ -550,6 +558,9 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		graphics.LogMemoryBudget();
 	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	if (usage == MemoryUsage::DeviceLocal && !m_host_cached) {
+		graphics.NoteDeviceBuffer(m_allocation, size);
+	}
 
 	m_buffer = native_buffer;
 	if (with_bda) {

@@ -203,6 +203,46 @@ bool PoolKeepEnabled() {
 	return enabled;
 }
 
+// KYTY_REQUIRE_VRAM=1: images and device-local buffers must get video memory. VMA only prefers it:
+// near the memory budget it takes system memory and reports success, and the GPU then reads or
+// renders over the bus. With this, a full budget frees pooled images first; system memory is the
+// last resort, is counted, and images in it do not go back to the pool.
+bool RequireVideoMemoryEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_REQUIRE_VRAM");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+
+// Images and device-local buffers that ended up in system memory, counted with the switch off too.
+struct SystemMemoryUse {
+	std::mutex                                  mutex;
+	std::unordered_map<VmaAllocation, uint64_t> images;
+	uint64_t                                    image_bytes  = 0;
+	uint64_t                                    placed       = 0;
+	uint64_t                                    placed_bytes = 0;
+	std::atomic<uint64_t>                       buffers {0};
+	std::atomic<uint64_t>                       buffer_bytes {0};
+	std::atomic<uint64_t>                       refused {0}; // Video memory asked for and full.
+	std::atomic<uint64_t>                       saved {0};   // Of these: fit after freeing pooled images.
+};
+
+SystemMemoryUse& GetSystemMemoryUse() {
+	static SystemMemoryUse use;
+	return use;
+}
+
+// Call before an image's allocation is freed.
+void ForgetSystemMemoryImage(VmaAllocation allocation) {
+	auto&            use = GetSystemMemoryUse();
+	std::scoped_lock lock(use.mutex);
+	if (const auto it = use.images.find(allocation); it != use.images.end()) {
+		use.image_bytes -= it->second;
+		use.images.erase(it);
+	}
+}
+
 // Smaller images come out of shared blocks, which costs no driver call.
 bool IsLargeImage(const vk::ImageCreateInfo& info) {
 	return uint64_t {info.extent.width} * info.extent.height * info.extent.depth *
@@ -288,6 +328,7 @@ void TrimImagePool(VmaAllocator allocator, ImagePool& pool, std::chrono::seconds
 			if (!all && now - entry.freed < age) {
 				return false;
 			}
+			ForgetSystemMemoryImage(entry.allocation);
 			vmaDestroyImage(allocator, entry.image, entry.allocation);
 			pool.bytes -= entry.size;
 			(all ? pool.flushed : pool.expired)++;
@@ -310,11 +351,34 @@ void FreeOldestPooled(VmaAllocator allocator, ImagePool& pool) {
 	if (oldest->second.empty()) {
 		pool.images.erase(oldest);
 	}
+	ForgetSystemMemoryImage(entry.allocation);
 	vmaDestroyImage(allocator, entry.image, entry.allocation);
 	pool.bytes -= entry.size;
 }
 
 } // namespace
+
+bool GraphicContext::RequiresVideoMemory() const {
+	return RequireVideoMemoryEnabled() && physical_device_properties.deviceType ==
+	                                          vk::PhysicalDeviceType::eDiscreteGpu;
+}
+
+bool GraphicContext::IsInSystemMemory(VmaAllocation allocation) const {
+	if (physical_device_properties.deviceType != vk::PhysicalDeviceType::eDiscreteGpu) {
+		return false;
+	}
+	VkMemoryPropertyFlags flags = 0;
+	vmaGetAllocationMemoryProperties(allocator, allocation, &flags);
+	return (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0;
+}
+
+void GraphicContext::NoteDeviceBuffer(VmaAllocation allocation, uint64_t size) const {
+	if (IsInSystemMemory(allocation)) {
+		auto& use = GetSystemMemoryUse();
+		use.buffers.fetch_add(1, std::memory_order_relaxed);
+		use.buffer_bytes.fetch_add(size, std::memory_order_relaxed);
+	}
+}
 
 bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image,
                                  bool reusable, bool clears_recycled) {
@@ -394,18 +458,28 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		}
 	}
 
+	const bool require_video_memory = RequiresVideoMemory();
+	if (require_video_memory) {
+		alloc_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	}
+
 	KYTY_HOST_SCOPE("img.allocate");
 	vk::Image::CType native_image = VK_NULL_HANDLE;
 	auto              result       = static_cast<vk::Result>(
 	    vmaCreateImage(allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
 	                   &alloc_info, &native_image, &image.allocation, nullptr));
-	if (result != vk::Result::eSuccess && (ImagePoolEnabled() || TargetPoolEnabled())) {
+	const bool refused = require_video_memory && result != vk::Result::eSuccess;
+	// Oldest first instead of emptying the pool.
+	const bool frees_gradually = PoolKeepEnabled() || require_video_memory;
+	// Not when the device has no video memory type for the image: freeing cannot help then.
+	if (result != vk::Result::eSuccess && result != vk::Result::eErrorFeatureNotPresent &&
+	    (ImagePoolEnabled() || TargetPoolEnabled())) {
 		// Pooled images hold memory the budget may need.
 		auto&            pool = GetImagePool();
 		std::scoped_lock lock(pool.mutex);
 		KYTY_HOST_SCOPE("img.pool-flush");
 		// The oldest first, 64 MiB at a time; freeing part of a shared block may not help.
-		while (PoolKeepEnabled() && result != vk::Result::eSuccess && !pool.images.empty()) {
+		while (frees_gradually && result != vk::Result::eSuccess && !pool.images.empty()) {
 			constexpr uint64_t step   = uint64_t {64} << 20u;
 			const auto         before = pool.bytes;
 			while (!pool.images.empty() && before - pool.bytes < step) {
@@ -417,10 +491,24 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
                 allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
                 &alloc_info, &native_image, &image.allocation, nullptr));
 		}
-		if (!PoolKeepEnabled() && pool.bytes != 0) {
+		if (!frees_gradually && pool.bytes != 0) {
 			TrimImagePool(allocator, pool, std::chrono::seconds(0), true);
 			native_image = VK_NULL_HANDLE;
 			result       = static_cast<vk::Result>(vmaCreateImage(
+                allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
+                &alloc_info, &native_image, &image.allocation, nullptr));
+		}
+	}
+	if (refused) {
+		auto& use = GetSystemMemoryUse();
+		use.refused.fetch_add(1, std::memory_order_relaxed);
+		if (result == vk::Result::eSuccess) {
+			use.saved.fetch_add(1, std::memory_order_relaxed);
+		} else {
+			// Any memory within the budget, as without the switch.
+			alloc_info.requiredFlags = 0;
+			native_image             = VK_NULL_HANDLE;
+			result                   = static_cast<vk::Result>(vmaCreateImage(
                 allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
                 &alloc_info, &native_image, &image.allocation, nullptr));
 		}
@@ -462,7 +550,18 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		LogMemoryBudget();
 		return false;
 	}
-	if (!key.empty()) {
+	const bool in_system_memory = IsInSystemMemory(image.allocation);
+	if (in_system_memory) {
+		VmaAllocationInfo placed {};
+		vmaGetAllocationInfo(allocator, image.allocation, &placed);
+		auto&            use = GetSystemMemoryUse();
+		std::scoped_lock lock(use.mutex);
+		use.images[image.allocation] = placed.size;
+		use.image_bytes += placed.size;
+		use.placed++;
+		use.placed_bytes += placed.size;
+	}
+	if (!key.empty() && !(require_video_memory && in_system_memory)) {
 		std::scoped_lock lock(GetImagePool().mutex);
 		m_pool_keys[image.allocation] = key;
 	}
@@ -575,12 +674,25 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 				     ", memory needed %" PRIu64 ", not pooled again %" PRIu64 "\n",
 				     pool.hits, pool.misses, pool.bytes >> 20u, pool.known_misses, pool.expired,
 				     pool.crowded, pool.flushed, pool.destroyed);
+				auto&            use = GetSystemMemoryUse();
+				std::scoped_lock use_lock(use.mutex);
+				LOGF("ImageMemory: in system memory now %zu images %" PRIu64
+				     " MiB (pooled ones included), put there since the start %" PRIu64 " images %" PRIu64
+				     " MiB, %" PRIu64 " device buffers %" PRIu64
+				     " MiB | video memory full %" PRIu64 " times, enough after freeing pooled images %" PRIu64
+				     "\n",
+				     use.images.size(), use.image_bytes >> 20u, use.placed, use.placed_bytes >> 20u,
+				     use.buffers.load(std::memory_order_relaxed),
+				     use.buffer_bytes.load(std::memory_order_relaxed) >> 20u,
+				     use.refused.load(std::memory_order_relaxed),
+				     use.saved.load(std::memory_order_relaxed));
 			}
 			image.image      = nullptr;
 			image.allocation = nullptr;
 			return;
 		}
 	}
+	ForgetSystemMemoryImage(image.allocation);
 	vmaDestroyImage(allocator, image.image, image.allocation);
 	image.image      = nullptr;
 	image.allocation = nullptr;

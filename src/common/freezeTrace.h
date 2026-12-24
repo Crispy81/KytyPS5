@@ -6,7 +6,7 @@
 // KYTY_FREEZE_TRACE=1 (with KYTY_PERF_LOG): for every frame longer than half a second, logs what
 // the emulator's counters and the KYTY_HOST_PROFILE scopes added during that frame, and what the
 // GPU thread and the busiest threads were executing (BusyThreadSampler, which reads threads only
-// while a frame is that late). Nothing else changes between freezes.
+// while a frame is that late), and what its draws rendered (DrawBreakdown).
 namespace Common::FreezeTrace {
 
 inline constexpr uint64_t LongFrameNs = 500'000'000;

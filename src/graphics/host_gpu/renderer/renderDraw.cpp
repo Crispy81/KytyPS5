@@ -5,8 +5,10 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
+#include "common/drawBreakdown.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/freezeTrace.h"
 #include "common/liveSwitches.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -1377,6 +1379,48 @@ static void TraceIndirectRecords(RenderContext& context, CommandBuffer& command,
 	    });
 }
 
+// KYTY_FREEZE_TRACE: this draw for the breakdown of its frame.
+static void NoteDrawForBreakdown(const CommandBuffer& buffer, const DrawCallInfo& draw,
+                                 const DrawRenderState& state, const DrawTargets& targets,
+                                 const DrawEmitInfo& emit, uint64_t index_address) {
+	namespace Breakdown = ::Common::DrawBreakdown;
+	Breakdown::Draw note;
+	if (targets.color_count != 0) {
+		const auto& color  = targets.colors[0];
+		const auto  extent = color.Extent();
+		note.color         = color.desc.info.data.address;
+		note.width         = extent.width;
+		note.height        = extent.height;
+		note.format        = static_cast<uint32_t>(color.desc.info.pixel_format);
+		note.layer         = color.guest_array_layer;
+	}
+	if (targets.depth.image_id) {
+		const auto& depth = targets.depth.desc;
+		note.depth        = depth.info.data.address;
+		if (targets.color_count == 0) {
+			note.width  = depth.info.extent.width;
+			note.height = depth.info.extent.height;
+			note.format = static_cast<uint32_t>(depth.info.pixel_format);
+			note.layer  = depth.view_info.base_layer;
+		}
+	}
+	note.colors        = targets.color_count;
+	note.indices       = draw.index_count;
+	note.instances     = draw.instance_count;
+	note.indirect      = emit.indirect.address != 0 ? emit.indirect.count : 0;
+	note.mesh          = Breakdown::Mix(Breakdown::Mix(index_address, draw.index_count),
+	                                    static_cast<uint32_t>(emit.vertex_offset));
+	note.mesh          = Breakdown::Mix(note.mesh, emit.indirect.address);
+	note.vertex_shader = state.vertex_info[0].stage.module->info.shader_hash;
+	note.pixel_shader =
+	    state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0;
+	const auto& viewport = buffer.GetRegisters().GetScreenViewport().viewports[0];
+	for (const float value: {viewport.xscale, viewport.xoffset, viewport.yscale, viewport.yoffset}) {
+		note.viewport = Breakdown::Mix(note.viewport, std::bit_cast<uint32_t>(value));
+	}
+	Breakdown::Note(note);
+}
+
 void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
                                          const DrawRenderState& state, const DrawEmitInfo& emit,
                                          const DrawIndexBufferSource& index_source) {
@@ -1729,6 +1773,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
+	if (::Common::FreezeTrace::Enabled()) {
+		NoteDrawForBreakdown(buffer, draw, state, m_targets, emit, index_source.address);
+	}
 
 	if (shader_write_stages && !GuestBarriers()) {
 		buffer.EndRendering();

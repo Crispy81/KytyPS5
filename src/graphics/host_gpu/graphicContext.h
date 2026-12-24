@@ -145,6 +145,12 @@ struct GraphicContext {
 	[[nodiscard]] uint64_t GetPooledImageBytes() const;
 	// Frees them; false when there were none.
 	bool                   FreePooledImages() const;
+	// KYTY_REQUIRE_VRAM on a discrete GPU: images and device-local buffers use system memory only
+	// when video memory stays full after the pooled images are freed.
+	[[nodiscard]] bool     RequiresVideoMemory() const;
+	[[nodiscard]] bool     IsInSystemMemory(VmaAllocation allocation) const;
+	// Counts a new device-local buffer when it got system memory.
+	void                   NoteDeviceBuffer(VmaAllocation allocation, uint64_t size) const;
 	// KYTY_LIVE_BUDGET: the caches set their collection levels from the driver's current budget,
 	// keeping room for the largest single allocation seen (TLOU Part II: 0.4-5 GB requests).
 	static void            NoteLargeRequest(uint64_t bytes);
