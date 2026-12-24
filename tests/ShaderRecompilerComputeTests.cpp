@@ -6537,7 +6537,8 @@ public:
       };
       const auto draw = [&] {
         heap.Rebind(executor);
-        heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout);
+        heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout,
+                  ShaderRecompiler::IR::ImageHeapSet);
         scheduler.Finish();
         heap.BeginDraw();
       };
@@ -6659,7 +6660,8 @@ public:
       heap.Rebind(executor);
       image.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite, {},
                     scheduler.Current().Handle());
-      heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout);
+      heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout,
+                  ShaderRecompiler::IR::ImageHeapSet);
       Require(name, "late read layout",
               image.backing.state.layout == vk::ImageLayout::eShaderReadOnlyOptimal,
               "commit missed a resident image that left the read layout after discovery");
@@ -6673,7 +6675,8 @@ public:
       heap.Rebind(executor);
       const auto freed = ImageHeapTestAccess::ImageOf(heap, filtered.slots[72]);
       textures.UnmapMemory(base + 0x10000u + 13u * 0x1000u, 0x1000u);
-      heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout);
+      heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout,
+                  ShaderRecompiler::IR::ImageHeapSet);
       Require(name, "freed image layout",
               !textures.GetImage(freed).registered &&
                   textures.GetImage(freed).backing.state.layout ==
@@ -6693,7 +6696,8 @@ public:
                                          vk::AccessFlagBits2::eShaderWrite, {},
                                          scheduler.Current().Handle());
       textures.UnmapMemory(base + 0x10000u + 14u * 0x1000u, 0x1000u);
-      heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout);
+      heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout,
+                  ShaderRecompiler::IR::ImageHeapSet);
       Require(name, "freed earlier image layout",
               !textures.GetImage(earlier).registered &&
                   textures.GetImage(earlier).backing.state.layout ==
