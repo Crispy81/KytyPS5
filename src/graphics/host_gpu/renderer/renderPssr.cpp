@@ -267,7 +267,7 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 		    vk::DescriptorSetLayoutBinding {1, vk::DescriptorType::eStorageImage, 1,
 		                                    vk::ShaderStageFlagBits::eCompute}};
 		vk::DescriptorSetLayoutCreateInfo descriptor_info {};
-		descriptor_info.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+		descriptor_info.flags = HelperSetFlags();
 		descriptor_info.bindingCount = bindings.size();
 		descriptor_info.pBindings = bindings.data();
 		RequireVulkanSuccess(graphics.device.createDescriptorSetLayout(
@@ -298,8 +298,9 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 		                                 : vk::DescriptorType::eStorageImage;
 		writes[i].pImageInfo = &images[i];
 	}
-	BindHelperPass(command, vk::PipelineBindPoint::eCompute, m_pssr_pipeline,
-	               m_pssr_pipeline_layout, static_cast<uint32_t>(writes.size()), writes.data());
+	BindHelperPass(m_context.GetCommandScheduler(), command, vk::PipelineBindPoint::eCompute,
+	               m_pssr_pipeline, m_pssr_descriptor_layout, m_pssr_pipeline_layout,
+	               static_cast<uint32_t>(writes.size()), writes.data());
 	command.pushConstants(m_pssr_pipeline_layout, vk::ShaderStageFlagBits::eCompute,
 	                      0, sizeof(parameters), &parameters);
 	command.dispatch((parameters.output_size[0] + 7) / 8,

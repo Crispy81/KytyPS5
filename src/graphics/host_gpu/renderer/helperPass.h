@@ -8,6 +8,8 @@
 
 namespace Libs::Graphics {
 
+class CommandScheduler;
+
 // KYTY_PIPELINE_FIRST=<sum>, off by default. Vulkan allows descriptors to be pushed before their
 // pipeline is bound, but the texture unpacking pass was seen reading them from a wrong place.
 enum PipelineFirst : uint32_t {
@@ -25,19 +27,28 @@ inline bool PipelineFirstEnabled(PipelineFirst part) {
 	return (parts & part) != 0;
 }
 
-// Binds the pipeline of one of the emulator's own passes and pushes the descriptors of its set 0.
-inline void BindHelperPass(vk::CommandBuffer command, vk::PipelineBindPoint point,
-                           vk::Pipeline pipeline, vk::PipelineLayout layout, uint32_t count,
-                           const vk::WriteDescriptorSet* writes) {
-	const bool pipeline_first = PipelineFirstEnabled(PipelineFirstHelpers);
-	if (pipeline_first) {
-		command.bindPipeline(point, pipeline);
-	}
-	command.pushDescriptorSetKHR(point, layout, 0, count, writes);
-	if (!pipeline_first) {
-		command.bindPipeline(point, pipeline);
-	}
+// KYTY_BOUND_TABLES=1, off by default: descriptors come from sets of the emulator's own pools, never
+// from the driver's push descriptors, for guest work and the emulator's own passes alike.
+bool BoundTablesEnabled();
+
+// The flags of the set layout of one of the emulator's own passes.
+inline vk::DescriptorSetLayoutCreateFlags HelperSetFlags() {
+	return BoundTablesEnabled() ? vk::DescriptorSetLayoutCreateFlags {}
+	                            : vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
 }
+
+// Gives one of the emulator's own passes the descriptors of its set 0. The command buffer is the
+// scheduler's current one, and set_layout was created with HelperSetFlags.
+void SetHelperDescriptors(CommandScheduler& scheduler, vk::CommandBuffer command,
+                          vk::PipelineBindPoint point, vk::DescriptorSetLayout set_layout,
+                          vk::PipelineLayout layout, uint32_t count,
+                          const vk::WriteDescriptorSet* writes);
+
+// The same, and binds the pass's pipeline.
+void BindHelperPass(CommandScheduler& scheduler, vk::CommandBuffer command,
+                    vk::PipelineBindPoint point, vk::Pipeline pipeline,
+                    vk::DescriptorSetLayout set_layout, vk::PipelineLayout layout, uint32_t count,
+                    const vk::WriteDescriptorSet* writes);
 
 } // namespace Libs::Graphics
 

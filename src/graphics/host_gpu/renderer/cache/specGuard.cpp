@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/helperPass.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "gpu_blit_shaders/gpu_spec_guard_spv.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
@@ -84,7 +85,7 @@ SpecGuard::SpecGuard(GraphicContext& graphics, CommandScheduler& scheduler)
 		bindings[i].stageFlags      = vk::ShaderStageFlagBits::eCompute;
 	}
 	vk::DescriptorSetLayoutCreateInfo layout_info {};
-	layout_info.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+	layout_info.flags        = HelperSetFlags();
 	layout_info.bindingCount = 2;
 	layout_info.pBindings    = bindings;
 	RequireVulkanSuccess(graphics.device.createDescriptorSetLayout(&layout_info, nullptr, &m_layout),
@@ -178,7 +179,8 @@ void SpecGuard::EmitGuard(CommandBuffer& buffer, StreamBuffer& stream) {
 		writes[i].pBufferInfo     = &infos[i];
 	}
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_pipeline);
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0, 2, writes);
+	SetHelperDescriptors(m_scheduler, command, vk::PipelineBindPoint::eCompute, m_layout,
+	                     m_pipeline_layout, 2, writes);
 	const auto count = static_cast<uint32_t>(m_entries.size());
 	command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
 	                      sizeof(count), &count);

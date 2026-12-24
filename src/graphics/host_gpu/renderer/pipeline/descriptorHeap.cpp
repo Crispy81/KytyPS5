@@ -14,6 +14,9 @@ constexpr std::array DescriptorPoolSizes = {
     vk::DescriptorPoolSize {vk::DescriptorType::eSampledImage, 8192},
     vk::DescriptorPoolSize {vk::DescriptorType::eStorageImage, 1024},
     vk::DescriptorPoolSize {vk::DescriptorType::eSampler, 1024},
+    // The tiler's parameters and the presented layers.
+    vk::DescriptorPoolSize {vk::DescriptorType::eUniformBuffer, 1024},
+    vk::DescriptorPoolSize {vk::DescriptorType::eCombinedImageSampler, 1024},
 };
 
 } // namespace

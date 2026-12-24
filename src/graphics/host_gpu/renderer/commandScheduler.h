@@ -24,6 +24,7 @@
 namespace Libs::Graphics {
 
 class Buffer;
+class DescriptorHeap;
 
 // KYTY_FRAME_DIFF: called at every frame boundary on the GPU thread.
 void FrameDiffBoundary();
@@ -91,6 +92,8 @@ public:
 	[[nodiscard]] uint64_t         CurrentTick() const noexcept { return m_master.CurrentTick(); }
 	[[nodiscard]] bool             IsFree(uint64_t tick);
 	[[nodiscard]] MasterSemaphore& GetMasterSemaphore() noexcept { return m_master; }
+	// A descriptor set for work in the current command buffer (helperPass.h, KYTY_BOUND_TABLES).
+	[[nodiscard]] vk::DescriptorSet CommitHelperSet(vk::DescriptorSetLayout layout);
 	[[nodiscard]] DynamicState&    GetDynamicState() noexcept { return m_dynamic_state; }
 	[[nodiscard]] RenderContext&   Context() const noexcept { return m_context; }
 	[[nodiscard]] GraphicContext&  Graphics() const noexcept { return m_graphics; }
@@ -148,6 +151,7 @@ private:
 	RenderContext&               m_context;
 	GraphicContext&              m_graphics;
 	CommandPool                  m_command_pool;
+	std::unique_ptr<DescriptorHeap> m_helper_sets; // Made at first use; its sets live by m_master.
 	CommandBuffer                m_command;
 	DynamicState                 m_dynamic_state;
 	std::queue<PendingOperation> m_pending_operations;

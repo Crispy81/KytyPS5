@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/helperPass.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <algorithm>
@@ -37,7 +38,7 @@ FaultManager::FaultManager(GraphicContext& graphics, CommandScheduler& scheduler
 	    {1, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute, nullptr},
 	};
 	vk::DescriptorSetLayoutCreateInfo layout_info {};
-	layout_info.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+	layout_info.flags        = HelperSetFlags();
 	layout_info.bindingCount = std::size(bindings);
 	layout_info.pBindings    = bindings;
 	RequireVulkanSuccess(
@@ -108,8 +109,9 @@ void FaultManager::ProcessFaultBuffer() {
 	dependency.pBufferMemoryBarriers    = &pre_barrier;
 	command.pipelineBarrier2(dependency);
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_fault_process_pipeline);
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,
-	                             m_fault_process_pipeline_layout, 0, writes);
+	SetHelperDescriptors(m_scheduler, command, vk::PipelineBindPoint::eCompute,
+	                     m_fault_process_desc_layout, m_fault_process_pipeline_layout,
+	                     static_cast<uint32_t>(std::size(writes)), std::data(writes));
 	const auto num_threads    = BufferCache::CACHING_NUMPAGES / 128; // Four words per invocation.
 	const auto num_workgroups = (num_threads + 63) / 64;
 	m_scheduler.MarkGpuWork("host-faults", 0);

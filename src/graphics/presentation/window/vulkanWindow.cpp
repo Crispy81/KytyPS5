@@ -7,6 +7,7 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/helperPass.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/upscaler/dlss.h"
@@ -551,9 +552,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	EXIT_NOT_IMPLEMENTED(!(properties11.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eVote));
 	graphics.physical_device_properties = properties2.properties;
 	graphics.max_push_descriptors       = push_descriptor.maxPushDescriptors;
-	// KYTY_BOUND_TABLES=1: guest draws and dispatches take their descriptors from sets of the
-	// emulator's own pools, never from the driver's push descriptors.
-	if (const char* text = std::getenv("KYTY_BOUND_TABLES"); text != nullptr && *text == '1') {
+	// No room for pushed descriptors: guest pipelines get ordinary set layouts.
+	if (BoundTablesEnabled()) {
 		graphics.max_push_descriptors = 0;
 		LOGF("Descriptor tables: bound sets only\n");
 	}

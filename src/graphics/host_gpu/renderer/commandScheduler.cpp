@@ -10,6 +10,7 @@
 
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/pipeline/srtAhead.h"
+#include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
 #include "common/assert.h"
@@ -320,6 +321,13 @@ void CommandScheduler::CheckActive() const {
 CommandBuffer& CommandScheduler::Current() {
 	EXIT_IF(m_command.IsInvalid());
 	return m_command;
+}
+
+vk::DescriptorSet CommandScheduler::CommitHelperSet(vk::DescriptorSetLayout layout) {
+	if (m_helper_sets == nullptr) {
+		m_helper_sets = std::make_unique<DescriptorHeap>(m_graphics, m_master);
+	}
+	return m_helper_sets->Commit(layout);
 }
 
 CommandBuffer& CommandScheduler::BeginCommand() {

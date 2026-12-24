@@ -244,7 +244,8 @@ public:
 	[[nodiscard]] bool   NeedsResize() const;
 	[[nodiscard]] Status AcquireNextImage(CommandScheduler& scheduler);
 	[[nodiscard]] bool   PrepareSystemOverlay();
-	void     RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
+	void     RecordPresentCommands(CommandScheduler& scheduler, CommandBuffer& command,
+	                               Presenter::Frame* source,
 	                               const Presenter::Layer& overlay, bool draw_system_overlay,
 	                               bool draw_record_border = false);
 	uint64_t Submit(CommandScheduler& scheduler);
@@ -264,8 +265,8 @@ public:
 private:
 	vk::SurfaceFormatKHR SelectFormat();
 	void Destroy();
-	void DrawLayer(vk::CommandBuffer command, const Presenter::Layer& layer,
-	               const vk::Rect2D& rect);
+	void DrawLayer(CommandScheduler& scheduler, vk::CommandBuffer command,
+	               const Presenter::Layer& layer, const vk::Rect2D& rect);
 	void DrawRecordBorder(vk::CommandBuffer command);
 
 	WindowContext&   m_window;
@@ -629,8 +630,8 @@ static vk::Rect2D FitAspect(const vk::Extent3D& source, const vk::Extent2D& targ
 	        {w, h}};
 }
 
-void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& layer,
-                          const vk::Rect2D& rect) {
+void Swapchain::DrawLayer(CommandScheduler& scheduler, vk::CommandBuffer command,
+                          const Presenter::Layer& layer, const vk::Rect2D& rect) {
 	auto device = m_window.graphic_ctx.device;
 	if (m_overlay_pipeline == nullptr) {
 		vk::SamplerCreateInfo sampler {};
@@ -644,7 +645,7 @@ void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& lay
 		const vk::DescriptorSetLayoutBinding binding {0, vk::DescriptorType::eCombinedImageSampler,
 		                                              1, vk::ShaderStageFlagBits::eFragment};
 		vk::DescriptorSetLayoutCreateInfo    descriptors {};
-		descriptors.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+		descriptors.flags        = HelperSetFlags();
 		descriptors.bindingCount = 1;
 		descriptors.pBindings    = &binding;
 		RequireVulkanSuccess(
@@ -731,8 +732,8 @@ void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& lay
 	write.descriptorCount = 1;
 	write.descriptorType  = vk::DescriptorType::eCombinedImageSampler;
 	write.pImageInfo      = &image;
-	BindHelperPass(command, vk::PipelineBindPoint::eGraphics, m_overlay_pipeline, m_overlay_layout, 1,
-	               &write);
+	BindHelperPass(scheduler, command, vk::PipelineBindPoint::eGraphics, m_overlay_pipeline,
+	               m_overlay_descriptors, m_overlay_layout, 1, &write);
 	// The main bus ignores alpha.
 	const uint32_t flags = (layer.premultiplied_alpha ? 1u : 0u) | (m_hdr_active ? 2u : 0u) |
 	                       frame.source_flags | (layer.bus == 0 ? 16u : 0u);
@@ -804,7 +805,8 @@ void Swapchain::DrawRecordBorder(vk::CommandBuffer command) {
 	command.endRendering();
 }
 
-void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
+void Swapchain::RecordPresentCommands(CommandScheduler& scheduler, CommandBuffer& command,
+                                      Presenter::Frame* source,
                                       const Presenter::Layer& overlay, bool draw_system_overlay,
                                       bool draw_record_border) {
 	auto       vk_command      = command.Handle();
@@ -919,13 +921,13 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 			                           &to_present);
 		};
 		if (convert_source) {
-			DrawLayer(vk_command, {source, 0, false}, game_rect);
+			DrawLayer(scheduler, vk_command, {source, 0, false}, game_rect);
 			if (draw_overlay || draw_system_overlay) {
 				attachment_barrier();
 			}
 		}
 		if (draw_overlay) {
-			DrawLayer(vk_command, overlay, game_rect);
+			DrawLayer(scheduler, vk_command, overlay, game_rect);
 			if (draw_system_overlay) {
 				attachment_barrier();
 			}
@@ -1137,7 +1139,8 @@ void Presenter::Impl::Present() {
 			return (overlay_visual.active || PerformanceOverlayEnabled()) &&
 			       swapchain.PrepareSystemOverlay();
 		}();
-		swapchain.RecordPresentCommands(command, layers[0].frame, layers[1], draw_system_overlay,
+		swapchain.RecordPresentCommands(present_scheduler, command, layers[0].frame, layers[1],
+		                                draw_system_overlay,
 		                                recorder.Wanted());
 		int record_slot = -1;
 		if (record_main && recorder.Wanted() && layers[0].frame != nullptr) {

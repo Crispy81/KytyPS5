@@ -180,7 +180,7 @@ RayTracing::RayTracing(RenderContext& context)
 	    {1, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute, nullptr},
 	};
 	vk::DescriptorSetLayoutCreateInfo layout_info {};
-	layout_info.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+	layout_info.flags        = HelperSetFlags();
 	layout_info.bindingCount = std::size(bindings);
 	layout_info.pBindings    = bindings;
 	RequireVulkanSuccess(
@@ -610,8 +610,8 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		writes[index].descriptorType  = vk::DescriptorType::eStorageBuffer;
 		writes[index].pBufferInfo     = &infos[index];
 	}
-	BindHelperPass(command, vk::PipelineBindPoint::eCompute,
-	               area.walks.empty() ? m_pipeline : m_walk_pipeline, m_layout,
+	BindHelperPass(m_scheduler, command, vk::PipelineBindPoint::eCompute,
+	               area.walks.empty() ? m_pipeline : m_walk_pipeline, m_descriptor_layout, m_layout,
 	               static_cast<uint32_t>(writes.size()), writes.data());
 	const auto dispatch = [&](Mode mode, size_t groups) {
 		const Push push {table, mode};

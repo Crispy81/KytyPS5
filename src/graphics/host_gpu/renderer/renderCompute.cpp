@@ -388,7 +388,7 @@ void RenderExecutor::BuildHtileFromDepth(CommandBuffer& buffer, const ShaderStag
 			    vk::DescriptorSetLayoutBinding {1, vk::DescriptorType::eStorageBuffer, 1,
 			                                    vk::ShaderStageFlagBits::eCompute}};
 			vk::DescriptorSetLayoutCreateInfo descriptor_info {};
-			descriptor_info.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+			descriptor_info.flags = HelperSetFlags();
 			descriptor_info.bindingCount = bindings.size();
 			descriptor_info.pBindings    = bindings.data();
 			RequireVulkanSuccess(graphics.device.createDescriptorSetLayout(
@@ -438,8 +438,10 @@ void RenderExecutor::BuildHtileFromDepth(CommandBuffer& buffer, const ShaderStag
 		writes[1].descriptorCount = 1;
 		writes[1].descriptorType  = vk::DescriptorType::eStorageBuffer;
 		writes[1].pBufferInfo     = &buffer_info;
-		BindHelperPass(command, vk::PipelineBindPoint::eCompute, m_htile_pipeline,
-		               m_htile_pipeline_layout, static_cast<uint32_t>(writes.size()),
+		BindHelperPass(m_context.GetCommandScheduler(), command,
+		               vk::PipelineBindPoint::eCompute, m_htile_pipeline,
+		               m_htile_descriptor_layout, m_htile_pipeline_layout,
+		               static_cast<uint32_t>(writes.size()),
 		               writes.data());
 		command.pushConstants(m_htile_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
 		                      sizeof(parameters), parameters.data());
@@ -533,7 +535,7 @@ void RenderExecutor::DrawTileClears(CommandBuffer& buffer, ImageId id, uint32_t 
 		const vk::DescriptorSetLayoutBinding binding {0, vk::DescriptorType::eStorageBuffer, 1,
 		                                              vk::ShaderStageFlagBits::eFragment};
 		vk::DescriptorSetLayoutCreateInfo descriptor_info {};
-		descriptor_info.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+		descriptor_info.flags        = HelperSetFlags();
 		descriptor_info.bindingCount = 1;
 		descriptor_info.pBindings    = &binding;
 		RequireVulkanSuccess(graphics.device.createDescriptorSetLayout(
@@ -648,8 +650,8 @@ void RenderExecutor::DrawTileClears(CommandBuffer& buffer, ImageId id, uint32_t 
 	write.descriptorCount = 1;
 	write.descriptorType  = vk::DescriptorType::eStorageBuffer;
 	write.pBufferInfo     = &buffer_info;
-	BindHelperPass(command, vk::PipelineBindPoint::eGraphics, pipeline,
-	               m_tile_clear_pipeline_layout, 1, &write);
+	BindHelperPass(m_context.GetCommandScheduler(), command, vk::PipelineBindPoint::eGraphics,
+	               pipeline, m_tile_clear_descriptor_layout, m_tile_clear_pipeline_layout, 1, &write);
 	const std::array<uint32_t, 3> parameters {static_cast<uint32_t>((offset - aligned) / 4),
 	                                          (info.extent.width + 1023u) / 1024u, layer};
 	command.pushConstants(m_tile_clear_pipeline_layout, vk::ShaderStageFlagBits::eFragment, 0,
