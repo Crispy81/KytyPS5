@@ -14,6 +14,7 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/cache/traceCapture.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/drawReuse.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -343,6 +344,7 @@ void BufferCache::Unregister(BufferId id) {
 
 template <bool insert>
 void BufferCache::ChangeRegister(BufferId id) {
+	m_buffer_changes++;
 	auto& buffer = m_slot_buffers[id];
 	PageTable::PageRange pages {};
 	EXIT_IF(!(GuestRange {buffer.CpuAddress(), buffer.Size()}.Valid()) ||
@@ -3036,6 +3038,81 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
                                                        bool is_written, bool is_texel_buffer,
                                                        BufferId id) {
 	KYTY_HOST_SCOPE("buf.obtain");
+	const auto level = DrawReuse::ObtainMemoLevel();
+	if (level == 0 || m_bda_sampling || TextureCacheTraceActive()) {
+		return ObtainBufferFull(vaddr, size, is_written, is_texel_buffer, id);
+	}
+	auto& stats = DrawReuse::g_obtain;
+	// SynchronizeBuffer takes the bytes of an image for typed reads and for raw reads from
+	// KYTY_RAW_IMAGE_READ_MIN on, 64 KiB unless set lower.
+	static const uint64_t image_read_min = [] {
+		constexpr uint64_t standard = 0x10000;
+		const char*        text     = std::getenv("KYTY_RAW_IMAGE_READ_MIN");
+		return text == nullptr || *text == '\0'
+		           ? standard
+		           : std::min<uint64_t>(standard, std::strtoull(text, nullptr, 0));
+	}();
+	if (is_written) {
+		stats.written++;
+		return ObtainBufferFull(vaddr, size, is_written, is_texel_buffer, id);
+	}
+	if (is_texel_buffer || size >= image_read_min) {
+		stats.images++;
+		return ObtainBufferFull(vaddr, size, is_written, is_texel_buffer, id);
+	}
+	// CPU bytes on their way into the buffers go there first, as on the full path.
+	ApplyCpuPatches();
+	if (m_obtained.empty()) {
+		m_obtained.resize(size_t {1} << OBTAINED_BITS);
+	}
+	auto& last = m_obtained[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull) >> (64u - OBTAINED_BITS)];
+	bool       known = false;
+	const bool same  = last.buffer != nullptr && last.vaddr == vaddr && last.size == size;
+	if (!same) {
+		stats.fresh++;
+	} else if (last.window != m_draw_window || last.guest_epoch != m_guest_epoch) {
+		stats.window++;
+	} else if (last.tick != m_scheduler.CurrentTick()) {
+		stats.submit++;
+	} else if (last.buffers != m_buffer_changes ||
+	           (last.buffer == &m_stream_buffer &&
+	            // A copy taken at bind time ends when the ring comes near it, or when a shader may
+	            // have written the range since.
+	            (m_stream_buffer.Position() - last.position > m_stream_buffer.Size() / 8 ||
+	             last.writes != DirtyGeneration()))) {
+		stats.buffers++;
+	} else {
+		known = true;
+		if (level == 1) {
+			stats.reused++;
+			if (last.buffer != &m_stream_buffer) {
+				TouchBuffer(*last.buffer); // In use by this draw too.
+			}
+			return {last.buffer, last.offset};
+		}
+	}
+	const auto result = ObtainBufferFull(vaddr, size, is_written, is_texel_buffer, id);
+	if (known) {
+		const bool right = result.first == last.buffer && result.second == last.offset;
+		(right ? stats.reused : stats.wrong)++;
+	}
+	// The state after the lookup: it may have made a buffer or submitted.
+	last = {.vaddr       = vaddr,
+	        .size        = size,
+	        .buffer      = result.first,
+	        .offset      = result.second,
+	        .window      = m_draw_window,
+	        .guest_epoch = m_guest_epoch,
+	        .tick        = m_scheduler.CurrentTick(),
+	        .buffers     = m_buffer_changes,
+	        .position    = m_stream_buffer.Position(),
+	        .writes      = DirtyGeneration()};
+	return result;
+}
+
+std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferFull(uint64_t vaddr, uint64_t size,
+                                                           bool is_written, bool is_texel_buffer,
+                                                           BufferId id) {
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
 	ApplyCpuPatches();
 	if (is_written) {

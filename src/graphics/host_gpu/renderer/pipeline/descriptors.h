@@ -57,6 +57,15 @@ struct PreparedBindings {
 	vk::DescriptorBufferInfo              shader_data_buffer;
 	vk::DescriptorBufferInfo              shared_memory;
 	std::vector<uint32_t>                 shader_data;
+	// KYTY_BIND_REUSE: the constants last uploaded for this stage and where they went.
+	struct Upload {
+		std::vector<uint32_t>    data;
+		vk::DescriptorBufferInfo buffer;
+		uint64_t                 tick     = 0;
+		uint64_t                 position = 0;
+	};
+	Upload srt_upload;
+	Upload data_upload;
 };
 
 [[nodiscard]] vk::DescriptorType

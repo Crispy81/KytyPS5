@@ -1,6 +1,8 @@
 #include "common/busyThreadSampler.h"
 
 #include "common/common.h"
+#include "common/freezeTrace.h"
+#include "common/frameTiming.h"
 #include "common/hostException.h"
 #include "common/logging/log.h"
 
@@ -41,6 +43,10 @@ constexpr size_t MaxThreads  = 16;
 constexpr size_t CodeBytes   = 96;
 constexpr size_t MaxCallers  = 3;
 constexpr size_t LoggedPlaces = 90;
+// KYTY_FREEZE_TRACE: fewer threads, so each is read often enough within one frame.
+constexpr size_t   FreezeThreads = 8;
+constexpr size_t   FreezePlaces  = 40;
+constexpr uint32_t FreezeReports = 100;
 
 using StackCopy = std::array<uint64_t, StackWords>;
 
@@ -173,7 +179,11 @@ struct Target {
 // Keeps the threads that used the most CPU since the last call open for sampling.
 class Targets {
 public:
+	// `always` is kept whether or not it used any CPU: a thread that waits is an answer too.
+	Targets(size_t limit, DWORD always): m_limit(limit), m_always(always) {}
 	~Targets() { Close(); }
+	Targets(const Targets&)            = delete;
+	Targets& operator=(const Targets&) = delete;
 
 	void Refresh() {
 		HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -205,7 +215,11 @@ public:
 		m_previous = std::move(current);
 		std::ranges::sort(used, std::greater {});
 		Close();
-		for (size_t i = 0; i < std::min(MaxThreads, used.size()); i++) {
+		if (m_always != 0) {
+			std::erase_if(used, [this](const auto& item) { return item.second == m_always; });
+			used.emplace(used.begin(), uint64_t {0}, m_always);
+		}
+		for (size_t i = 0; i < std::min(m_limit, used.size()); i++) {
 			if (HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
 			                                   THREAD_QUERY_INFORMATION,
 			                               FALSE, used[i].second);
@@ -223,14 +237,21 @@ private:
 	}
 	std::unordered_map<DWORD, uint64_t> m_previous;
 	std::vector<Target>                 m_threads;
+	size_t                              m_limit;
+	DWORD                               m_always;
 };
 
-void Run() {
+// gpu_thread: with KYTY_FREEZE_TRACE, the thread to read in every freeze, or 0 to sample always.
+void Run(DWORD gpu_thread) {
+	const bool  freezes = gpu_thread != 0;
+	const char* label   = freezes ? "FreezeSampler" : "BusySampler";
 	::Common::HostException::BypassHandlerOnThisThread();
 	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 	Names   names;
-	Targets targets;
+	Targets targets(freezes ? FreezeThreads : MaxThreads, gpu_thread);
 	targets.Refresh();
+	bool     frozen  = false;
+	uint32_t reports = 0;
 	HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
 	                                      TIMER_ALL_ACCESS);
 	struct PerThread {
@@ -246,6 +267,31 @@ void Run() {
 	auto                                      reported   = refreshed;
 	StackCopy                                 stack;
 	for (;;) {
+		bool ended = false;
+		if (freezes) {
+			// The freeze trace logs frames of LongFrameNs; start a little earlier.
+			const bool late = ::Common::FrameTiming::SinceFlipNs() >
+			                  ::Common::FreezeTrace::LongFrameNs / 5u * 3u;
+			if (!late && !frozen) {
+				if (reports >= FreezeReports) {
+					return;
+				}
+				Sleep(50);
+				if (std::chrono::steady_clock::now() - refreshed >= std::chrono::seconds(2)) {
+					refreshed = std::chrono::steady_clock::now();
+					targets.Refresh();
+				}
+				continue;
+			}
+			if (late && !frozen) {
+				// The threads that were busy just now, whatever they did before the freeze.
+				reported  = std::chrono::steady_clock::now();
+				refreshed = reported;
+				targets.Refresh();
+			}
+			ended  = !late;
+			frozen = late;
+		}
 		if (timer != nullptr) {
 			LARGE_INTEGER due {};
 			due.QuadPart = -10000; // 1 ms
@@ -255,7 +301,7 @@ void Run() {
 			Sleep(1);
 		}
 		const auto now = std::chrono::steady_clock::now();
-		if (now - refreshed >= std::chrono::seconds(2)) {
+		if (now - refreshed >= (freezes ? std::chrono::milliseconds(300) : std::chrono::milliseconds(2000))) {
 			refreshed = now;
 			targets.Refresh();
 		}
@@ -309,29 +355,45 @@ void Run() {
 							}
 						}
 					}
+					if (freezes) {
+						place.insert(0, target.tid == gpu_thread ? "[gpu] " : "[other] ");
+					}
 					places[place]++;
 				}
 			}
 		}
-		if (now - reported < std::chrono::seconds(10)) continue;
-		reported = now;
-		LOGF("BusySampler: %" PRIu64 " samples of %zu threads in %zu places\n", total,
-		     per_thread.size(), places.size());
+		if (now - reported < std::chrono::seconds(10) && !ended) continue;
+		const auto window = std::chrono::duration<double, std::milli>(now - reported).count();
+		reported          = now;
+		if (freezes) {
+			if (ended && window < static_cast<double>(::Common::FreezeTrace::LongFrameNs) / 1e6 / 5.0 * 2.0) {
+				// Late, but shorter than the frames the trace is about.
+				places.clear();
+				guest_code.clear();
+				per_thread.clear();
+				total = 0;
+				continue;
+			}
+			reports++;
+		}
+		LOGF("%s: %" PRIu64 " samples of %zu threads in %zu places over %.0f ms\n", label, total,
+		     per_thread.size(), places.size(), window);
 		for (const auto& [tid, thread]: per_thread) {
-			LOGF("BusySampler:   tid=%lu %" PRIu64 " samples: guest %" PRIu64 ", emulator %" PRIu64
+			LOGF("%s:   tid=%lu %" PRIu64 " samples: guest %" PRIu64 ", emulator %" PRIu64
 			     ", system %" PRIu64 "\n",
-			     static_cast<unsigned long>(tid), thread.samples, thread.guest, thread.exe,
+			     label, static_cast<unsigned long>(tid), thread.samples, thread.guest, thread.exe,
 			     thread.system);
 		}
 		std::vector<std::pair<uint64_t, const std::string*>> sorted;
 		sorted.reserve(places.size());
 		for (const auto& [place, count]: places) sorted.emplace_back(count, &place);
 		std::ranges::sort(sorted, [](const auto& a, const auto& b) { return a.first > b.first; });
-		for (size_t i = 0; i < std::min(LoggedPlaces, sorted.size()); i++) {
-			LOGF("BusySampler:   %" PRIu64 " %s\n", sorted[i].first, sorted[i].second->c_str());
+		for (size_t i = 0; i < std::min(freezes ? FreezePlaces : LoggedPlaces, sorted.size()); i++) {
+			LOGF("%s:   %" PRIu64 " %s\n", label, sorted[i].first, sorted[i].second->c_str());
 		}
 		// A thread spinning on a value sits on a handful of addresses: keep their code to read.
 		for (const auto& [address, count]: guest_code) {
+			if (freezes) break;
 			if (count * 200 < total || dumped.size() >= 200 || !dumped.insert(address).second) {
 				continue;
 			}
@@ -358,11 +420,13 @@ void Run() {
 
 void Start() {
 	const char* text = std::getenv("KYTY_SAMPLE_BUSY");
-	if (text == nullptr || *text == '\0' || *text == '0') {
-		return;
+	if (text != nullptr && *text != '\0' && *text != '0') {
+		LOGF("BusySampler: on\n");
+		std::thread(Run, DWORD {0}).detach();
+	} else if (::Common::FreezeTrace::Enabled()) {
+		LOGF("FreezeSampler: on\n");
+		std::thread(Run, GetCurrentThreadId()).detach();
 	}
-	LOGF("BusySampler: on\n");
-	std::thread(Run).detach();
 }
 
 #else

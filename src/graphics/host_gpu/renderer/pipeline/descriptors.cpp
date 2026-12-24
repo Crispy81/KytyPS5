@@ -20,6 +20,7 @@
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/drawReuse.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
@@ -45,6 +46,7 @@
 #include <bit>
 #include <fmt/format.h>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -883,11 +885,30 @@ static vk::Sampler NativeSampler(RenderContext&                       context,
 }
 
 static vk::DescriptorBufferInfo NativeUpload(RenderContext&            context,
-                                             std::span<const uint32_t> data) {
+                                             std::span<const uint32_t> data,
+                                             PreparedBindings::Upload& last) {
 	EXIT_IF(data.empty());
-	auto&      buffer = context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
+	KYTY_HOST_SCOPE("desc.upload");
+	auto& buffer = context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
+	if (!DrawReuse::BindReuseEnabled()) {
+		const auto offset = buffer.Copy(data.data(), data.size_bytes(), 256);
+		return {buffer.Handle(), offset, data.size_bytes()};
+	}
+	// A copy of this tick at most an eighth of a lap ago is nearly a lap ahead of the ring's writes.
+	const auto tick = context.GetCommandScheduler().CurrentTick();
+	if (last.tick == tick && buffer.Position() - last.position <= buffer.Size() / 8 &&
+	    std::ranges::equal(last.data, data)) {
+		DrawReuse::g_binds.uploads_kept++;
+		return last.buffer;
+	}
+	DrawReuse::g_binds.uploads++;
 	const auto offset = buffer.Copy(data.data(), data.size_bytes(), 256);
-	return {buffer.Handle(), offset, data.size_bytes()};
+	last.data.assign(data.begin(), data.end());
+	last.buffer = vk::DescriptorBufferInfo {buffer.Handle(), offset, data.size_bytes()};
+	// Making room may have submitted the tick; then the copy belongs to the new one.
+	last.tick     = context.GetCommandScheduler().CurrentTick();
+	last.position = buffer.Position();
+	return last.buffer;
 }
 
 void RenderExecutor::BindImage(ImageId id, bool storage) {
@@ -1223,6 +1244,7 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 
 void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
+	KYTY_HOST_SCOPE("desc.rebind-buffers");
 	const auto& program  = prepared.runtime->module->info;
 	const auto& snapshot = *prepared.runtime->resources;
 	const auto& layout   = program.bindings;
@@ -1247,10 +1269,10 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		    static_cast<uint32_t>(prepared.buffer_sources[index].size + buffer_offset);
 	}
 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::FlattenedSrt)] != 0) {
-		prepared.flattened_srt = NativeUpload(m_context, snapshot.flattened_srt);
+		prepared.flattened_srt = NativeUpload(m_context, snapshot.flattened_srt, prepared.srt_upload);
 	}
 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::ShaderData)] != 0) {
-		prepared.shader_data_buffer = NativeUpload(m_context, prepared.shader_data);
+		prepared.shader_data_buffer = NativeUpload(m_context, prepared.shader_data, prepared.data_upload);
 	}
 }
 
@@ -1414,6 +1436,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			    shader_stages, vk::DependencyFlags {}, 0, nullptr, 1, &barrier, 0, nullptr);
 		}
 
+		std::optional<::Common::HostProfile::Scope> transit;
+		static auto* const transit_slot = ::Common::HostProfile::Register("commit.transit");
+		transit.emplace(transit_slot);
 		for (uint32_t i = 0; i < program.info.images.size(); i++) {
 			auto& binding = descriptors.images[i];
 			if (!binding.image_id) continue;
@@ -1454,6 +1479,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			}
 			binding.layout = image.backing.state.layout;
 		}
+		transit.reset();
 
 		std::array<size_t, ShaderRecompiler::IR::ImageBindingCount> image_starts {};
 		for (auto mask = program.bindings.descriptor_mask; mask != 0; mask &= mask - 1) {
@@ -1538,6 +1564,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	}
 
 	if (!m_descriptor_writes.empty()) {
+		KYTY_HOST_SCOPE("commit.push");
 		if (pipeline.uses_push_descriptors) {
 			vk_buffer.pushDescriptorSetKHR(pipeline_bind_point, pipeline.pipeline_layout, 0,
 			                               static_cast<uint32_t>(m_descriptor_writes.size()),

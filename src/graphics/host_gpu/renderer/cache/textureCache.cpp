@@ -653,9 +653,11 @@ public:
 
 	void NoteFree(const ImageInfo& info, const char* why, uint64_t frame) {
 		std::scoped_lock lock(m_mutex);
-		m_freed[m_next++ % m_freed.size()] = {info.data.address, info.pixel_format,
-		                                      info.extent.width, info.extent.height,
-		                                      info.resources.layers, why, frame};
+		if (m_freed.size() > 50000u) {
+			m_freed.clear();
+		}
+		m_freed[info.data.address] = {info.pixel_format, info.extent.width, info.extent.height,
+		                              info.resources.layers, why, frame};
 		m_frees[why]++;
 	}
 
@@ -664,15 +666,13 @@ public:
 		const char* why     = "first";
 		uint64_t    age     = 0;
 		bool        same    = false;
-		for (auto& freed: m_freed) {
-			if (freed.why != nullptr && freed.address == info.data.address) {
-				same = freed.format == info.pixel_format && freed.width == info.extent.width &&
-				       freed.height == info.extent.height && freed.layers == info.resources.layers;
-				why  = freed.why;
-				age  = frame - freed.frame;
-				freed.why = nullptr;
-				break;
-			}
+		if (const auto it = m_freed.find(info.data.address); it != m_freed.end()) {
+			const auto& freed = it->second;
+			same = freed.format == info.pixel_format && freed.width == info.extent.width &&
+			       freed.height == info.extent.height && freed.layers == info.resources.layers;
+			why  = freed.why;
+			age  = frame - freed.frame;
+			m_freed.erase(it);
 		}
 		const auto key = fmt::format("{:<11} after {:<15} {:<4} {} {}x{}x{} age<={}", path, why,
 		                             same ? "same" : "diff", vk::to_string(info.pixel_format),
@@ -685,8 +685,7 @@ public:
 
 private:
 	struct Freed {
-		uint64_t    address = 0;
-		vk::Format  format  = vk::Format::eUndefined;
+		vk::Format  format = vk::Format::eUndefined;
 		uint32_t    width = 0, height = 0, layers = 0;
 		const char* why   = nullptr;
 		uint64_t    frame = 0;
@@ -721,8 +720,7 @@ private:
 	}
 
 	std::mutex                                m_mutex;
-	std::array<Freed, 512>                    m_freed {};
-	size_t                                    m_next = 0;
+	std::unordered_map<uint64_t, Freed>       m_freed; // The last one at each address.
 	std::map<std::string, uint64_t>           m_created;
 	std::map<std::string, uint64_t>           m_frees;
 	uint64_t                                  m_total = 0;

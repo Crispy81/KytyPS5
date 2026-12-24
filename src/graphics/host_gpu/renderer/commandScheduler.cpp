@@ -413,6 +413,22 @@ void PerfLog() {
 		     static_cast<double>(stats.pipelines_kept) / seconds,
 		     static_cast<double>(stats.pipelines_bound) / seconds);
 	}
+	if (DrawReuse::ObtainMemoLevel() != 0) {
+		const auto stats = std::exchange(DrawReuse::g_obtain, {});
+		const auto rate  = [seconds](uint64_t count) { return static_cast<double>(count) / seconds; };
+		LOGF("ObtainMemo: reused %.0f/s, in full: new %.0f/s, other window %.0f/s, submitted %.0f/s, "
+		     "buffers changed %.0f/s, written %.0f/s, image range %.0f/s, wrong %.0f/s\n",
+		     rate(stats.reused), rate(stats.fresh), rate(stats.window), rate(stats.submit),
+		     rate(stats.buffers), rate(stats.written), rate(stats.images), rate(stats.wrong));
+	}
+	if (DrawReuse::BindReuseEnabled()) {
+		const auto stats = std::exchange(DrawReuse::g_binds, {});
+		const auto rate  = [seconds](uint64_t count) { return static_cast<double>(count) / seconds; };
+		LOGF("BindReuse: vertex kept %.0f/s bound %.0f/s, index kept %.0f/s bound %.0f/s, "
+		     "constants kept %.0f/s uploaded %.0f/s\n",
+		     rate(stats.vertex_kept), rate(stats.vertex_bound), rate(stats.index_kept),
+		     rate(stats.index_bound), rate(stats.uploads_kept), rate(stats.uploads));
+	}
 	if (::Common::HostProfile::Enabled()) {
 		::Common::HostProfile::Report(seconds, [](const char* name, double ms, double count) {
 			LOGF("HostProfile: %-28s %8.1f ms/s %9.0f/s\n", name, ms, count);

@@ -298,6 +298,24 @@ private:
 	};
 	static constexpr uint32_t STREAM_COPY_BITS = 10;
 
+	// KYTY_OBTAIN_MEMO: the answer ObtainBuffer gave for a range that was read, and the state it
+	// holds in.
+	struct Obtained {
+		uint64_t vaddr       = 0;
+		uint64_t size        = 0;
+		Buffer*  buffer      = nullptr;
+		uint64_t offset      = 0;
+		uint64_t window      = 0;
+		uint64_t guest_epoch = 0;
+		uint64_t tick        = 0;
+		uint64_t buffers     = 0; // m_buffer_changes
+		uint64_t position    = 0; // For a stream copy.
+		uint64_t writes      = 0; // The same: the dirty generation.
+	};
+	static constexpr uint32_t OBTAINED_BITS = 12;
+	std::pair<Buffer*, uint64_t> ObtainBufferFull(uint64_t vaddr, uint64_t size, bool is_written,
+	                                              bool is_texel_buffer, BufferId id);
+
 	using PageTable = MultiLevelPageTable<BufferId, CACHING_PAGEBITS, 44, 20>;
 	static_assert(CACHING_PAGESIZE == (uint64_t {1} << PageTable::kPageBits));
 	void WriteDataBuffer(Buffer& buffer, uint64_t address, const void* source, uint64_t size);
@@ -578,6 +596,8 @@ private:
 	StreamBuffer                                      m_device_buffer;
 	std::array<StreamCopy, 1u << STREAM_COPY_BITS>    m_stream_copies {};
 	uint64_t                                          m_draw_window = 0;
+	std::vector<Obtained>                             m_obtained;
+	uint64_t                                          m_buffer_changes = 0;
 	TextureCache&                                     m_texture_cache;
 	PageManager&                                      m_page_manager;
 	uint64_t                                          m_total_used_memory  = 0;

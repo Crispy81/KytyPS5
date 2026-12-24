@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/image/image.h"
 
 #include "common/assert.h"
+#include "common/hostProfile.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -781,12 +782,13 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 	}
 
 	vk::ImageFormatProperties properties {};
-	const auto                support =
-	    block_storage ? BlockImageFormatProperties(graphics, info, create.usage, create.flags,
-	                                               &properties)
-	                  : graphics.GetImageFormatProperties(create.format, create.imageType,
-	                                                      create.tiling, create.usage,
-	                                                      create.flags, &properties);
+	const auto                support = [&] {
+		KYTY_HOST_SCOPE("img.format-check");
+		return block_storage
+		           ? BlockImageFormatProperties(graphics, info, create.usage, create.flags, &properties)
+		           : graphics.GetImageFormatProperties(create.format, create.imageType, create.tiling,
+		                                               create.usage, create.flags, &properties);
+	}();
 	if (support != vk::Result::eSuccess ||
 	    !static_cast<bool>(properties.sampleCounts & create.samples)) {
 		EXIT("image format does not support required usage: format=%d type=%d usage=0x%x "

@@ -19,6 +19,55 @@ namespace Libs::Graphics::DrawReuse {
 	return enabled;
 }
 
+// KYTY_OBTAIN_MEMO=1: a range a shader or draw reads again takes the host buffer found the first
+// time, without asking the memory trackers again, while nothing could change the answer: the same
+// draw window (no packet in between that waits, writes or dispatches), the same submission of the
+// guest and of the host, and no guest buffer made or removed. Ranges that shaders write, typed
+// buffers and ranges an image could supply (64 KiB and more) always take the full path.
+// 2: also takes the full path every time and counts different answers.
+[[nodiscard]] inline int ObtainMemoLevel() {
+	static const int level = [] {
+		const char* text = std::getenv("KYTY_OBTAIN_MEMO");
+		// The address watch logs every read.
+		if (text == nullptr || *text == '\0' || *text == '0' ||
+		    std::getenv("KYTY_WATCH_ADDR") != nullptr) {
+			return 0;
+		}
+		return *text == '2' ? 2 : 1;
+	}();
+	return level;
+}
+
+// KYTY_BIND_REUSE=1: vertex and index buffers are bound only when they differ from those bound in
+// the command buffer, and shader constants equal to the last ones uploaded are not uploaded again.
+[[nodiscard]] inline bool BindReuseEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_BIND_REUSE");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+
+struct ObtainStats {
+	uint64_t reused  = 0;
+	uint64_t fresh   = 0; // Not looked up yet, or its place was taken.
+	uint64_t window  = 0; // A packet that may change memory came in between.
+	uint64_t submit  = 0; // The command buffer was submitted.
+	uint64_t buffers = 0; // A buffer was made, removed or written.
+	uint64_t written = 0; // Never remembered: written by the shader.
+	uint64_t images  = 0; // Never remembered: an image may supply the bytes.
+	uint64_t wrong   = 0; // Level 2.
+};
+
+struct BindStats {
+	uint64_t vertex_kept   = 0;
+	uint64_t vertex_bound  = 0;
+	uint64_t index_kept    = 0;
+	uint64_t index_bound   = 0;
+	uint64_t uploads_kept  = 0;
+	uint64_t uploads       = 0;
+};
+
 struct Outcome {
 	uint64_t reused  = 0;
 	uint64_t first   = 0; // Not acquired yet this frame.
@@ -35,7 +84,9 @@ struct Stats {
 	uint64_t pipelines_bound = 0;
 };
 
-inline Stats g_stats;
+inline Stats       g_stats;
+inline ObtainStats g_obtain;
+inline BindStats   g_binds;
 
 } // namespace Libs::Graphics::DrawReuse
 

@@ -1099,18 +1099,35 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 	return prepared;
 }
 
-static void CommitVertexBuffers(vk::CommandBuffer            vk_buffer,
+static void CommitVertexBuffers(vk::CommandBuffer vk_buffer, DynamicState& bound,
                                 const PreparedVertexBuffers& prepared) {
 	if (prepared.count != 0) {
+		if (DrawReuse::BindReuseEnabled()) {
+			if (!bound.TakeVertexBuffers(std::span(prepared.buffers).first(prepared.count),
+			                             std::span(prepared.offsets).first(prepared.count),
+			                             std::span(prepared.sizes).first(prepared.count))) {
+				DrawReuse::g_binds.vertex_kept++;
+				return;
+			}
+			DrawReuse::g_binds.vertex_bound++;
+		}
 		// Guest descriptor bounds must survive allocation merging in the cache.
 		vk_buffer.bindVertexBuffers2(0, prepared.count, prepared.buffers.data(),
 		                             prepared.offsets.data(), prepared.sizes.data(), nullptr);
 	}
 }
 
-static void CommitIndexBuffer(vk::CommandBuffer vk_buffer, const PreparedIndexBuffer& prepared) {
+static void CommitIndexBuffer(vk::CommandBuffer vk_buffer, DynamicState& bound,
+                              const PreparedIndexBuffer& prepared) {
 	if (prepared.buffer == nullptr) {
 		return;
+	}
+	if (DrawReuse::BindReuseEnabled()) {
+		if (!bound.TakeIndexBuffer(prepared.buffer, prepared.offset, prepared.type)) {
+			DrawReuse::g_binds.index_kept++;
+			return;
+		}
+		DrawReuse::g_binds.index_bound++;
 	}
 	vk_buffer.bindIndexBuffer(prepared.buffer, prepared.offset, prepared.type);
 }
@@ -1492,6 +1509,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	static auto* const rest_slot = ::Common::HostProfile::Register("draw.execute.rest");
 	phase.reset();
 	phase.emplace(rest_slot);
+	std::optional<::Common::HostProfile::Scope> step;
+	static auto* const targets_slot = ::Common::HostProfile::Register("draw.rest.targets");
+	step.emplace(targets_slot);
 	vk::ImageAspectFlags feedback_aspects;
 	const auto rendering = AcquireRenderTargets(buffer, m_targets.colors, m_targets.color_count,
 	                                            m_targets.depth, feedback_aspects, stages);
@@ -1516,13 +1536,17 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	// Resource preparation above may synchronously finish and restart the scheduler. From this
 	// point onward, every operation targets the current command buffer and cannot touch guest
 	// memory.
-	auto vk_buffer = buffer.Handle();
+	auto  vk_buffer     = buffer.Handle();
+	auto& dynamic_state = m_context.GetCommandScheduler().GetDynamicState();
+	static auto* const commit_slot = ::Common::HostProfile::Register("draw.rest.commit");
+	step.reset();
+	step.emplace(commit_slot);
 	if (!mesh_active) {
-		CommitVertexBuffers(vk_buffer, vertex_bindings);
+		CommitVertexBuffers(vk_buffer, dynamic_state, vertex_bindings);
 	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eGraphics, pipeline, stages);
 	if (!mesh_active) {
-		CommitIndexBuffer(vk_buffer, index_binding);
+		CommitIndexBuffer(vk_buffer, dynamic_state, index_binding);
 	}
 	using ShaderRecompiler::IR::PushData;
 	if (mesh_active) {
@@ -1552,7 +1576,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		                        buffer.GetRegisters().GetUserClipPlanes().data());
 	}
 
-	auto& dynamic_state = m_context.GetCommandScheduler().GetDynamicState();
+	static auto* const state_slot = ::Common::HostProfile::Register("draw.rest.state");
+	step.reset();
+	step.emplace(state_slot);
 	UpdateGraphicsDynamicState(buffer, dynamic_state, vertex_stages.back(), m_targets.depth,
 	                           rendering);
 	if (m_targets.depth.depth_test_enable && state.ps_active &&
@@ -1584,6 +1610,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	dynamic_state.SetAttachmentFeedbackLoopAspects(feedback_aspects);
 	dynamic_state.Commit(m_context.GetGraphics(), vk_buffer);
 
+	static auto* const emit_slot = ::Common::HostProfile::Register("draw.rest.emit");
+	step.reset();
+	step.emplace(emit_slot);
 	vk::PipelineStageFlags shader_write_stages = {};
 	for (const auto& stage: vertex_stages) {
 		if (HasShaderBufferWrites(stage.stage)) {
@@ -1746,6 +1775,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 		spec_guard->BeginWork();
 	}
 	KYTY_PROFILER_FUNCTION();
+	const ::Common::HostProfile::SampledDraw sampled;
 	KYTY_HOST_SCOPE("draw");
 
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
@@ -1840,6 +1870,7 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	if (auto* spec_guard = m_context.GetBufferCache().GetSpecGuard(); spec_guard != nullptr) {
 		spec_guard->BeginWork();
 	}
+	const ::Common::HostProfile::SampledDraw sampled;
 	KYTY_HOST_SCOPE("draw");
 	KYTY_PROFILER_FUNCTION();
 

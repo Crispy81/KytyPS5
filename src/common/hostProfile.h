@@ -7,19 +7,28 @@
 #include <cstdlib>
 #include <mutex>
 #include <string_view>
+#include <utility>
 
 // KYTY_HOST_PROFILE=1: wall time spent inside named scopes, summed per name and logged by
 // Common::HostProfile::Report. Scopes nest; each reports its inclusive time.
-// KYTY_HOST_PROFILE=2: only the scopes of IsLight, a few per draw or dispatch. All of them cost
-// about 5 ms per frame where a game draws thousands of times, which hides what a change saves.
+// KYTY_HOST_PROFILE=2: only the scopes of IsLight, a few per draw or dispatch, and in one draw of
+// SampleEvery those of IsSampled, scaled up. All of them cost about 5 ms per frame where a game
+// draws thousands of times, which hides what a change saves.
 namespace Common::HostProfile {
 
 struct Slot {
 	const char*           name = nullptr;
 	std::atomic<uint64_t> ns {0};
 	std::atomic<uint64_t> count {0};
-	bool                  light = false; // Also timed at level 2.
+	bool                  light   = false; // Also timed at level 2.
+	bool                  sampled = false; // Timed at level 2 in one draw of SampleEvery.
+	// The part of the sums already reported.
+	uint64_t reported_ns    = 0;
+	uint64_t reported_count = 0;
 };
+
+// A prime, so a repeating pattern of draws does not always give the same ones.
+inline constexpr uint32_t SampleEvery = 17;
 
 inline constexpr size_t MaxSlots = 128;
 
@@ -52,12 +61,31 @@ inline std::mutex                 g_mutex;
 }
 
 [[nodiscard]] constexpr bool IsLight(std::string_view name) {
-	constexpr std::array<std::string_view, 14> names {
+	constexpr std::array<std::string_view, 17> names {
 	    "gpu.process",      "draw",          "draw.execute", "draw.programs", "draw.targets",
 	    "dispatch",         "dispatch.bind", "bda.sync",     "sched.submit",  "sched.wait",
-	    "tex.create-image", "tex.delete-image", "copy.buffer", "readback.on-gpu-thread"};
+	    "tex.create-image", "tex.delete-image", "copy.buffer", "readback.on-gpu-thread",
+	    "img.allocate",     "img.format-check", "img.pool-flush"};
 	for (const auto light: names) {
 		if (light == name) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// The parts of a draw: too many to time each one of all draws.
+[[nodiscard]] constexpr bool IsSampled(std::string_view name) {
+	constexpr std::array<std::string_view, 20> names {
+	    "draw.execute.bindings", "draw.execute.vertex",  "draw.execute.pipeline",
+	    "draw.execute.rest",     "draw.rest.targets",    "draw.rest.commit",
+	    "draw.rest.state",       "draw.rest.emit",       "commit.transit",
+	    "commit.push",           "desc.resolve-texture", "desc.resolve-texture-hit",
+	    "desc.rebind-buffers",   "desc.upload",          "buf.obtain",
+	    "buf.synchronize",       "tex.find-texture",     "prog.materialize",
+	    "prog.find",             "prog.match"};
+	for (const auto sampled: names) {
+		if (sampled == name) {
 			return true;
 		}
 	}
@@ -70,14 +98,32 @@ inline std::mutex                 g_mutex;
 	if (index >= MaxSlots) {
 		return nullptr;
 	}
-	Detail::g_slots[index].name  = name;
-	Detail::g_slots[index].light = IsLight(name);
+	Detail::g_slots[index].name    = name;
+	Detail::g_slots[index].light   = IsLight(name);
+	Detail::g_slots[index].sampled = IsSampled(name);
 	Detail::g_slot_count.store(index + 1, std::memory_order_release);
 	return &Detail::g_slots[index];
 }
 
 // Set on helper threads, whose time must not be added to the scopes the GPU thread reports.
 inline thread_local bool g_muted = false;
+
+// Set during the draws whose parts are timed at level 2.
+inline thread_local bool g_sampling = false;
+
+// One draw: picks every SampleEvery-th.
+class SampledDraw {
+public:
+	SampledDraw() {
+		if (Level() == 2) {
+			static thread_local uint32_t draws = 0;
+			g_sampling                         = ++draws % SampleEvery == 0;
+		}
+	}
+	~SampledDraw() { g_sampling = false; }
+	SampledDraw(const SampledDraw&)            = delete;
+	SampledDraw& operator=(const SampledDraw&) = delete;
+};
 
 class Scope {
 public:
@@ -88,12 +134,15 @@ public:
 	}
 	~Scope() {
 		if (m_slot != nullptr) {
+			// A sampled time stands for the draws left out.
+			const uint64_t weight = Level() == 2 && !m_slot->light ? SampleEvery : 1u;
 			m_slot->ns.fetch_add(static_cast<uint64_t>(
 			                         std::chrono::duration_cast<std::chrono::nanoseconds>(
 			                             std::chrono::steady_clock::now() - m_start)
-			                             .count()),
+			                             .count()) *
+			                         weight,
 			                     std::memory_order_relaxed);
-			m_slot->count.fetch_add(1, std::memory_order_relaxed);
+			m_slot->count.fetch_add(weight, std::memory_order_relaxed);
 		}
 	}
 	Scope(const Scope&)            = delete;
@@ -102,24 +151,28 @@ public:
 private:
 	[[nodiscard]] static bool Wanted(const Slot* slot) {
 		const auto level = Level();
-		return level == 1 || (level == 2 && slot != nullptr && slot->light);
+		return level == 1 || (level == 2 && slot != nullptr &&
+		                      (slot->light || (slot->sampled && g_sampling)));
 	}
 
 	Slot*                                 m_slot;
 	std::chrono::steady_clock::time_point m_start {};
 };
 
-// Calls log(name, ms_per_s, count_per_s) for each slot and resets the sums.
+// Calls log(name, ms_per_s, count_per_s) for each slot, for the time since the last call. The sums
+// themselves only grow. One thread.
 template <typename Log>
 void Report(double seconds, Log&& log) {
 	const auto count = Detail::g_slot_count.load(std::memory_order_acquire);
 	for (size_t i = 0; i < count; i++) {
 		auto&      slot = Detail::g_slots[i];
-		if (!Detailed() && !slot.light) {
+		if (!Detailed() && !slot.light && !slot.sampled) {
 			continue;
 		}
-		const auto ns   = slot.ns.exchange(0, std::memory_order_relaxed);
-		const auto n    = slot.count.exchange(0, std::memory_order_relaxed);
+		const auto total_ns    = slot.ns.load(std::memory_order_relaxed);
+		const auto total_count = slot.count.load(std::memory_order_relaxed);
+		const auto ns          = total_ns - std::exchange(slot.reported_ns, total_ns);
+		const auto n           = total_count - std::exchange(slot.reported_count, total_count);
 		log(slot.name, static_cast<double>(ns) / 1e6 / seconds, static_cast<double>(n) / seconds);
 	}
 }
