@@ -942,7 +942,7 @@ void CommandScheduler::DumpGpuWork(uint64_t failed_tick, uint64_t completed_tick
 	    "GPU TRACE: failed_tick=%" PRIu64 " last_known_completed=%" PRIu64
 	    " retained=%" PRIu64 " pending_records=%" PRIu64 "\n",
 	    failed_tick, completed_tick, count, m_gpu_trace_count - pending));
-	const auto emit = [this](uint64_t i) {
+	const auto emit = [&](uint64_t i) {
 		const auto& e = m_gpu_trace[i % GpuTraceCapacity];
 		std::string groups;
 		if (m_indirect_args_ring != nullptr && std::strcmp(e.kind, "dispatch-indirect") == 0) {
