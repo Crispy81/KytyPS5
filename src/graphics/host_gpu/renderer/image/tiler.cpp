@@ -319,6 +319,7 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 	    (groups + limits.maxComputeWorkGroupCount[0] - 1u) / limits.maxComputeWorkGroupCount[0]);
 	const uint32_t groups_x = static_cast<uint32_t>((groups + groups_y - 1u) / groups_y);
 	EXIT_NOT_IMPLEMENTED(groups_y > limits.maxComputeWorkGroupCount[1]);
+	m_scheduler.NoteGpuPipeline(m_pipelines[tiling.pipeline_slot], false, true);
 	m_scheduler.MarkGpuWork(new_pipeline ? "host-tile-new" : "host-tile", tiling.pipeline_slot,
 	                        tiling.num_texels, source_offset, target_offset, target_capacity);
 	command.dispatch(groups_x, groups_y, 1);

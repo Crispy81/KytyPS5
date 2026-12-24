@@ -18,6 +18,7 @@
 #include <mutex>
 #include <queue>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -58,6 +59,8 @@ public:
 	// record it reached and which it finished (VK_AMD_buffer_marker), and the dump prints both.
 	void MarkGpuWork(const char* kind, uint64_t shader, uint64_t secondary = 0, uint64_t a = 0,
 	                 uint64_t b = 0, uint64_t c = 0);
+	// Describes the pipeline of the work marked next, for the same dump; needs KYTY_GPU_MARKERS=1.
+	void NoteGpuPipeline(vk::Pipeline pipeline, bool joined, bool pushed);
 	// KYTY_INDIRECT_ARGS_TRACE=1: copies the group counts of the last traced indirect dispatch
 	// into host memory on the GPU, so a device-loss dump can print what the GPU launched.
 	void TraceIndirectArgs(vk::CommandBuffer command, vk::Buffer source, uint64_t offset);
@@ -121,9 +124,16 @@ private:
 		uint64_t                     tick = 0;
 	};
 
+	struct GpuTracePipeline {
+		uint64_t handle    = 0; // 0: not noted.
+		uint64_t first_use = 0; // The first record that used it.
+		bool     joined    = false;
+		bool     pushed    = false;
+	};
 	struct GpuTraceEntry {
 		uint64_t tick, shader, secondary, a, b, c;
 		const char* kind;
+		GpuTracePipeline pipeline;
 	};
 	static constexpr size_t GpuTraceCapacity = 32768;
 	void DumpGpuWork(uint64_t failed_tick, uint64_t completed_tick) const;
@@ -146,6 +156,8 @@ private:
 	std::condition_variable      m_operation_available;
 	std::vector<GpuTraceEntry>    m_gpu_trace = std::vector<GpuTraceEntry>(GpuTraceCapacity);
 	uint64_t                     m_gpu_trace_count = 0;
+	GpuTracePipeline             m_gpu_trace_pipeline; // For the next record.
+	std::unordered_map<uint64_t, uint64_t> m_gpu_trace_first_use; // By pipeline handle.
 	std::unique_ptr<Buffer>      m_indirect_args_ring;
 	std::unique_ptr<Buffer>      m_gpu_markers; // Records reached, records finished.
 	// GPU busy time from per-command-buffer timestamps, logged every five seconds.

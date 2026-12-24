@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/drawReuse.h"
+#include "graphics/host_gpu/renderer/helperPass.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
@@ -1478,10 +1479,20 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		}
 		EXIT_IF(!(pipeline.push_stages & NativeShaderStage(program.stage)));
 	}
+	const auto bind_draw_pipeline = [&] {
+		if (pipeline_bind_point == vk::PipelineBindPoint::eGraphics &&
+		    PipelineFirstEnabled(PipelineFirstDraw) &&
+		    m_context.GetCommandScheduler().GetDynamicState().TakePipelineBind(pipeline.pipeline)) {
+			buffer.Stream().bindPipeline(pipeline_bind_point, pipeline.pipeline);
+		}
+	};
+	bind_draw_pipeline();
 	if (pipeline.uses_image_heap) {
 		m_context.GetImageHeap().Commit(
 		    buffer, pipeline_bind_point, pipeline.pipeline_layout,
 		    pipeline.joined ? PartImageHeapSet : ShaderRecompiler::IR::ImageHeapSet);
+		// Binds again only if the heap's upload moved to another command buffer.
+		bind_draw_pipeline();
 	}
 	// Taken after the heap's upload, which can submit the command buffer when its ring is full.
 	const auto vk_buffer = buffer.Stream();

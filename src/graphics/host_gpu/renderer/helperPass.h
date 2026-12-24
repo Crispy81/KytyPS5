@@ -14,6 +14,7 @@ enum PipelineFirst : uint32_t {
 	PipelineFirstHelpers  = 1, // the emulator's own passes bind their pipeline, then push
 	PipelineFirstTiler    = 2, // the tiler's pipelines are created at startup, not at first use
 	PipelineFirstDispatch = 4, // guest dispatches bind their pipeline before the descriptors too
+	PipelineFirstDraw     = 8, // guest draws too
 };
 
 inline bool PipelineFirstEnabled(PipelineFirst part) {

@@ -1736,6 +1736,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			TextureCacheTraceNoteWritten(d.image_id);
 		}
 	}
+	m_context.GetCommandScheduler().NoteGpuPipeline(pipeline.pipeline, pipeline.joined,
+	                                                pipeline.uses_push_descriptors);
 	m_context.GetCommandScheduler().TraceGpuWork(
 	    mesh_task ? "mesh-task" : mesh_active ? "mesh" : draw.Name(),
 	    state.vertex_info[0].stage.module->info.shader_hash,

@@ -1297,6 +1297,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		}
 	}
 
+	m_context.GetCommandScheduler().NoteGpuPipeline(pipeline.pipeline, pipeline.joined,
+	                                                pipeline.uses_push_descriptors);
 	m_context.GetCommandScheduler().TraceGpuWork("dispatch", program.shader_hash, mode,
 	                                             thread_group_x, thread_group_y, thread_group_z);
 	if (DebugFullBarriers()) {
@@ -1472,6 +1474,8 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			WatchAddressLog("args-buffer", args_buffer->CpuAddress(), args_buffer->Size(), args_offset);
 		}
 	}
+	m_context.GetCommandScheduler().NoteGpuPipeline(pipeline.pipeline, pipeline.joined,
+	                                                pipeline.uses_push_descriptors);
 	m_context.GetCommandScheduler().TraceGpuWork("dispatch-indirect", program.shader_hash, mode,
 	                                             args_addr, trace_b, trace_c);
 	if (CommandScheduler::IndirectArgsTraceEnabled()) {

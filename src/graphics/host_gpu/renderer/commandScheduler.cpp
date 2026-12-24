@@ -812,15 +812,29 @@ void CommandScheduler::TraceGpuWork(const char* kind, uint64_t shader, uint64_t 
 	MarkGpuWork(kind, shader, secondary, a, b, c);
 }
 
+static bool GpuMarkersRequested() {
+	static const bool requested = [] {
+		const char* text = std::getenv("KYTY_GPU_MARKERS");
+		return text != nullptr && *text == '1';
+	}();
+	return requested;
+}
+
+void CommandScheduler::NoteGpuPipeline(vk::Pipeline pipeline, bool joined, bool pushed) {
+	if (!GpuMarkersRequested()) return;
+	const auto handle    = reinterpret_cast<uint64_t>(static_cast<VkPipeline>(pipeline));
+	const auto first_use = m_gpu_trace_first_use.try_emplace(handle, m_gpu_trace_count).first->second;
+	m_gpu_trace_pipeline = {handle, first_use, joined, pushed};
+}
+
 void CommandScheduler::MarkGpuWork(const char* kind, uint64_t shader, uint64_t secondary,
                                    uint64_t a, uint64_t b, uint64_t c) {
 	m_gpu_trace[m_gpu_trace_count % GpuTraceCapacity] =
-	    {CurrentTick(), shader, secondary, a, b, c, kind};
+	    {CurrentTick(), shader, secondary, a, b, c, kind, std::exchange(m_gpu_trace_pipeline, {})};
 	++m_gpu_trace_count;
 
 	static const auto write = [this]() -> PFN_vkCmdWriteBufferMarkerAMD {
-		const char* text = std::getenv("KYTY_GPU_MARKERS");
-		if (text == nullptr || *text != '1') return nullptr;
+		if (!GpuMarkersRequested()) return nullptr;
 		const auto found =
 		    m_graphics.buffer_marker_enabled
 		        ? reinterpret_cast<PFN_vkCmdWriteBufferMarkerAMD>(
@@ -966,6 +980,13 @@ void CommandScheduler::DumpGpuWork(uint64_t failed_tick, uint64_t completed_tick
 			groups += static_cast<int32_t>(record - finished) <= 0  ? " finished"
 			          : static_cast<int32_t>(record - reached) <= 0 ? " RUNNING"
 			                                                        : " not reached";
+		}
+		if (const auto& p = e.pipeline; p.handle != 0) {
+			groups += fmt::sprintf(" pipeline=0x%" PRIx64 " %s %s", p.handle,
+			                       p.joined ? "joined" : "whole", p.pushed ? "pushed" : "bound");
+			groups += p.first_use == i
+			              ? std::string(" NEW")
+			              : fmt::sprintf(" first-used=%" PRIu64 "-jobs-ago", i - p.first_use);
 		}
 		Log::WriteToConsoleAndLog(fmt::sprintf(
 		    "GPU TRACE: tick=%" PRIu64 " %s shader=0x%016" PRIx64
