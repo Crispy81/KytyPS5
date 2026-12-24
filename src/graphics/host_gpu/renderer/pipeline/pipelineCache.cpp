@@ -18,6 +18,7 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/cache/traceCapture.h"
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
+#include "graphics/host_gpu/renderer/pipelineParts.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/shaderPrepare.h"
@@ -94,18 +95,6 @@ vk::PolygonMode ResolvePolygonMode(const HW::ModeControl& mode, bool cull_front,
 		case 2: return vk::PolygonMode::eFill;
 		default: EXIT("Pipeline: invalid polygon mode %u\n", polygon_mode);
 	}
-}
-
-std::string DriverCacheSignature(const vk::PhysicalDeviceProperties& properties) {
-	constexpr char hex[] = "0123456789abcdef";
-	std::string    uuid(VK_UUID_SIZE * 2, '0');
-	for (size_t i = 0; i < VK_UUID_SIZE; i++) {
-		uuid[i * 2]     = hex[properties.pipelineCacheUUID[i] >> 4u];
-		uuid[i * 2 + 1] = hex[properties.pipelineCacheUUID[i] & 0xfu];
-	}
-	// Driver cache entries already distinguish shader code and pipeline state across builds.
-	return fmt::format("KytyPC2:{:08x}:{:08x}:{:08x}:{}\n",
-	                   properties.vendorID, properties.deviceID, properties.driverVersion, uuid);
 }
 
 std::string PipelineCacheTitleId() {
@@ -293,18 +282,40 @@ public:
 		m_cv.notify_one();
 		return task;
 	}
+	// A job that only improves on something a draw already has: it runs while a worker is left
+	// for the others.
+	Handle SubmitLow(std::function<void()> job) {
+		auto task = std::make_shared<Task>();
+		task->run = std::move(job);
+		{
+			std::scoped_lock lock(m_mutex);
+			m_low.push_back(task);
+		}
+		m_cv.notify_one();
+		return task;
+	}
+	// False when the job has started or run.
+	static bool Cancel(const Handle& task) {
+		if (task == nullptr || task->claimed.exchange(true)) {
+			return false;
+		}
+		task->run = nullptr;
+		return true;
+	}
 	// Runs a job that no worker has started yet on the calling thread; false when one has.
 	static bool RunNow(const Handle& task) {
 		if (task == nullptr || task->claimed.exchange(true)) {
 			return false;
 		}
 		task->run();
+		task->run = nullptr; // It may hold what holds the task.
 		return true;
 	}
 
 private:
 	PipelineWorkers() {
 		const auto count = std::clamp(std::thread::hardware_concurrency() / 4u, 1u, 4u);
+		m_low_limit      = std::max(1u, count / 2u);
 		for (uint32_t i = 0; i < count; i++) {
 			std::thread([this] { Run(); }).detach();
 		}
@@ -312,18 +323,34 @@ private:
 	void Run() {
 		for (;;) {
 			Handle task;
+			bool   low = false;
 			{
 				std::unique_lock lock(m_mutex);
-				m_cv.wait(lock, [this] { return !m_jobs.empty(); });
-				task = std::move(m_jobs.front());
-				m_jobs.pop_front();
+				m_cv.wait(lock, [this] {
+					return !m_jobs.empty() || (!m_low.empty() && m_low_running < m_low_limit);
+				});
+				low         = m_jobs.empty();
+				auto& queue = low ? m_low : m_jobs;
+				task        = std::move(queue.front());
+				queue.pop_front();
+				if (low) m_low_running++;
 			}
 			RunNow(task);
+			if (low) {
+				{
+					std::scoped_lock lock(m_mutex);
+					m_low_running--;
+				}
+				m_cv.notify_one();
+			}
 		}
 	}
 	std::mutex         m_mutex;
 	std::condition_variable m_cv;
 	std::deque<Handle> m_jobs;
+	std::deque<Handle> m_low;
+	uint32_t           m_low_running = 0;
+	uint32_t           m_low_limit   = 1;
 };
 
 // KYTY_FAST_COMPUTE=1: a compute shader met for the first time runs in a version compiled without
@@ -516,6 +543,7 @@ ShaderModule* PipelineCache::CompileModuleAsync(Program& program, const ProgramK
 			}
 		}
 		pending->spirv = std::move(result.spirv);
+		module.spirv   = KeepSpirv(pending->spirv);
 		std::scoped_lock lock(m_finished_mutex);
 		m_finished_modules.push_back(pending);
 		m_finished_count.fetch_add(1, std::memory_order_release);
@@ -691,7 +719,27 @@ struct PipelineCache::PendingPipeline {
 	bool                    done = false;
 	Pipeline                result;
 	PipelineWorkers::Handle task;
+	// With a joined result: its stages, and the whole pipeline that takes over.
+	std::array<std::shared_ptr<const ShaderModule>, 4> stages;
+	std::atomic<bool>                                  whole_done {false};
+	Pipeline                                           whole;
+	PipelineWorkers::Handle                            whole_task;
+
+	[[nodiscard]] std::array<const ShaderModule*, 4> Stages() const {
+		std::array<const ShaderModule*, 4> result {};
+		for (size_t i = 0; i < stages.size(); i++) result[i] = stages[i].get();
+		return result;
+	}
 };
+
+void PipelineCache::SubmitWhole(GraphicContext& graphics, vk::PipelineCache cache,
+                                const std::shared_ptr<PendingPipeline>& pending,
+                                const GraphicsPipelineKey&              key) {
+	pending->whole_task = PipelineWorkers::Get().SubmitLow([pending, key, &graphics, cache] {
+		CreatePipelineInternal(graphics, pending->whole, key, pending->Stages(), cache);
+		pending->whole_done.store(true, std::memory_order_release);
+	});
+}
 
 void PipelineCache::AdoptPendingPipeline(Pipeline& pipeline, bool wait) {
 	const auto it = m_pending_pipelines.find(&pipeline);
@@ -699,11 +747,11 @@ void PipelineCache::AdoptPendingPipeline(Pipeline& pipeline, bool wait) {
 		return;
 	}
 	auto& pending = *it->second;
-	if (wait) {
-		// A job no worker has started yet runs here rather than behind the queue.
-		PipelineWorkers::RunNow(pending.task);
-	}
-	{
+	if (!pipeline.joined) {
+		if (wait) {
+			// A job no worker has started yet runs here rather than behind the queue.
+			PipelineWorkers::RunNow(pending.task);
+		}
 		std::unique_lock lock(pending.mutex);
 		if (!pending.done) {
 			if (!wait) {
@@ -712,6 +760,20 @@ void PipelineCache::AdoptPendingPipeline(Pipeline& pipeline, bool wait) {
 			pending.cv.wait(lock, [&] { return pending.done; });
 		}
 		pipeline = pending.result;
+		if (pipeline.joined && pending.whole_task != nullptr) {
+			return; // The whole one follows.
+		}
+	} else {
+		if (!pending.whole_done.load(std::memory_order_acquire)) {
+			return;
+		}
+		if (PreparedPipelines::Level(m_graphics) == 3) {
+			m_pairs.emplace(&pipeline, Pair {pipeline, pending.whole});
+		} else {
+			m_replaced.push_back(pipeline.pipeline);
+			pipeline = pending.whole;
+		}
+		m_prepared->NoteSwap();
 	}
 	m_pending_pipelines.erase(it);
 }
@@ -1082,6 +1144,7 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	    .info           = std::move(info),
 	    .specialization = program.specialization,
 	    .function_code  = {function_code.begin(), function_code.end()},
+	    .spirv          = KeepSpirv(result.spirv),
 	});
 	ReportShaderVersion(key, module);
 	m_compiled[static_cast<size_t>(key.stage)]++;
@@ -1326,16 +1389,30 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 	ShaderRecompiler::IR::SetUnboundedImageTableRows(Config::UnboundedImageTableRows());
 	ShaderRecompiler::IR::SetBranchPhiDescriptors(Config::BranchPhiDescriptorsEnabled());
 	InitializeDriverCache();
-	ShaderRecompiler::IR::SetSpecializationFailureSink(LogSpecializationFailure);
-	WarmUp(shader_store);
 	if (ShaderPrepare::Enabled()) {
-		ShaderPrepare::SetSource(m_graphics, [this](const ShaderPrepare::UsedVisitor& visit) {
+		ShaderPrepare::Source source;
+		source.used = [this](const ShaderPrepare::UsedVisitor& visit) {
 			for (const auto& [key, program]: m_program_cache) {
 				for (const auto& module: program.modules) {
 					visit(key.stage, key.hash, key.user_data_count, key.static_state, module);
 				}
 			}
-		});
+		};
+		source.finished  = [this] { UsePrepared(); };
+		source.build_key = ShaderBuildKey(m_graphics);
+		ShaderPrepare::SetSource(m_graphics, PipelineCacheTitleId(), std::move(source));
+	}
+	if (!ShaderPrepare::Needed()) {
+		UsePrepared();
+	}
+	ShaderRecompiler::IR::SetSpecializationFailureSink(LogSpecializationFailure);
+	WarmUp(shader_store);
+}
+
+void PipelineCache::UsePrepared() {
+	if (PreparedPipelines::Requested()) {
+		m_prepared = std::make_unique<PreparedPipelines>(m_graphics, m_driver_cache,
+		                                                 PipelineCacheTitleId());
 	}
 }
 
@@ -1349,17 +1426,32 @@ PipelineCache::~PipelineCache() {
 	for (auto& pipeline: m_graphics_pipelines | std::views::values) {
 		AdoptPendingPipeline(pipeline, true);
 	}
+	// What is left are whole pipelines to come for joined ones.
+	for (const auto& pending: m_pending_pipelines | std::views::values) {
+		if (!PipelineWorkers::Cancel(pending->whole_task)) {
+			while (!pending->whole_done.load(std::memory_order_acquire)) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			DestroyPipeline(pending->whole);
+		}
+	}
+	m_pending_pipelines.clear();
 	GetFastCompute().WaitIdle();
 	GetFastCompute().TakeFinished([this](uint64_t id, vk::Pipeline full) {
 		return std::exchange(m_compute_pipelines.at(id).pipeline, full);
 	});
 	GetFastCompute().DestroyReplaced(m_graphics.device);
 	Save();
+	for (const auto& [pipeline, pair]: m_pairs) {
+		DestroyPipeline(pipeline->joined ? pair.whole : pair.joined);
+	}
+	m_prepared.reset(); // Its parts; the joined pipelines go with the others.
+	for (const auto pipeline: m_replaced) {
+		m_graphics.device.destroyPipeline(pipeline, nullptr);
+	}
 	auto destroy = [this](const auto& pipelines) {
 		for (const auto& pipeline: pipelines | std::views::values) {
-			m_graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
-			m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
-			m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+			DestroyPipeline(pipeline);
 		}
 	};
 	destroy(m_graphics_pipelines);
@@ -1370,6 +1462,13 @@ PipelineCache::~PipelineCache() {
 		}
 	}
 	m_graphics.device.destroyPipelineCache(m_driver_cache, nullptr);
+}
+
+void PipelineCache::DestroyPipeline(const Pipeline& pipeline) const {
+	m_graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
+	if (pipeline.joined) return;
+	m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
+	m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
 }
 
 void PipelineCache::InitializeDriverCache() {
@@ -1391,34 +1490,10 @@ void PipelineCache::InitializeDriverCache() {
 	}
 	std::vector<uint8_t> initial_data;
 	if (cache_exists) {
-		Common::File file(m_driver_cache_path, Common::File::Mode::Read);
-		const auto   file_size = file.IsInvalid() ? 0 : file.Size();
-		const auto   signature = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
-		if (file_size >= signature.size() + sizeof(uint64_t) &&
-		    file_size <= std::numeric_limits<uint32_t>::max()) {
-			std::string cached_signature(signature.size(), '\0');
-			uint64_t    payload_hash = 0;
-			initial_data.resize(file_size - signature.size() - sizeof(payload_hash));
-			uint32_t signature_read = 0;
-			uint32_t hash_read      = 0;
-			uint32_t payload_read   = 0;
-			file.Read(cached_signature.data(), static_cast<uint32_t>(cached_signature.size()),
-			          &signature_read);
-			file.Read(&payload_hash, sizeof(payload_hash), &hash_read);
-			file.Read(initial_data.data(), static_cast<uint32_t>(initial_data.size()),
-			          &payload_read);
-			file.Close();
-			if (signature_read != cached_signature.size() || hash_read != sizeof(payload_hash) ||
-			    payload_read != initial_data.size() || cached_signature != signature ||
-			    XXH3_64bits(initial_data.data(), initial_data.size()) != payload_hash) {
-				initial_data.clear();
-				PipelineCacheLog(
-				    "Vulkan pipeline cache: invalidating {} (driver or data mismatch)",
-				    path);
-			}
-		} else {
-			file.Close();
-			PipelineCacheLog("Vulkan pipeline cache: invalidating {} (invalid file size)", path);
+		std::string problem;
+		initial_data = ReadDriverCacheFile(m_graphics, m_driver_cache_path, problem);
+		if (!problem.empty()) {
+			PipelineCacheLog("Vulkan pipeline cache: invalidating {} ({})", path, problem);
 		}
 	}
 
@@ -1492,30 +1567,7 @@ void PipelineCache::WriteDriverCache() const {
 		return;
 	}
 	payload.resize(size);
-	auto       prefix       = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
-	const auto payload_hash = XXH3_64bits(payload.data(), payload.size());
-	prefix.append(reinterpret_cast<const char*>(&payload_hash), sizeof(payload_hash));
-	if (!Common::File::CreateDirectories(m_driver_cache_path.parent_path())) {
-		PipelineCacheLog("Vulkan pipeline cache: failed to create cache directory");
-		return;
-	}
-	auto temp_path = m_driver_cache_path;
-	temp_path += ".tmp";
-	Common::File file;
-	uint32_t     prefix_written  = 0;
-	uint32_t     payload_written = 0;
-	if (file.Create(temp_path)) {
-		file.Write(prefix.data(), static_cast<uint32_t>(prefix.size()), &prefix_written);
-		file.Write(payload.data(), static_cast<uint32_t>(payload.size()), &payload_written);
-	}
-	const bool flushed = !file.IsInvalid() && file.Flush();
-	file.Close();
-	const bool written = prefix_written == prefix.size() && payload_written == payload.size() && flushed;
-	std::error_code error;
-	if (written) {
-		std::filesystem::rename(temp_path, m_driver_cache_path, error);
-	}
-	if (!written || error) {
+	if (!WriteDriverCacheFile(m_graphics, m_driver_cache_path, payload)) {
 		PipelineCacheLog("Vulkan pipeline cache: failed to write {}",
 		                 Common::PathToString(m_driver_cache_path));
 		return;
@@ -2058,8 +2110,16 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	auto [iter, inserted] = m_graphics_pipelines.try_emplace(key);
 	auto& pipeline        = iter->second;
 	if (!inserted) {
-		if (pipeline.pipeline == nullptr) {
+		if (pipeline.pipeline == nullptr || pipeline.joined) {
 			AdoptPendingPipeline(pipeline, m_sync_compile);
+		}
+		if (!m_pairs.empty() && pipeline.joined != HalvesCompare::Joined()) {
+			if (const auto pair = m_pairs.find(&pipeline); pair != m_pairs.end()) {
+				pipeline = pipeline.joined ? pair->second.whole : pair->second.joined;
+			}
+		}
+		if (m_prepared != nullptr) {
+			m_prepared->NoteDraw(pipeline.joined);
 		}
 		return pipeline;
 	}
@@ -2071,29 +2131,50 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		}
 	}
 
-	if (AsyncPipelinesEnabled() && !m_sync_compile) {
-		// The worker gets copies: a program's module list can grow and move its modules.
-		std::array<std::shared_ptr<const ShaderModule>, 4> copies;
+	const int  halves = m_prepared != nullptr ? PreparedPipelines::Level(m_graphics) : 0;
+	const bool async  = AsyncPipelinesEnabled() && !m_sync_compile;
+	// The worker gets copies: a program's module list can grow and move its modules.
+	const auto make_pending = [&] {
+		auto pending = std::make_shared<PendingPipeline>();
 		for (size_t i = 0; i < stages.size(); i++) {
 			if (stages[i] != nullptr) {
-				copies[i] = std::make_shared<const ShaderModule>(*stages[i]);
+				pending->stages[i] = std::make_shared<const ShaderModule>(*stages[i]);
 			}
 		}
-		auto pending = std::make_shared<PendingPipeline>();
 		m_pending_pipelines.emplace(&pipeline, pending);
-		pending->task = PipelineWorkers::Get().Submit([pending, key, copies, &graphics = m_graphics,
-		                               cache = m_driver_cache] {
-			std::array<const ShaderModule*, 4> worker_stages {};
-			for (size_t i = 0; i < copies.size(); i++) {
-				worker_stages[i] = copies[i].get();
-			}
+		return pending;
+	};
+	if (halves != 0 && !async &&
+	    m_prepared->Join(pipeline, key, stages,
+	                     halves >= 2 ? PreparedPipelines::Compile::Always
+	                                 : PreparedPipelines::Compile::Never)) {
+		m_prepared->NoteInstant();
+		if (halves != 2) {
+			SubmitWhole(m_graphics, m_driver_cache, make_pending(), key);
+		}
+		StorePipeline(key);
+		CheckpointDriverCache();
+		return pipeline;
+	}
+
+	if (async) {
+		auto pending  = make_pending();
+		pending->task = PipelineWorkers::Get().Submit([pending, key, &graphics = m_graphics, halves,
+		                               prepared = m_prepared.get(), cache = m_driver_cache] {
 			Pipeline result;
 			{
 				Common::DebugCounters::ScopedTimer timer(
 				    Common::DebugCounters::Counter::PipelinesCreated,
 				    Common::DebugCounters::Counter::PipelineCreateNs,
 				    Common::DebugCounters::Peak::PipelineCreateNs);
-				CreatePipelineInternal(graphics, result, key, worker_stages, cache);
+				if (halves == 0 ||
+				    !prepared->Join(result, key, pending->Stages(),
+				                    halves >= 2 ? PreparedPipelines::Compile::Always
+				                                : PreparedPipelines::Compile::Pixel)) {
+					CreatePipelineInternal(graphics, result, key, pending->Stages(), cache);
+				} else if (halves != 2) {
+					SubmitWhole(graphics, cache, pending, key);
+				}
 			}
 			std::scoped_lock lock(pending->mutex);
 			pending->result = result;
@@ -2161,7 +2242,15 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 			    GetFastCompute().Create(m_graphics, module.id, pipeline.pipeline_layout,
 			                            ComputePipelineSource(module), m_driver_cache);
 		} else {
-			CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
+			CreateComputeLayouts(m_graphics, pipeline, module);
+			if (m_prepared != nullptr) {
+				pipeline.pipeline = m_prepared->Compute(pipeline.pipeline_layout, module);
+			}
+			if (!pipeline.pipeline) {
+				pipeline.pipeline = CreateComputePipeline(m_graphics, pipeline.pipeline_layout,
+				                                          ComputePipelineSource(module),
+				                                          m_driver_cache);
+			}
 		}
 	}
 	CheckpointDriverCache();

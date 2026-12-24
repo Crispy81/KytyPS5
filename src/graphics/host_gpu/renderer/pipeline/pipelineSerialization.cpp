@@ -3,6 +3,8 @@
 #include "common/logging/log.h"
 #include "common/parallelFor.h"
 #include "common/stringUtils.h"
+#include "graphics/host_gpu/renderer/computePipeline.h"
+#include "graphics/host_gpu/renderer/pipelineParts.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
@@ -82,6 +84,15 @@ std::vector<uint8_t> StoreHeader(const GraphicContext& graphics) {
 	return std::move(header.bytes);
 }
 
+} // namespace
+
+uint64_t ShaderBuildKey(const GraphicContext& graphics) {
+	const auto header = StoreHeader(graphics);
+	return header.empty() ? 0 : XXH3_64bits(header.data(), header.size());
+}
+
+namespace {
+
 // Record fields, shared by writing and reading.
 template <class S, class Key> void IoKey(S& io, Key& key) {
 	auto& [stage, hash, user_data_count, static_state] = key;
@@ -89,8 +100,10 @@ template <class S, class Key> void IoKey(S& io, Key& key) {
 }
 
 template <class S, class Module> void IoModule(S& io, Module& stage) {
-	// The handle comes from the SPIR-V; stored programs have no function code.
-	auto& [id, handle, info, specialization, function_code, rect_parameters, mesh_task] = stage;
+	// The handle comes from the SPIR-V, which has a field of its own in the record; stored programs
+	// have no function code.
+	auto& [id, handle, info, specialization, function_code, rect_parameters, mesh_task, spirv] =
+	    stage;
 	IoAll(io, id, info, specialization, rect_parameters, mesh_task);
 }
 
@@ -190,7 +203,15 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 	for (const auto* module: modules | std::views::values) {
 		if (module != nullptr && module->info.stage == ShaderType::Compute) {
 			jobs.emplace_back([this, module, &pipeline = m_compute_pipelines[module->id]] {
-				CreatePipelineInternal(m_graphics, pipeline, *module, m_driver_cache);
+				CreateComputeLayouts(m_graphics, pipeline, *module);
+				if (m_prepared != nullptr) {
+					pipeline.pipeline = m_prepared->Compute(pipeline.pipeline_layout, *module);
+				}
+				if (!pipeline.pipeline) {
+					pipeline.pipeline = CreateComputePipeline(m_graphics, pipeline.pipeline_layout,
+					                                          ComputePipelineSource(*module),
+					                                          m_driver_cache);
+				}
 			});
 		}
 	}
@@ -252,6 +273,7 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 				return false;
 			}
 			module.module = CompileSPV(spirv, m_graphics.device);
+			module.spirv  = KeepSpirv(spirv);
 			program->second.modules.push_back(std::move(module));
 			break;
 		}
@@ -335,7 +357,16 @@ bool PipelineCache::CreateGraphicsPipeline(Pipeline& pipeline, const GraphicsPip
 		}
 		stages[i] = found->second;
 	}
-	CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+	const int level = m_prepared != nullptr ? PreparedPipelines::Level(m_graphics) : 0;
+	if (level < 2 ||
+	    !m_prepared->Join(pipeline, key, stages, PreparedPipelines::Compile::Always)) {
+		CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+	} else if (level == 3) {
+		Pair pair {.joined = pipeline};
+		CreatePipelineInternal(m_graphics, pair.whole, key, stages, m_driver_cache);
+		std::scoped_lock lock(m_pairs_mutex);
+		m_pairs.emplace(&pipeline, pair);
+	}
 	return true;
 }
 

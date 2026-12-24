@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
 
+#include <array>
 #include <source_location>
 #include <memory>
 #include <string_view>
@@ -182,6 +183,7 @@ private:
 	vk::QueryPool                m_gpu_time_pool = nullptr;
 	uint32_t                     m_gpu_time_slot = 0;
 	std::vector<uint64_t>        m_gpu_time_ticks = std::vector<uint64_t>(GpuTimeSlots, 0);
+	std::array<bool, GpuTimeSlots> m_gpu_time_joined {}; // HalvesCompare::Joined at the start.
 	uint64_t                     m_gpu_time_busy_ns = 0;
 	uint64_t                     m_gpu_time_buffers = 0;
 	std::chrono::steady_clock::time_point m_gpu_time_start = std::chrono::steady_clock::now();

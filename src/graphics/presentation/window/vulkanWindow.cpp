@@ -430,7 +430,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	if (env_on("KYTY_ZERO_COPY") || env_on("KYTY_BDA_FALLBACK") || env_on("KYTY_BDA_READS")) {
 		graphics.external_memory_host_enabled = add(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
 	}
-	if (env_on("KYTY_PREPARE_SHADERS") &&
+	if ((env_on("KYTY_PREPARE_SHADERS") || env_on("KYTY_PIPELINE_HALVES")) &&
 	    HasExtension(available_extensions, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
 	    HasExtension(available_extensions, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
 		vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT library {};
@@ -439,6 +439,11 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		graphics.pipeline_library_enabled = library.graphicsPipelineLibrary == VK_TRUE &&
 		                                    add(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
 		                                    add(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+		vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT properties {};
+		vk::PhysicalDeviceProperties2 properties_query {.pNext = &properties};
+		physical_device.getProperties2(&properties_query);
+		graphics.pipeline_library_fast_linking =
+		    properties.graphicsPipelineLibraryFastLinking == VK_TRUE;
 	}
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
 	// Pixel shaders that export stencil (DB_SHADER_CONTROL stencil value export).
@@ -646,6 +651,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	auto features13                = WindowContext::RequiredVulkan13Features();
 	features13.robustImageAccess   = supported13.robustImageAccess;
 	features13.subgroupSizeControl = graphics.compute_subgroup_size_control_enabled;
+	features13.pipelineCreationCacheControl = supported13.pipelineCreationCacheControl;
+	graphics.pipeline_cache_control_enabled =
+	    supported13.pipelineCreationCacheControl == VK_TRUE;
 	if (fsr) {
 		device_features.shaderInt16            = supported2.features.shaderInt16;
 		features12.shaderFloat16               = supported12.shaderFloat16;

@@ -368,6 +368,7 @@ void ShaderInit();
 void ShaderSetStencilExportSupported(bool supported);
 bool ShaderStencilExportSupported();
 void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data);
+void ShaderUnmapUserData(uint64_t addr);
 uint32_t ShaderPixelExportTarget(uint32_t shader_mask, uint32_t export_index);
 
 void     ShaderDbgDumpInputInfo(const ShaderVertexInputInfo& info);

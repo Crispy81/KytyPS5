@@ -426,8 +426,13 @@ static void LoadElf(const std::filesystem::path& elf, bool dbg_print_reloc = fal
 	}
 }
 
-static void Execute(const std::filesystem::path& game_patch) {
-	std::thread([game_patch] {
+static void Execute(const RunOptions& options, const std::string& title_id) {
+	std::thread([game = options.app0_dir, game_patch = options.game_patch, title_id] {
+		// Here the window already answers, and shows how far it is.
+		if (Libs::Graphics::ShaderPrepare::Needed() &&
+		    !Libs::Graphics::ShaderPrepare::Run(game, title_id)) {
+			std::quick_exit(0);
+		}
 		Common::Singleton<Loader::RuntimeLinker>::Instance()->Execute(game_patch);
 	}).detach();
 	Libs::Graphics::WindowRun();
@@ -474,18 +479,13 @@ void Run(const RunOptions& options) {
 
 	MountSandboxDirs();
 
-	if (Libs::Graphics::ShaderPrepare::Enabled()) {
-		Libs::Graphics::ShaderPrepare::Run(options.app0_dir, title_id);
-		std::quick_exit(0);
-	}
-
 	Loader::AddContentLoad(options.addcont_dir, options.addcont, title_id);
 	auto* rt = Common::Singleton<Loader::RuntimeLinker>::Instance();
 	Libs::InitAll(rt->Symbols());
 
 	LoadElf(options.elf);
 
-	Execute(options.game_patch);
+	Execute(options, title_id);
 }
 
 } // namespace Emulator

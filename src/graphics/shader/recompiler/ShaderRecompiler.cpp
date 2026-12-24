@@ -540,7 +540,11 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	     static_cast<uint64_t>(native_cfg.blocks.size()),
 	     static_cast<uint64_t>(native_cfg.natural_loops.size()),
 	     static_cast<uint64_t>(native_cfg.back_edges.size()), phase_ms());
-	if (native_cfg.irreducible) {
+	// The dispatcher is one loop around a switch over all blocks. Drivers take minutes or never
+	// finish when it is large; the resource tracker reads small jump tables from it.
+	constexpr size_t LargeDispatcher = 256;
+	if (native_cfg.irreducible &&
+	    !(native_cfg.only_tables && native_cfg.blocks.size() >= LargeDispatcher)) {
 		LogDispatcherFallback(options, native_cfg, "build");
 	} else {
 		LOGF("ShaderRecompiler %s phase begin: hash=0x%016" PRIx64 " CFG Structurize\n", stage,

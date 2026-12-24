@@ -8407,6 +8407,61 @@ void TestNewShaderRecompilerSetpcJumpTable() {
   CheckSpirvBinaryValidates(result.spirv);
 }
 
+// The jump table of a program too large for the dispatcher becomes branches.
+void TestNewShaderRecompilerLargeSetpcJumpTable() {
+  std::vector<uint32_t> shader(400, EncodeSopp(0x02, 0)); // s_branch to the next: a block each
+  const auto table = std::to_array<uint32_t>({
+      EncodeSop2(0x07, 0, 0, 131), // s_min_u32 s0, s0, 3
+      EncodeSop2(0x1e, 0, 0, 131), // s_lshl_b32 s0, s0, 3
+      EncodeSop1(0x1f, 8, 0),      // s_getpc_b64 s[8:9]
+      EncodeSop2(0x00, 8, 8, 255), // s_add_u32 s8, s8, literal
+      0x00000044u,
+      EncodeSop2(0x04, 9, 9, 128), // s_addc_u32 s9, s9, 0
+      EncodeSmem0(0x01, 4, 4),
+      0u,                          // s_load_dwordx2 s[4:5], s[8:9], s0
+      EncodeSopp(0x0c, 0),         // s_waitcnt 0
+      EncodeSop1(0x1f, 10, 0),     // s_getpc_b64 s[10:11]
+      EncodeSop2(0x00, 10, 10, 4), // s_add_u32 s10, s10, s4
+      EncodeSop2(0x04, 11, 11, 5), // s_addc_u32 s11, s11, s5
+      EncodeSop1(0x20, 0, 10),     // s_setpc_b64 s[10:11]
+      EncodeSMovB32(1, 129),       // case 0
+      EncodeSopp(0x02, 3),
+      EncodeSMovB32(2, 129), // case 1
+      EncodeSopp(0x02, 1),
+      EncodeSMovB32(3, 129), // case 2
+      EncodeVop1(0x01, 0, 1), // after the switch: v_mov_b32 v0, s1
+      EncodeSopp(0x01, 0),
+      0x0000000cu, 0u, 0x00000014u, 0u, 0x0000001cu, 0u, 0x0000000cu, 0u,
+  });
+  shader.insert(shader.end(), table.begin(), table.end());
+
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.dump_ir = true;
+  auto result = RecompileForTest(shader, options);
+  Check(!result.program.dispatcher_fallback && !SpirvContainsOpcode(result.spirv, 251),
+        "large S_SETPC_B64 jump table selected the dispatcher");
+  Check(result.ir_dump.find("LoadAddressU32") == std::string::npos,
+        "structured S_SETPC_B64 jump table load reached normal IR");
+  CheckSpirvBinaryValidates(result.spirv);
+
+  ShaderRecompiler::Decoder::Program decoded;
+  ShaderRecompiler::Decoder::DecodeProgram(std::span{shader}, decoded);
+  const auto graph = ShaderRecompiler::CFG::BuildGraph(decoded);
+  const auto structured = ShaderRecompiler::CFG::Structurize(graph);
+  Check(graph.only_tables && !structured.unsupported &&
+            CfgInstructionCoverage(structured, decoded.instructions.size()) ==
+                CfgInstructionCoverage(graph, decoded.instructions.size()),
+        "structurizing a jump table changed instruction coverage");
+  std::vector<std::pair<uint32_t, uint32_t>> selectors;
+  for (const auto &expression : structured.expressions) {
+    if (expression.op == ShaderRecompiler::CFG::ConditionExpression::Op::Selector)
+      selectors.emplace_back(expression.lhs, expression.rhs);
+  }
+  // Two table entries lead to case 0, so it is what remains.
+  Check(selectors == std::vector<std::pair<uint32_t, uint32_t>>{{0u, 8u}, {0u, 16u}},
+        "structurized jump table tests the wrong selector values");
+}
+
 void TestNewShaderRecompilerPrunesUnreachableSetpcMetadata() {
   const uint32_t shader[] = {
       EncodeSop2(0x07, 0, 0, 129), // s_min_u32 s0, s0, 1
@@ -13753,6 +13808,7 @@ int main() {
   TestEmbeddedFetchPreservesSharedScalarLoad();
   TestEmbeddedVertexFormatSwizzle();
   TestNewShaderRecompilerSetpcJumpTable();
+  TestNewShaderRecompilerLargeSetpcJumpTable();
   TestNewShaderRecompilerPrunesUnreachableSetpcMetadata();
   TestNewShaderRecompilerSetpcDwordJumpTable(6);
   TestNewShaderRecompilerSetpcDwordJumpTable(106);

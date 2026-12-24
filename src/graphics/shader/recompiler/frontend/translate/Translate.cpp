@@ -885,6 +885,9 @@ void Translator::AddBranchCondition(const CFG::Graph& graph, const CFG::BasicBlo
 			case CFG::ConditionExpression::Op::Variable: return ir.GetGotoVariable(value.lhs);
 			case CFG::ConditionExpression::Op::Native:
 				return native_condition(static_cast<CFG::BranchCondition>(value.lhs));
+			case CFG::ConditionExpression::Op::Selector:
+				return IR::U1(ir.Emit(IR::ValueOpcode::IEqual32,
+				                      {ReadScalarCode(value.lhs), IR::Value(value.rhs)}));
 			case CFG::ConditionExpression::Op::Not: return ir.LogicalNot(self(self, value.lhs));
 			case CFG::ConditionExpression::Op::Or:
 				return ir.LogicalOr(self(self, value.lhs), self(self, value.rhs));

@@ -35,6 +35,7 @@ namespace Libs::Graphics {
 struct GraphicContext;
 struct ShaderParams;
 class CommandBuffer;
+class PreparedPipelines;
 
 namespace ShaderRecompiler {
 struct CompileOptions;
@@ -127,6 +128,8 @@ struct ShaderModule {
 	std::vector<RectListParameter>               rect_parameters;
 	// Indirect mesh draw: a task shader reads the records and launches the groups.
 	bool                                         mesh_task = false;
+	// Kept for pipeline halves only, which use the code with other descriptor sets.
+	std::shared_ptr<const std::vector<uint32_t>> spirv;
 };
 
 // A draw's depth target and its first color_count color targets.
@@ -199,6 +202,10 @@ public:
 		vk::ShaderStageFlags    push_stages;
 		bool                    uses_push_descriptors = false;
 		bool                    uses_image_heap       = false;
+		// Joined from parts (pipelineParts.h): the vertex and pixel shader have a descriptor set
+		// each, and PreparedPipelines owns the layouts.
+		bool                                   joined = false;
+		std::array<vk::DescriptorSetLayout, 2> part_sets {};
 	};
 
 	// Reads the shaders and registers bound in `command` into the state's shader stages.
@@ -282,6 +289,22 @@ private:
 	struct PendingPipeline;
 	std::unordered_map<const Pipeline*, std::shared_ptr<PendingPipeline>>      m_pending_pipelines;
 	void AdoptPendingPipeline(Pipeline& pipeline, bool wait);
+	// Has a worker build the whole pipeline that a joined one stands in for.
+	static void SubmitWhole(GraphicContext& graphics, vk::PipelineCache cache,
+	                        const std::shared_ptr<PendingPipeline>& pending,
+	                        const GraphicsPipelineKey& key);
+	void                               UsePrepared();
+	std::unique_ptr<PreparedPipelines> m_prepared;
+	// Joined pipelines whose whole one took over; earlier commands may still use them.
+	std::vector<vk::Pipeline>          m_replaced;
+	// KYTY_PIPELINE_HALVES=3: both kinds of a pipeline, which take turns.
+	struct Pair {
+		Pipeline joined;
+		Pipeline whole;
+	};
+	std::unordered_map<const Pipeline*, Pair> m_pairs;
+	std::mutex                                m_pairs_mutex; // While warming up.
+	void DestroyPipeline(const Pipeline& pipeline) const;
 	std::unordered_map<uint64_t, Pipeline>                                     m_compute_pipelines;
 	std::unordered_map<uint64_t, ShaderTessellationInputInfo>                  m_tess_layouts;
 	// Records everything first created if a shader store is open, and writes the driver cache.
@@ -332,6 +355,8 @@ private:
 // The shader store of the running title; empty unless --shader-cache is on in a Release build
 // without debug dumps, which change the SPIR-V.
 std::filesystem::path ShaderStorePath();
+// Changes when the same shader could give other SPIR-V: with the build, the card or the driver.
+uint64_t ShaderBuildKey(const GraphicContext& graphics);
 // Host capabilities that change the emitted SPIR-V.
 ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics);
 

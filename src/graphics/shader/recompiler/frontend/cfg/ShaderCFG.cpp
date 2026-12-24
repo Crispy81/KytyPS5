@@ -999,6 +999,35 @@ public:
 				add_goto(1, term.true_block);
 			} else if (term.kind == TerminatorKind::Return) {
 				Insert(m_root, end, Kind::Return);
+			} else if (term.kind == TerminatorKind::IndirectBranch &&
+			           term.indirect_selector_code != UINT32_MAX &&
+			           !term.indirect_selector_targets.empty()) {
+				// A goto per target, on tests captured like the condition above. The target with
+				// the most table entries needs none.
+				std::vector<std::pair<uint32_t, std::vector<uint32_t>>> cases;
+				for (size_t i = 0; i < term.indirect_selector_targets.size(); i++) {
+					const auto target = term.indirect_selector_targets[i];
+					auto       found  = std::ranges::find(cases, target,
+					                                      &std::pair<uint32_t, std::vector<uint32_t>>::first);
+					if (found == cases.end()) found = cases.emplace(cases.end(), target, std::vector<uint32_t> {});
+					found->second.push_back(term.indirect_selector_values[i]);
+				}
+				const auto rest = std::ranges::max_element(
+				    cases, {}, [](const auto& value) { return value.second.size(); });
+				auto& captures = m_table_captures[block.id];
+				for (auto it = cases.begin(); it != cases.end(); ++it) {
+					if (it == rest) continue;
+					uint32_t chosen = 0;
+					for (const auto value: it->second) {
+						chosen = Expression(ExprOp::Or, chosen,
+						                    Expression(ExprOp::Selector, term.indirect_selector_code, value));
+					}
+					const auto variable =
+					    CaptureVariable(static_cast<uint32_t>(source.blocks.size())) + m_table_variables++;
+					captures.push_back({variable, chosen});
+					add_goto(Expression(ExprOp::Variable, variable), it->first);
+				}
+				add_goto(1, rest->first);
 			} else {
 				Fail("indirect control flow requires dispatcher lowering");
 			}
@@ -1268,11 +1297,26 @@ private:
 			default: return false;
 		}
 	}
+	bool ReadsNative(uint32_t expression) const {
+		const auto& value = m_graph.expressions[expression];
+		switch (value.op) {
+			case ExprOp::Native:
+			case ExprOp::Selector: return true;
+			case ExprOp::Not: return ReadsNative(value.lhs);
+			case ExprOp::Or: return ReadsNative(value.lhs) || ReadsNative(value.rhs);
+			default: return false;
+		}
+	}
 	bool Modifies(Node* node, uint32_t expression) const {
 		if (node->kind == Kind::Set && RefersTo(expression, node->id)) return true;
 		if (node->kind == Kind::Code &&
 		    m_source.blocks[node->id].terminator.kind == TerminatorKind::ConditionalBranch &&
 		    RefersTo(expression, CaptureVariable(node->id))) return true;
+		if (const auto table = m_table_captures.find(node->id);
+		    node->kind == Kind::Code && table != m_table_captures.end() &&
+		    std::ranges::any_of(table->second, [&](const auto& capture) {
+			    return RefersTo(expression, capture.variable);
+		    })) return true;
 		return std::ranges::any_of(node->children, [&](auto* child) { return Modifies(child, expression); });
 	}
 	bool Complements(uint32_t first, uint32_t second) const {
@@ -1295,7 +1339,7 @@ private:
 					const auto& previous = m_graph.blocks[current];
 					// Route assignments cannot observe guest writes; native predicates must stay at their original Code.
 					const bool captures_native = std::ranges::any_of(previous.assignments, [&](const auto& assignment) {
-						return m_graph.expressions[assignment.expression].op == ExprOp::Native;
+						return ReadsNative(assignment.expression);
 					});
 					if (captures_native ||
 					    (previous.inst_begin != previous.inst_end && previous.inst_end != source.inst_begin)) {
@@ -1311,6 +1355,10 @@ private:
 					if (source.terminator.kind == TerminatorKind::ConditionalBranch) {
 						block.assignments.push_back({CaptureVariable(source.id),
 						    Expression(ExprOp::Native, static_cast<uint32_t>(source.terminator.condition))});
+					} else if (const auto table = m_table_captures.find(source.id);
+					           table != m_table_captures.end()) {
+						block.assignments.insert(block.assignments.end(), table->second.begin(),
+						                         table->second.end());
 					}
 					break;
 				}
@@ -1408,6 +1456,8 @@ private:
 	Node* m_root = nullptr;
 	std::vector<Node*> m_gotos;
 	std::vector<uint32_t> m_route_expressions;
+	std::map<uint32_t, std::vector<BasicBlock::Assignment>> m_table_captures; // By block.
+	uint32_t m_table_variables = 0;
 	std::vector<uint32_t> m_order;
 };
 
@@ -1595,11 +1645,13 @@ Graph BuildGraph(const Decoder::Program& program) {
 	PruneUnreachableBlocks(graph);
 	RebuildPredecessors(graph);
 	bool indirect_setpc = false;
+	bool selectors      = true;
 	for (const auto& block: graph.blocks) {
 		if (block.terminator.kind != TerminatorKind::IndirectBranch) {
 			continue;
 		}
 		indirect_setpc = true;
+		selectors &= block.terminator.indirect_selector_code != UINT32_MAX;
 		if (block.inst_begin >= block.inst_end || block.inst_end > program.instructions.size()) {
 			continue;
 		}
@@ -1639,6 +1691,7 @@ Graph BuildGraph(const Decoder::Program& program) {
 	RecomputeAnalyses(graph);
 
 	if (indirect_setpc) {
+		graph.only_tables  = selectors && !graph.irreducible;
 		graph.irreducible  = true;
 		graph.unsupported  = false;
 		graph.failure_kind = FailureKind::IrreducibleControlFlow;
@@ -1658,7 +1711,7 @@ Graph BuildGraph(const Decoder::Program& program) {
 }
 
 Graph Structurize(const Graph& graph) {
-	if (graph.unsupported || graph.irreducible) {
+	if (graph.unsupported || (graph.irreducible && !graph.only_tables)) {
 		Graph failed;
 		SetFailure(failed, graph.failure_kind, graph.failure_block, graph.unsupported_reason);
 		return failed;
@@ -1800,6 +1853,8 @@ std::string GraphToString(const Graph& graph) {
 			const auto& expression = graph.expressions[assignment.expression];
 			if (expression.op == ConditionExpression::Op::Native)
 				text += fmt::format(" condition={}", BranchConditionToString(static_cast<BranchCondition>(expression.lhs)));
+			if (expression.op == ConditionExpression::Op::Selector)
+				text += fmt::format(" selector={} value={}", expression.lhs, expression.rhs);
 			text += "\n";
 		}
 	}

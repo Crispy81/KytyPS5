@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/drawReuse.h"
+#include "graphics/host_gpu/renderer/pipelineParts.h"
 
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/pipeline/srtAhead.h"
@@ -350,7 +351,8 @@ void CommandScheduler::GpuTimeBegin() {
 	m_command.Handle().resetQueryPool(m_gpu_time_pool, slot * 2u, 2u);
 	m_command.Handle().writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, m_gpu_time_pool,
 	                                  slot * 2u);
-	m_gpu_time_ticks[slot] = UINT64_MAX;
+	m_gpu_time_ticks[slot]  = UINT64_MAX;
+	m_gpu_time_joined[slot] = HalvesCompare::Joined();
 }
 
 void CommandScheduler::GpuTimeEnd(uint64_t tick) {
@@ -484,9 +486,11 @@ void CommandScheduler::GpuTimeCollect() {
 		                                          vk::QueryResultFlagBits::e64) ==
 		        vk::Result::eSuccess &&
 		    stamps[1] >= stamps[0]) {
-			m_gpu_time_busy_ns += static_cast<uint64_t>(
+			const auto busy_ns = static_cast<uint64_t>(
 			    static_cast<double>(stamps[1] - stamps[0]) *
 			    m_graphics.physical_device_properties.limits.timestampPeriod);
+			m_gpu_time_busy_ns += busy_ns;
+			HalvesCompare::AddCardTime(m_gpu_time_joined[slot], busy_ns);
 			m_gpu_time_buffers++;
 		}
 		m_gpu_time_ticks[slot] = 0;

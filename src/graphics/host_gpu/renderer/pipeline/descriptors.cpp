@@ -24,6 +24,7 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+#include "graphics/host_gpu/renderer/pipelineParts.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/resolveCache.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -1479,7 +1480,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		EXIT_IF(!(pipeline.push_stages & NativeShaderStage(program.stage)));
 	}
 	if (pipeline.uses_image_heap) {
-		m_context.GetImageHeap().Commit(buffer, pipeline_bind_point, pipeline.pipeline_layout);
+		m_context.GetImageHeap().Commit(
+		    buffer, pipeline_bind_point, pipeline.pipeline_layout,
+		    pipeline.joined ? PartImageHeapSet : ShaderRecompiler::IR::ImageHeapSet);
 	}
 	m_descriptor_images.resize(image_descriptor_count);
 	m_descriptor_writes.clear();
@@ -1627,7 +1630,28 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		                        sizeof(push_data), push_data.dwords.data());
 	}
 
-	if (!m_descriptor_writes.empty()) {
+	if (pipeline.joined && !m_descriptor_writes.empty()) {
+		KYTY_HOST_SCOPE("commit.push");
+		// Each stage has a set of its own, and its writes follow each other.
+		size_t first = 0;
+		for (const auto* prepared: prepared_bindings) {
+			const auto& program = prepared->runtime->module->info;
+			const auto  count =
+			    static_cast<size_t>(std::popcount(program.bindings.descriptor_mask));
+			if (count == 0) continue;
+			const auto index = program.stage == ShaderType::Pixel ? PartPixelSet : PartVertexSet;
+			const auto set   = m_context.GetDescriptorHeap().Commit(pipeline.part_sets[index]);
+			const auto writes = std::span(m_descriptor_writes).subspan(first, count);
+			for (auto& write: writes) {
+				write.dstSet = set;
+			}
+			m_context.GetGraphics().device.updateDescriptorSets(static_cast<uint32_t>(writes.size()),
+			                                                    writes.data(), 0, nullptr);
+			vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, index, 1,
+			                             &set, 0, nullptr);
+			first += count;
+		}
+	} else if (!m_descriptor_writes.empty()) {
 		KYTY_HOST_SCOPE("commit.push");
 		if (pipeline.uses_push_descriptors) {
 			vk_buffer.pushDescriptorSetKHR(pipeline_bind_point, pipeline.pipeline_layout, 0,

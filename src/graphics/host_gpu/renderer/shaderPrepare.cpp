@@ -4,13 +4,15 @@
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/parallelFor.h"
+#include "common/stringUtils.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
-#include "graphics/host_gpu/renderer/pipeline/descriptors.h"
-#include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+#include "graphics/host_gpu/renderer/computePipeline.h"
+#include "graphics/host_gpu/renderer/pipelineParts.h"
 #include "graphics/host_gpu/renderer/shaderFiles.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/presentation/systemOverlay.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shaderCompiler.h"
@@ -19,7 +21,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -30,12 +31,14 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <ranges>
 #include <set>
+#include <sstream>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include <xxhash.h>
-#include <zstd.h>
 
 namespace Libs::Graphics::ShaderPrepare {
 
@@ -44,23 +47,25 @@ namespace {
 namespace IR = ShaderRecompiler::IR;
 using Clock  = std::chrono::steady_clock;
 
-// Every sampled shader is also compressed, built twice with a driver cache, and kept for the test
-// of separately built halves.
-constexpr uint32_t SampleStep   = 16;
-constexpr size_t   MaxHalves    = 200;
-constexpr auto     StallTimeout = std::chrono::seconds {180};
-constexpr uint32_t GuessFormat  = 77; // k32_32_32_32Float
+const std::filesystem::path Folder       = "_PipelineCache";
+constexpr auto              StallTimeout = std::chrono::seconds {90};
+constexpr auto              SaveInterval = std::chrono::minutes {3};
+constexpr uint32_t          GuessFormat  = 77; // k32_32_32_32Float
+constexpr uint32_t          GuessVersion = 1;  // Bump when better guesses are worth a new run.
 
 enum class Status : uint8_t {
 	NotRun,
 	Ready,
+	Same, // As another shader, for the translation.
 	TranslateFailed,
 	DriverFailed,
+	Stalled,
 	Calls,         // Its callees are only known from memory.
 	Indirect,      // Reads its resource list from memory.
 	Unresolved,    // Its resources could not be tracked.
 	DrawState,     // Geometry, tessellation: the program needs the draw's settings.
 	RayTracing,    // A library function, not a program.
+	NoHalves,      // Cannot be built without the other stage.
 	CrashedBefore, // Ended an earlier run.
 	Count
 };
@@ -68,41 +73,40 @@ enum class Status : uint8_t {
 constexpr const char* StatusNames[] = {
     "not run",
     "ready",
+    "the same as another",
     "translation failed",
     "driver failed",
+    "did not finish",
     "calls functions chosen at run time",
     "resource list only known at run time",
     "resources not tracked",
     "needs the draw's settings (geometry, tessellation)",
     "ray tracing function",
+    "needs the other stage on this card",
     "crashed an earlier run",
 };
 static_assert(std::size(StatusNames) == static_cast<size_t>(Status::Count));
 
-struct Result {
-	Status                     status = Status::NotRun;
-	ShaderType                 stage  = ShaderType::Unknown;
-	uint32_t                   user_data_count = 0;
-	uint32_t                   push_start      = 0;
-	uint32_t                   translate_us    = 0;
-	uint32_t                   plan_us         = 0;
-	uint32_t                   compile_us      = 0;
-	uint32_t                   driver_us       = 0;
-	uint32_t                   cached_us       = 0; // Built again with the driver's cache.
-	uint32_t                   spirv_bytes     = 0;
-	uint32_t                   packed_bytes    = 0;
-	std::vector<uint32_t>      static_state;
-	IR::ResourceSpecialization specialization;
+// One guess that was built.
+struct Variant {
+	std::vector<uint32_t>                           state;
+	std::vector<IR::ResourceSpecialization::Buffer> buffers;
+	uint64_t                                        code = 0;
+
+	bool operator==(const Variant& other) const {
+		return state == other.state && buffers == other.buffers;
+	}
 };
 
-// A translated stage kept for the test of halves.
-struct Half {
-	uint64_t               hash = 0;
-	std::vector<uint32_t>  spirv;
-	IR::CompiledShaderInfo info;
-	uint32_t               attributes  = 0; // Vertex.
-	uint32_t               inputs      = 0; // Pixel: interpolants read.
-	uint32_t               target_mask = 0; // Pixel.
+struct Result {
+	Status               status          = Status::NotRun;
+	ShaderType           stage           = ShaderType::Unknown;
+	uint32_t             user_data_count = 0;
+	uint32_t             translate_us    = 0; // Up to the resource plan.
+	uint32_t             compile_us      = 0; // This and what follows: all variants.
+	uint32_t             driver_us       = 0;
+	uint32_t             spirv_bytes     = 0;
+	std::vector<Variant> variants;
 };
 
 struct Failure {
@@ -110,8 +114,9 @@ struct Failure {
 	uint64_t sample = 0;
 };
 
-GraphicContext*                          g_graphics = nullptr;
-std::function<void(const UsedVisitor&)> g_used;
+GraphicContext* g_graphics = nullptr;
+Source          g_source;
+bool            g_needed = false;
 
 uint32_t EnvNumber(const char* name) {
 	const char* text = std::getenv(name);
@@ -153,52 +158,36 @@ std::string GroupName(std::string_view message) {
 	return group.substr(0, 220);
 }
 
-// The driver keeps finished pipelines on disk by their code. A debug string unique to this run
-// makes each one new, so its build time is real.
-std::vector<uint32_t> WithNonce(std::span<const uint32_t> spirv) {
-	static std::atomic<uint32_t> next {
-	    static_cast<uint32_t>(Clock::now().time_since_epoch().count() / 1000)};
-	std::vector<uint32_t> result(spirv.begin(), spirv.end());
-	size_t                at = 5;
-	while (at < result.size()) {
-		const auto op    = result[at] & 0xffffu;
-		const auto words = result[at] >> 16u;
-		const bool head  = op == 17u || op == 10u || op == 11u || op == 14u || op == 15u ||
-		                  op == 16u || op == 331u;
-		if (!head || words == 0) break;
-		at += words;
-	}
-	if (at >= result.size()) return result;
-	const auto name = fmt::format("{:08x}", next.fetch_add(1, std::memory_order_relaxed));
-	std::array<uint32_t, 5> string {(5u << 16u) | 7u, result[3]};
-	std::memcpy(&string[2], name.data(), 8);
-	result[3]++;
-	result.insert(result.begin() + static_cast<ptrdiff_t>(at), string.begin(), string.end());
-	return result;
-}
-
 uint32_t SemanticWord(const ShaderSemantic& semantic) {
 	uint32_t word = 0;
 	std::memcpy(&word, &semantic, sizeof(word));
 	return word;
 }
 
-// What AgcCreateInterpolantMapping gives when the vertex shader writes the same semantic to
-// parameter `index`.
-uint32_t GuessInterpolator(uint32_t index, uint32_t word) {
+// What AgcCreateInterpolantMapping gives for an input of a pixel shader and the output of the same
+// semantic; null if the vertex shader writes none.
+uint32_t InterpolantValue(uint32_t input, const uint32_t* output) {
 	uint32_t value = 0;
-	if ((word & 0x00300000u) != 0) {
-		value = (word << 4u) & 0x03000000u;
-		value |= (word >> 15u) & 0x20u;
-		value ^= 0x00080020u;
-		value |= (~word >> 1u) & 0x00100000u;
-		value = (value & ~0x00600000u) | (((word >> 30u) & 0x3u) << 21u);
-	} else if ((word & 0x01000000u) != 0) {
+	if ((input & 0x00300000u) != 0) {
+		value = (input << 4u) & 0x03000000u;
+		if (output == nullptr) {
+			value |= 0x00180020u;
+		} else {
+			const auto common = input & *output;
+			value |= (common >> 15u) & 0x20u;
+			value ^= 0x00080020u;
+			value |= (~common >> 1u) & 0x00100000u;
+		}
+		value = (value & ~0x00600000u) | (((input >> 30u) & 0x3u) << 21u);
+	} else if ((input & 0x01000000u) != 0 || output == nullptr) {
 		value = 0x20u;
 	}
-	value = (value & ~0x41fu) | (index & 0x1fu);
-	if ((word & 0x01400000u) != 0) value |= 0x400u;
-	return (value & ~0x300u) | (((word >> 28u) & 0x3u) << 8u);
+	value &= ~0x41fu;
+	if (output != nullptr) {
+		value |= (*output >> 8u) & 0x1fu;
+		if ((input & 0x01400000u) != 0) value |= 0x400u;
+	}
+	return (value & ~0x300u) | (((input >> 28u) & 0x3u) << 8u);
 }
 
 // The registers a shader's header lists, as the game writes them before a draw.
@@ -254,7 +243,7 @@ ShaderParams PrepareCompute(const Shader& shader, const Registers& registers, ui
 }
 
 ShaderParams PreparePixel(const Shader& shader, const Registers& registers, uint64_t code,
-                          ShaderPixelInputInfo& info) {
+                          std::span<const uint32_t> inputs, ShaderPixelInputInfo& info) {
 	HW::PixelShaderInfo regs;
 	const auto          r2 = registers.Stage(Pm4::SPI_SHADER_PGM_RSRC2_PS);
 	regs.ps_regs.data_addr        = code;
@@ -291,10 +280,7 @@ ShaderParams PreparePixel(const Shader& shader, const Registers& registers, uint
 	    KYTY_PM4_GET(value, DB_SHADER_CONTROL, ALPHA_TO_MASK_DISABLE) != 0;
 	db.depth_before_shader = KYTY_PM4_GET(value, DB_SHADER_CONTROL, DEPTH_BEFORE_SHADER) != 0;
 	for (uint32_t i = 0; i < 32u; i++) {
-		sh.ps_interpolator_settings[i] =
-		    i < shader.num_input_semantics
-		        ? GuessInterpolator(i, SemanticWord(shader.input_semantics[i]))
-		        : i;
+		sh.ps_interpolator_settings[i] = i < inputs.size() ? inputs[i] : i;
 	}
 	const std::array<Prospero::ColorComponentMapping, 8> mapping {};
 	return PrepareProgram(regs, sh, mapping, info);
@@ -353,12 +339,7 @@ ShaderParams PrepareVertex(const Shader& shader, const Registers& registers, uin
 // What a null or plain resource gives (MaterializeResources).
 IR::ResourceSpecialization GuessSpecialization(const IR::ResourcePlan& plan) {
 	IR::ResourceSpecialization guess;
-	guess.buffers.assign(plan.info.buffers.size(), {});
-	for (size_t i = 0; i < plan.info.buffers.size(); i++) {
-		if (plan.info.buffers[i].formatted) {
-			guess.buffers[i].descriptor_format = static_cast<Prospero::BufferFormat>(GuessFormat);
-		}
-	}
+	guess.buffers.assign(plan.info.buffers.size(), {}); // Learned, unlike the rest.
 	for (const auto& image: plan.info.images) {
 		guess.images.push_back({.numeric_class = image.atomic ? Prospero::TextureNumericClass::Uint
 		                                                      : Prospero::TextureNumericClass::Float,
@@ -379,234 +360,429 @@ bool ReadsIndirectly(const IR::ResourcePlan& plan) {
 	return indirect(plan.info.buffers) || indirect(plan.info.images) || indirect(plan.info.samplers);
 }
 
-struct Layout {
-	vk::DescriptorSetLayout set    = nullptr;
-	vk::PipelineLayout      layout = nullptr;
+// A version of a shader the game has used: what the draws decided. Kept in a text file per game,
+// which outlives the shader store, because these are what the guesses are learned from.
+struct Version {
+	ShaderType                                      stage           = ShaderType::Unknown;
+	uint64_t                                        hash            = 0;
+	uint32_t                                        user_data_count = 0;
+	std::vector<uint32_t>                           state;
+	std::vector<IR::ResourceSpecialization::Buffer> buffers;
+	bool     plain = true; // Every image and sampler as GuessSpecialization has it.
+	uint64_t code  = 0;    // XXH3 of the SPIR-V; 0 if unknown.
+
+	[[nodiscard]] std::string Line() const {
+		auto text = fmt::format("{} {:x} {} {} {}", static_cast<uint32_t>(stage), hash,
+		                        user_data_count, plain ? 1 : 0, state.size());
+		for (const auto word: state) text += fmt::format(" {:x}", word);
+		text += fmt::format(" {}", buffers.size());
+		for (const auto& b: buffers) {
+			text += fmt::format(" {:x} {:x} {:x} {} {} {:x} {:x} {:x}", b.packed_stride,
+			                    static_cast<uint32_t>(b.descriptor_format), b.descriptor_swizzle,
+			                    b.zero_stride_oob ? 1 : 0, b.scalar_empty ? 1 : 0, b.indirect_root,
+			                    b.indirect_mapping_offset, b.indirect_search_iterations);
+		}
+		return text;
+	}
+	static std::optional<Version> Parse(const std::string& line) {
+		Version            version;
+		std::istringstream in(line);
+		uint32_t           stage = 0, plain = 0, count = 0;
+		in >> stage >> std::hex >> version.hash >> std::dec >> version.user_data_count >> plain >>
+		    count;
+		if (!in || count > 256u) return std::nullopt;
+		version.stage = static_cast<ShaderType>(stage);
+		version.plain = plain != 0;
+		version.state.resize(count);
+		for (auto& word: version.state) in >> std::hex >> word;
+		in >> std::dec >> count;
+		if (!in || count > 256u) return std::nullopt;
+		version.buffers.resize(count);
+		for (auto& b: version.buffers) {
+			uint32_t format = 0, zero = 0, empty = 0;
+			in >> std::hex >> b.packed_stride >> format >> b.descriptor_swizzle >> zero >> empty >>
+			    b.indirect_root >> b.indirect_mapping_offset >> b.indirect_search_iterations;
+			b.descriptor_format = static_cast<Prospero::BufferFormat>(format);
+			b.zero_stride_oob   = zero != 0;
+			b.scalar_empty      = empty != 0;
+		}
+		if (!in) return std::nullopt;
+		return version;
+	}
 };
 
-// The layout of one stage, as CreateLayouts would make it.
-Layout CreateStageLayout(const IR::CompiledShaderInfo& info) {
-	Layout                                      result;
-	std::vector<vk::DescriptorSetLayoutBinding> bindings;
-	uint32_t                                    count = 0;
-	const auto                                  stage = NativeShaderStage(info.stage);
-	for (auto mask = info.bindings.descriptor_mask; mask != 0; mask &= mask - 1) {
-		const auto index = static_cast<size_t>(std::countr_zero(mask));
-		const auto kind  = static_cast<IR::DescriptorBindingKind>(index);
-		bindings.push_back({IR::NativeBinding(info.stage, kind), NativeDescriptorType(kind),
-		                    info.bindings.descriptor_counts[index], stage, nullptr});
-		count += info.bindings.descriptor_counts[index];
+using Lines = std::map<std::string, Version>; // By their text, so none is there twice.
+
+Lines ReadVersions(const std::filesystem::path& path) {
+	Lines         result;
+	std::ifstream file(path);
+	for (std::string line; std::getline(file, line);) {
+		if (auto version = Version::Parse(line)) {
+			auto text = version->Line();
+			result.emplace(std::move(text), std::move(*version));
+		}
 	}
-	vk::DescriptorSetLayoutCreateInfo set {};
-	if (count <= g_graphics->max_push_descriptors) {
-		set.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
-	}
-	set.bindingCount = static_cast<uint32_t>(bindings.size());
-	set.pBindings    = bindings.data();
-	RequireVulkanSuccess(g_graphics->device.createDescriptorSetLayout(&set, nullptr, &result.set),
-	                     "create a prepared stage's set layout");
-	const vk::PushConstantRange push {stage | vk::ShaderStageFlagBits::eFragment, 0,
-	                                  IR::NativePushConstantSize};
-	const std::array             sets {result.set, g_graphics->image_heap_layout};
-	vk::PipelineLayoutCreateInfo layout {};
-	layout.setLayoutCount         = info.info.uses_image_heap ? 2u : 1u;
-	layout.pSetLayouts            = sets.data();
-	layout.pushConstantRangeCount = 1;
-	layout.pPushConstantRanges    = &push;
-	RequireVulkanSuccess(
-	    g_graphics->device.createPipelineLayout(&layout, nullptr, &result.layout),
-	    "create a prepared stage's pipeline layout");
 	return result;
 }
 
-void Destroy(const Layout& layout) {
-	g_graphics->device.destroyPipelineLayout(layout.layout, nullptr);
-	g_graphics->device.destroyDescriptorSetLayout(layout.set, nullptr);
+template <typename Map> std::vector<typename Map::key_type> Top(const Map& counts, size_t most) {
+	std::vector<std::pair<uint32_t, const typename Map::key_type*>> sorted;
+	for (const auto& [value, count]: counts) sorted.emplace_back(count, &value);
+	std::ranges::stable_sort(sorted, [](const auto& a, const auto& b) { return a.first > b.first; });
+	std::vector<typename Map::key_type> result;
+	for (size_t i = 0; i < std::min(most, sorted.size()); i++) result.push_back(*sorted[i].second);
+	return result;
 }
 
-enum class Part { VertexInput, Vertex, Pixel, Output };
+// Predicts one value per slot from what is known of the slots: the lists that shaders with the
+// same slots had, then lists of the values most common for each slot.
+class Learner {
+public:
+	using Values   = std::vector<uint64_t>;
+	using Features = std::vector<uint32_t>;
 
-// One quarter of a graphics pipeline, with the state CreatePipelineInternal gives it.
-vk::Pipeline CreatePart(Part part, vk::PipelineLayout layout, vk::ShaderModule module,
-                        uint32_t attributes, uint32_t target_mask, vk::PipelineCache cache) {
-	vk::GraphicsPipelineLibraryCreateInfoEXT library {};
-	vk::PipelineRenderingCreateInfo          rendering {};
-	std::array<vk::Format, 8>                formats {};
-	std::array<vk::PipelineColorBlendAttachmentState, 8> blend {};
-	const auto targets = static_cast<uint32_t>(std::bit_width(target_mask));
-	for (uint32_t i = 0; i < targets; i++) {
-		if ((target_mask >> i & 1u) == 0) continue;
-		formats[i]              = vk::Format::eR16G16B16A16Sfloat;
-		blend[i].colorWriteMask = vk::ColorComponentFlags {0xfu};
+	// What a slot with this feature has when nothing better is known.
+	void Seed(uint32_t feature, uint64_t value) { m_any[feature][value]++; }
+	void Learn(const Features& features, const Values& values, uint32_t weight) {
+		m_whole[features][values] += weight;
+		for (uint32_t i = 0; i < features.size(); i++) {
+			m_slot[{features[i], i, static_cast<uint32_t>(features.size())}][values[i]] += weight;
+			m_any[features[i]][values[i]] += weight;
+		}
 	}
-	rendering.colorAttachmentCount    = targets;
-	rendering.pColorAttachmentFormats = formats.data();
-	rendering.depthAttachmentFormat   = vk::Format::eD32Sfloat;
-	library.pNext                     = &rendering;
+	[[nodiscard]] std::vector<Values> Guess(const Features& features, size_t most) const {
+		std::vector<Values> result;
+		if (const auto whole = m_whole.find(features); whole != m_whole.end()) {
+			result = Top(whole->second, most);
+		}
+		const auto add = [&](const Values& values) {
+			if (result.size() < most && std::ranges::find(result, values) == result.end()) {
+				result.push_back(values);
+			}
+		};
+		std::vector<Values> slots;
+		Values              first;
+		for (uint32_t i = 0; i < features.size(); i++) {
+			Values values;
+			if (const auto slot = m_slot.find({features[i], i, static_cast<uint32_t>(features.size())});
+			    slot != m_slot.end()) {
+				values = Top(slot->second, most);
+			} else if (const auto any = m_any.find(features[i]); any != m_any.end()) {
+				values = Top(any->second, most);
+			}
+			if (values.empty()) values.push_back(0);
+			first.push_back(values.front());
+			slots.push_back(std::move(values));
+		}
+		add(first);
+		for (size_t rank = 1; rank < most; rank++) {
+			for (size_t i = 0; i < slots.size(); i++) {
+				if (rank >= slots[i].size()) continue;
+				auto values = first;
+				values[i]   = slots[i][rank];
+				add(values);
+			}
+		}
+		return result;
+	}
 
-	std::array<vk::VertexInputAttributeDescription, 32> input_attributes {};
-	std::array<vk::VertexInputBindingDescription, 32>   input_bindings {};
-	attributes = std::min(attributes, 32u);
-	for (uint32_t i = 0; i < attributes; i++) {
-		input_attributes[i].location = i;
-		input_attributes[i].binding  = i;
-		input_attributes[i].format   = vk::Format::eR32G32B32A32Sfloat;
-		input_bindings[i].binding    = i;
-		input_bindings[i].stride     = 16;
-	}
-	vk::PipelineVertexInputStateCreateInfo vertex_input {};
-	vertex_input.vertexBindingDescriptionCount   = attributes;
-	vertex_input.pVertexBindingDescriptions      = input_bindings.data();
-	vertex_input.vertexAttributeDescriptionCount = attributes;
-	vertex_input.pVertexAttributeDescriptions    = input_attributes.data();
-	vk::PipelineInputAssemblyStateCreateInfo assembly {};
-	assembly.topology = vk::PrimitiveTopology::eTriangleList;
+private:
+	std::map<Features, std::map<Values, uint32_t>>                   m_whole;
+	std::map<std::array<uint32_t, 3>, std::map<uint64_t, uint32_t>> m_slot;
+	std::map<uint32_t, std::map<uint64_t, uint32_t>>                 m_any;
+};
 
-	vk::PipelineViewportDepthClipControlCreateInfoEXT clip_control {};
-	vk::PipelineViewportStateCreateInfo               viewport {};
-	viewport.pNext = &clip_control;
-	vk::PipelineRasterizationDepthClipStateCreateInfoEXT       clip {};
-	vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT provoking {};
-	vk::PipelineRasterizationStateCreateInfo                   raster {};
-#if !defined(__APPLE__)
-	clip.depthClipEnable    = VK_TRUE;
-	raster.depthClampEnable = VK_TRUE;
-	raster.pNext            = &clip;
-#endif
-	if (g_graphics->provoking_vertex_last_enabled) {
-		provoking.provokingVertexMode = vk::ProvokingVertexModeEXT::eFirstVertex;
-		provoking.pNext               = raster.pNext;
-		raster.pNext                  = &provoking;
-	}
-	vk::PipelineMultisampleStateCreateInfo multisample {};
-	multisample.rasterizationSamples = vk::SampleCountFlagBits::e1;
-	multisample.minSampleShading     = 1.0f;
-	vk::PipelineDepthStencilStateCreateInfo depth {};
-	vk::PipelineColorBlendStateCreateInfo   color {};
-	color.attachmentCount = targets;
-	color.pAttachments    = blend.data();
-
-	std::vector<vk::DynamicState> states {
-	    vk::DynamicState::eViewportWithCount, vk::DynamicState::eScissorWithCount,
-	    vk::DynamicState::eLineWidth,         vk::DynamicState::eCullMode,
-	    vk::DynamicState::eFrontFace,         vk::DynamicState::eDepthTestEnable,
-	    vk::DynamicState::eDepthWriteEnable,  vk::DynamicState::eDepthCompareOp,
-	    vk::DynamicState::eDepthBiasEnable,   vk::DynamicState::eDepthBias,
-	    vk::DynamicState::eStencilTestEnable, vk::DynamicState::eStencilOp,
-	    vk::DynamicState::eStencilCompareMask, vk::DynamicState::eStencilReference,
-	    vk::DynamicState::eStencilWriteMask,  vk::DynamicState::eBlendConstants,
-	};
-#if !defined(__APPLE__)
-	states.push_back(vk::DynamicState::eDepthBoundsTestEnable);
-	states.push_back(vk::DynamicState::eDepthBounds);
-#endif
-	if (g_graphics->attachment_feedback_loop_enabled) {
-		states.push_back(vk::DynamicState::eAttachmentFeedbackLoopEnableEXT);
-	}
-	vk::PipelineDynamicStateCreateInfo dynamic {};
-	dynamic.dynamicStateCount = static_cast<uint32_t>(states.size());
-	dynamic.pDynamicStates    = states.data();
-
-	vk::PipelineShaderStageCreateInfo stage {};
-	stage.module = module;
-	stage.pName  = "main";
-	vk::GraphicsPipelineCreateInfo info {};
-	info.pNext         = &library;
-	info.flags         = vk::PipelineCreateFlagBits::eLibraryKHR;
-	info.pDynamicState = &dynamic;
-	switch (part) {
-		case Part::VertexInput:
-			library.flags            = vk::GraphicsPipelineLibraryFlagBitsEXT::eVertexInputInterface;
-			info.pVertexInputState   = &vertex_input;
-			info.pInputAssemblyState = &assembly;
-			break;
-		case Part::Vertex:
-			library.flags = vk::GraphicsPipelineLibraryFlagBitsEXT::ePreRasterizationShaders;
-			stage.stage   = vk::ShaderStageFlagBits::eVertex;
-			info.stageCount          = 1;
-			info.pStages             = &stage;
-			info.pViewportState      = &viewport;
-			info.pRasterizationState = &raster;
-			info.layout              = layout;
-			break;
-		case Part::Pixel:
-			library.flags = vk::GraphicsPipelineLibraryFlagBitsEXT::eFragmentShader;
-			stage.stage   = vk::ShaderStageFlagBits::eFragment;
-			info.stageCount         = 1;
-			info.pStages            = &stage;
-			info.pMultisampleState  = &multisample;
-			info.pDepthStencilState = &depth;
-			info.layout             = layout;
-			break;
-		case Part::Output:
-			library.flags = vk::GraphicsPipelineLibraryFlagBitsEXT::eFragmentOutputInterface;
-			info.pMultisampleState = &multisample;
-			info.pColorBlendState  = &color;
-			break;
-	}
-	vk::Pipeline pipeline = nullptr;
-	RequireVulkanSuccess(
-	    g_graphics->device.createGraphicsPipelines(cache, 1, &info, nullptr, &pipeline),
-	    "create a pipeline library");
-	return pipeline;
+uint64_t PackBuffer(const IR::ResourceSpecialization::Buffer& buffer) {
+	return buffer.packed_stride | (uint64_t {static_cast<uint32_t>(buffer.descriptor_format)} << 32u) |
+	       (uint64_t {buffer.descriptor_swizzle} << 41u) |
+	       (uint64_t {buffer.zero_stride_oob} << 53u) | (uint64_t {buffer.scalar_empty} << 54u);
 }
+
+IR::ResourceSpecialization::Buffer UnpackBuffer(uint64_t value) {
+	IR::ResourceSpecialization::Buffer buffer;
+	buffer.packed_stride      = static_cast<uint32_t>(value);
+	buffer.descriptor_format  = static_cast<Prospero::BufferFormat>((value >> 32u) & 0x1ffu);
+	buffer.descriptor_swizzle = static_cast<uint32_t>(value >> 41u) & 0xfffu;
+	buffer.zero_stride_oob    = ((value >> 53u) & 1u) != 0;
+	buffer.scalar_empty       = ((value >> 54u) & 1u) != 0;
+	return buffer;
+}
+
+constexpr uint32_t AttributeFeature = 0x100; // | registers the shader loads.
+constexpr uint32_t BufferFeature    = 0x200; // | 1 if it is read through its format.
+// Where the static key holds what a guess decides (BuildStageStaticKey).
+constexpr size_t StateAttributes = 12; // Vertex: registers, attribute, format class and swizzle.
+constexpr size_t StateModes      = 26; // Pixel: output modes,
+constexpr size_t StateTargets    = 34; // integer and packed targets,
+constexpr size_t StateClamp      = 35; // targets without a sign,
+constexpr size_t StateExports    = 44; // exported targets,
+constexpr size_t StateInputs     = 47; // interpolants.
+
+// Only a plain vertex shader has its attributes at StateAttributes.
+uint32_t AttributeCount(std::span<const uint32_t> state) {
+	return state.size() > StateAttributes && state[10] == 0 && state[11] == 0 &&
+	               state.size() == StateAttributes + size_t {state[3]} * 3u
+	           ? state[3]
+	           : 0u;
+}
+
+// The buffer format that vertex fetch code treats as `type_class` (BuildStageStaticKey).
+uint32_t AttributeFormat(uint32_t type_class) {
+	static const auto formats = [] {
+		std::map<uint32_t, uint32_t> result;
+		for (uint32_t format = 1; format < 128u; format++) {
+			ShaderVertexInputInfo info;
+			std::vector<uint32_t> state;
+			info.resources_num          = 1;
+			info.resources[0].fields[3] = format << 12u;
+			BuildStageStaticKey(info, state);
+			result.emplace(state.back() >> 12u, format);
+		}
+		return result;
+	}();
+	const auto found = formats.find(type_class);
+	return found != formats.end() ? found->second : GuessFormat;
+}
+
+using Words = std::vector<uint32_t>;
+
+// What draws decide, learned from every version known. Formats and layouts are habits of an engine
+// more than of a game, so the other games' versions count too.
+class Knowledge {
+public:
+	Knowledge() {
+		constexpr auto pack = [](uint32_t stride, uint32_t format, uint32_t swizzle) {
+			IR::ResourceSpecialization::Buffer buffer;
+			buffer.packed_stride      = stride;
+			buffer.descriptor_format  = static_cast<Prospero::BufferFormat>(format);
+			buffer.descriptor_swizzle = swizzle;
+			return PackBuffer(buffer);
+		};
+		for (auto* learner: {&m_vertex, &m_pixel, &m_compute}) {
+			learner->Seed(BufferFeature, pack(16, 0, DstSel(4, 5, 6, 7)));
+			learner->Seed(BufferFeature | 1u, pack(4, 22, DstSel(4, 0, 0, 1)));
+		}
+		m_vertex.Seed(AttributeFeature | 1u, 0x9204u);
+		m_vertex.Seed(AttributeFeature | 2u, 0x3a22cu);
+		m_vertex.Seed(AttributeFeature | 3u, 0x3cfacu);
+		m_vertex.Seed(AttributeFeature | 4u, 0x3cfacu);
+	}
+
+	void Learn(const Version& version, uint32_t weight, const Words* inputs) {
+		if (version.stage == ShaderType::Pixel) {
+			if (version.state.size() < StateInputs) return;
+			m_targets[TargetFeatures(version.state)]
+			         [{version.state[StateTargets], version.state[StateClamp]}] += weight;
+			if (inputs != nullptr && inputs->size() == version.state.size() - StateInputs) {
+				m_inputs[*inputs][Words(version.state.begin() + StateInputs, version.state.end())] +=
+				    weight;
+			}
+		}
+		Learner::Features features;
+		Learner::Values   values;
+		for (uint32_t i = 0; i < AttributeWords(version); i++) {
+			const auto* word = &version.state[StateAttributes + size_t {i} * 3u];
+			features.push_back(AttributeFeature | word[0]);
+			values.push_back(word[2]);
+		}
+		for (const auto& buffer: version.buffers) {
+			if (buffer.indirect_root != IR::BufferResource::NoIndirectBuffer) return;
+			features.push_back(BufferFeature | (static_cast<uint32_t>(buffer.descriptor_format) != 0));
+			values.push_back(PackBuffer(buffer));
+		}
+		Stage(version.stage).Learn(features, values, weight);
+	}
+	// The list of semantics and parameters a vertex shader writes.
+	void AddOutputs(const Words& outputs) { m_outputs[outputs]++; }
+
+	[[nodiscard]] const Learner& Resources(ShaderType stage) const {
+		return stage == ShaderType::Vertex  ? m_vertex
+		       : stage == ShaderType::Pixel ? m_pixel
+		                                    : m_compute;
+	}
+	[[nodiscard]] std::vector<std::pair<uint32_t, uint32_t>> Targets(const Words& state) const {
+		std::vector<std::pair<uint32_t, uint32_t>> result;
+		if (const auto known = m_targets.find(TargetFeatures(state)); known != m_targets.end()) {
+			result = Top(known->second, 2);
+		}
+		// A scene colour target often has no sign or alpha.
+		for (const std::pair<uint32_t, uint32_t> value: {std::pair {0u, 1u}, std::pair {0u, 0u}}) {
+			if ((state[StateExports] & 1u) == 0 && value.second != 0) continue;
+			if (result.size() < 2u && std::ranges::find(result, value) == result.end()) {
+				result.push_back(value);
+			}
+		}
+		return result;
+	}
+	// The interpolant registers for a pixel shader that reads `inputs`, from vertex shaders that
+	// write all of them.
+	[[nodiscard]] std::vector<Words> Inputs(const Words& inputs) const {
+		constexpr size_t   Most = 2;
+		std::vector<Words> result;
+		if (const auto known = m_inputs.find(inputs); known != m_inputs.end()) {
+			result = Top(known->second, Most);
+		}
+		std::map<Words, uint32_t> counts;
+		Words                     value(inputs.size());
+		for (const auto& [outputs, count]: m_outputs) {
+			bool all = true;
+			for (size_t i = 0; i < inputs.size() && all; i++) {
+				const auto output = std::ranges::find_if(
+				    outputs, [&](uint32_t word) { return ((word ^ inputs[i]) & 0xffu) == 0; });
+				all = output != outputs.end();
+				if (all) value[i] = InterpolantValue(inputs[i], &*output);
+			}
+			if (all) counts[value] += count;
+		}
+		for (auto& values: Top(counts, Most)) {
+			if (result.size() < Most && std::ranges::find(result, values) == result.end()) {
+				result.push_back(std::move(values));
+			}
+		}
+		if (result.empty()) {
+			for (size_t i = 0; i < inputs.size(); i++) value[i] = InterpolantValue(inputs[i], nullptr);
+			result.push_back(value);
+		}
+		return result;
+	}
+
+private:
+	static uint32_t AttributeWords(const Version& version) {
+		return version.stage == ShaderType::Vertex ? AttributeCount(version.state) : 0u;
+	}
+	static Words TargetFeatures(const Words& state) {
+		Words result(state.begin() + StateModes, state.begin() + StateTargets);
+		result.push_back(state[StateExports]);
+		return result;
+	}
+	Learner& Stage(ShaderType stage) { return const_cast<Learner&>(Resources(stage)); }
+
+	Learner m_vertex;
+	Learner m_pixel;
+	Learner m_compute;
+	std::map<Words, std::map<std::pair<uint32_t, uint32_t>, uint32_t>> m_targets;
+	std::map<Words, std::map<Words, uint32_t>>                         m_inputs;
+	std::map<Words, uint32_t>                                          m_outputs;
+};
+
+// A shader with everything its translation needs.
+struct Input {
+	ShaderType                       stage = ShaderType::Unknown;
+	ShaderParams                     params;
+	ShaderVertexInputInfo            vertex {};
+	ShaderPixelInputInfo             pixel {};
+	ShaderComputeInputInfo           compute {};
+	ShaderRecompiler::CompileOptions options;
+	IR::PushData::Window             window;
+
+	Input()                        = default;
+	Input(const Input&)            = delete;
+	Input& operator=(const Input&) = delete;
+
+	[[nodiscard]] Words State() const {
+		Words state;
+		if (stage == ShaderType::Vertex) {
+			BuildStageStaticKey(vertex, state);
+		} else if (stage == ShaderType::Pixel) {
+			BuildStageStaticKey(pixel, state);
+		} else {
+			BuildStageStaticKey(compute, state);
+		}
+		return state;
+	}
+};
+
+// One guess at what a draw decides.
+struct Guess {
+	Learner::Values               resources; // Attributes, then buffers.
+	uint32_t                      attributes = 0;
+	std::pair<uint32_t, uint32_t> targets {};
+	Words                         inputs;
+};
 
 class Preparer {
 public:
-	Preparer(std::vector<ShaderFiles::Binary> binaries, std::filesystem::path report)
-	    : m_binaries(std::move(binaries)), m_results(m_binaries.size()), m_report(std::move(report)),
-	      m_profile(SpirvProfile(*g_graphics)) {
-		const vk::PipelineCacheCreateInfo create {};
+	Preparer(std::vector<ShaderFiles::Binary> binaries, const std::string& title_id)
+	    : m_binaries(std::move(binaries)), m_results(m_binaries.size()),
+	      m_report(Folder / (title_id + ".prepare.txt")), m_cache_path(PreparedCachePath(title_id)),
+	      m_versions_path(Folder / (title_id + ".versions.txt")), m_profile(SpirvProfile(*g_graphics)),
+	      m_halves(g_graphics->pipeline_library_enabled &&
+	               g_graphics->pipeline_library_fast_linking) {
+		// Starting again after an interrupted run finds what that run built.
+		std::string problem;
+		const auto  bytes = Common::File::IsFileExisting(m_cache_path)
+		                        ? ReadDriverCacheFile(*g_graphics, m_cache_path, problem)
+		                        : std::vector<uint8_t> {};
+		vk::PipelineCacheCreateInfo create {};
+		create.initialDataSize = bytes.size();
+		create.pInitialData    = bytes.data();
 		RequireVulkanSuccess(g_graphics->device.createPipelineCache(&create, nullptr, &m_cache),
 		                     "create the preparation's pipeline cache");
 	}
+	~Preparer() { g_graphics->device.destroyPipelineCache(m_cache, nullptr); }
+	KYTY_CLASS_NO_COPY(Preparer);
 
-	void Run(const ShaderFiles::Stats& stats, double scan_seconds) {
+	// False when a worker never came back, so this process should not go on.
+	bool Run(const ShaderFiles::Stats& stats, double scan_seconds) {
 		Describe(stats, scan_seconds);
 		m_threads = EnvNumber("KYTY_PREPARE_THREADS");
 		if (m_threads == 0) m_threads = static_cast<uint32_t>(Common::ParallelThreads());
-		m_threads = std::min(m_threads, MaxThreads);
+		LearnVersions();
 
 		std::vector<size_t> alone;
 		std::vector<size_t> together;
-		ReadJournal(alone, together);
+		ReadJournal(Distinct(), alone, together);
+		m_total          = alone.size() + together.size();
+		const auto start = Clock::now();
 		if (!alone.empty()) {
 			Say(fmt::format("Preparing {} shaders an earlier run did not finish, one at a time.\n",
 			                alone.size()));
 			Work(alone, 1);
 		}
-		const auto start = Clock::now();
 		Work(together, m_threads);
 		m_wall_seconds = SecondsSince(start);
 		m_journal.close();
+		SaveCache();
 		std::error_code ignored;
 		std::filesystem::remove(JournalPath(), ignored);
 
+		std::scoped_lock lock(m_mutex); // A worker given up on may still come back.
 		Summarize();
 		Compare();
-		TestHalves();
 		Write();
+		return m_abandoned == 0;
 	}
 
 private:
-	static constexpr uint32_t MaxThreads = 32;
-	struct Worker {
+	struct Slot {
 		std::atomic<size_t>  index = SIZE_MAX;
 		std::atomic<int64_t> since = 0;
+		bool                 abandoned = false; // m_mutex.
+	};
+	struct Job {
+		std::vector<size_t> items;
+		std::atomic<size_t> next = 0;
+		std::atomic<size_t> done = 0;
 	};
 
 	std::vector<ShaderFiles::Binary> m_binaries;
 	std::vector<Result>              m_results;
 	std::filesystem::path            m_report;
+	std::filesystem::path            m_cache_path;
+	std::filesystem::path            m_versions_path;
 	ShaderRecompiler::Spirv::Profile m_profile;
-	vk::PipelineCache                m_cache   = nullptr;
-	uint32_t                         m_threads = 1;
+	bool                             m_halves;
+	Knowledge                        m_knowledge;
+	Lines                            m_versions;
+	vk::PipelineCache                m_cache        = nullptr;
+	uint32_t                         m_threads      = 1;
+	uint32_t                         m_abandoned    = 0;
+	size_t                           m_total        = 0;
+	size_t                           m_finished     = 0;
+	size_t                           m_cache_bytes  = 0;
 	double                           m_wall_seconds = 0;
-	std::array<Worker, MaxThreads>   m_workers;
-	std::mutex                       m_mutex; // What follows.
+	std::mutex                       m_mutex; // What follows, and the results.
 	std::map<std::string, Failure>   m_failures;
-	std::vector<Half>                m_vertex_halves;
-	std::vector<Half>                m_pixel_halves;
 	std::ofstream                    m_journal;
 	std::string                      m_text;
 
@@ -622,6 +798,10 @@ private:
 		const uint64_t both[] = {m_binaries[index].code_hash, m_binaries[index].settings_hash};
 		return XXH3_64bits(both, sizeof(both));
 	}
+	[[nodiscard]] static bool HeldOut(uint64_t hash) {
+		static const bool on = EnvNumber("KYTY_PREPARE_HOLDOUT") != 0;
+		return on && hash % 5u == 0;
+	}
 
 	void Describe(const ShaderFiles::Stats& stats, double seconds) {
 		Say(fmt::format("Shader files read in {:.1f} s: {} libraries, {} entries ({} without a "
@@ -633,53 +813,187 @@ private:
 		for (const auto& note: stats.notes) {
 			Say("  " + note + "\n");
 		}
-		if (!g_graphics->pipeline_library_enabled) {
-			Say("The card cannot build pipeline halves apart: no pixel shader build times.\n");
+		if (!m_halves) {
+			Say("The card cannot join pipeline halves fast: only compute shaders are prepared.\n");
 		}
+	}
+
+	static Words Semantics(const ShaderSemantic* semantics, uint32_t count) {
+		Words result;
+		for (uint32_t i = 0; i < count; i++) result.push_back(SemanticWord(semantics[i]));
+		return result;
+	}
+
+	// The versions of this game from its file and from the shader store, and those of other games.
+	void LearnVersions() {
+		m_versions = ReadVersions(m_versions_path);
+		if (g_source.used) {
+			g_source.used([&](ShaderType stage, uint64_t hash, uint32_t user_data_count,
+			                  std::span<const uint32_t> state, const ShaderModule& module) {
+				Version     version {.stage           = stage,
+				                     .hash            = hash,
+				                     .user_data_count = user_data_count,
+				                     .state           = {state.begin(), state.end()},
+				                     .buffers         = module.specialization.buffers};
+				const auto& given = module.specialization;
+				version.plain     = std::ranges::all_of(given.images, [](const auto& image) {
+                    IR::ResourceSpecialization::Image plain;
+                    plain.numeric_class = image.numeric_class;
+                    plain.dimension     = image.dimension;
+                    plain.cube          = image.cube;
+                    return image == plain;
+                }) && std::ranges::all_of(given.samplers, [](const auto& sampler) {
+                    return sampler == IR::ResourceSpecialization::Sampler {};
+                });
+				if (module.spirv != nullptr) {
+					version.code = XXH3_64bits(module.spirv->data(), module.spirv->size() * 4u);
+				}
+				m_versions.insert_or_assign(version.Line(), version);
+			});
+		}
+		{
+			std::ofstream file(m_versions_path);
+			for (const auto& line: m_versions | std::views::keys) file << line << '\n';
+		}
+
+		std::unordered_map<uint64_t, size_t> by_code;
+		for (size_t i = 0; i < m_binaries.size(); i++) {
+			const auto& binary = m_binaries[i];
+			by_code.emplace(binary.code_hash, i);
+			if (binary.Type() == Prospero::ShaderBinaryType::kGs) {
+				const auto& shader = binary.Header();
+				m_knowledge.AddOutputs(Semantics(shader.output_semantics,
+				                                 shader.num_output_semantics));
+			}
+		}
+		const auto learn = [&](const Lines& versions, uint32_t weight) {
+			for (const auto& version: versions | std::views::values) {
+				if (HeldOut(version.hash)) continue;
+				std::optional<Words> inputs;
+				if (const auto found = by_code.find(version.hash);
+				    found != by_code.end() && version.stage == ShaderType::Pixel) {
+					const auto& shader = m_binaries[found->second].Header();
+					inputs = Semantics(shader.input_semantics, shader.num_input_semantics);
+				}
+				m_knowledge.Learn(version, weight, inputs ? &*inputs : nullptr);
+			}
+		};
+		learn(m_versions, 8);
+		size_t          others = 0;
+		std::error_code error;
+		for (const auto& entry: std::filesystem::directory_iterator(Folder, error)) {
+			const auto name = Common::PathToString(entry.path().filename());
+			if (!name.ends_with(".versions.txt") || entry.path().filename() == m_versions_path.filename()) {
+				continue;
+			}
+			const auto versions = ReadVersions(entry.path());
+			others += versions.size();
+			learn(versions, 1);
+		}
+		Say(fmt::format("Learned from {} shader versions this game has used and {} of other games\n",
+		                m_versions.size(), others));
+	}
+
+	// Many binaries differ only in settings no translation sees: one of each kind.
+	std::vector<size_t> Distinct() {
+		std::vector<uint64_t> keys(m_binaries.size());
+		Common::ParallelFor(m_binaries.size(), [&](size_t i) {
+			const auto& binary = m_binaries[i];
+			auto&       result = m_results[i];
+			switch (binary.Type()) {
+				case Prospero::ShaderBinaryType::kCs: result.stage = ShaderType::Compute; break;
+				case Prospero::ShaderBinaryType::kPs: result.stage = ShaderType::Pixel; break;
+				case Prospero::ShaderBinaryType::kGs: result.stage = ShaderType::Vertex; break;
+				case Prospero::ShaderBinaryType::kFs: result.status = Status::RayTracing; return;
+				default: result.status = Status::DrawState; return;
+			}
+			if (!m_halves && result.stage != ShaderType::Compute) {
+				result.status = Status::NoHalves;
+				return;
+			}
+			std::string message;
+			bool        plain = false;
+			if (!Recoverable(
+			        [&] {
+				        Input input;
+				        plain = SetUp(i, input, nullptr);
+				        if (!plain) return;
+				        auto words = input.State();
+				        words.push_back(input.params.user_data_count);
+				        if (input.stage == ShaderType::Pixel) {
+					        const auto& shader = binary.Header();
+					        const auto  inputs =
+					            Semantics(shader.input_semantics, shader.num_input_semantics);
+					        words.insert(words.end(), inputs.begin(), inputs.end());
+				        }
+				        const uint64_t both[] = {binary.code_hash,
+				                                 XXH3_64bits(words.data(), words.size() * 4u)};
+				        keys[i] = XXH3_64bits(both, sizeof(both));
+			        },
+			        message)) {
+				result.status = Status::TranslateFailed;
+				CountFailure(message, binary.code_hash);
+			} else if (!plain) {
+				result.status = Status::DrawState;
+			}
+		});
+		std::vector<size_t>                  items;
+		std::unordered_map<uint64_t, size_t> seen;
+		for (size_t i = 0; i < keys.size(); i++) {
+			if (m_results[i].status != Status::NotRun) continue;
+			if (seen.emplace(keys[i], i).second) {
+				items.push_back(i);
+			} else {
+				m_results[i].status = Status::Same;
+			}
+		}
+		// The largest programs of a library follow each other; spread them over the run, so the
+		// percentage on screen tells the time.
+		std::ranges::sort(items, {}, [&](size_t i) { return keys[i]; });
+		return items;
 	}
 
 	// The journal lists each shader when it starts and when it ends. After a crash, those that did
 	// not end run alone; one that ends a run alone is left out from then on.
-	void ReadJournal(std::vector<size_t>& alone, std::vector<size_t>& together) {
-		std::unordered_map<uint64_t, uint32_t> unfinished;
-		std::set<uint64_t>                     crashed;
+	void ReadJournal(const std::vector<size_t>& items, std::vector<size_t>& alone,
+	                 std::vector<size_t>& together) {
+		std::set<uint64_t> unfinished;
+		std::set<uint64_t> crashed;
 		{
-			std::ifstream file(JournalPath());
-			std::string   kind;
-			uint64_t      key = 0;
+			std::ifstream         file(JournalPath());
+			std::string           kind;
+			uint64_t              key = 0;
 			std::vector<uint64_t> open;
+			const auto            end_run = [&] {
+                if (open.size() == 1) crashed.insert(open.front());
+                unfinished.insert(open.begin(), open.end());
+                open.clear();
+			};
 			while (file >> kind >> std::hex >> key) {
 				if (kind == "run") {
-					if (open.size() == 1) crashed.insert(open.front());
-					for (const auto id: open) unfinished[id]++;
-					open.clear();
+					end_run();
 				} else if (kind == "begin") {
 					open.push_back(key);
 				} else {
 					std::erase(open, key);
 				}
 			}
-			if (open.size() == 1) crashed.insert(open.front());
-			for (const auto id: open) unfinished[id]++;
+			end_run();
 		}
 		m_journal.open(JournalPath(), std::ios::app);
 		m_journal << "run 0" << std::endl;
 		const auto step = std::max(1u, EnvNumber("KYTY_PREPARE_SHADERS"));
-		for (size_t i = 0; i < m_binaries.size(); i++) {
-			const auto key = Key(i);
+		for (size_t i = 0; i < items.size(); i++) {
+			const auto key = Key(items[i]);
 			if (crashed.contains(key)) {
-				m_results[i].status = Status::CrashedBefore;
-				CountFailure("ended an earlier run", m_binaries[i].code_hash);
+				m_results[items[i]].status = Status::CrashedBefore;
+				CountFailure("ended an earlier run", m_binaries[items[i]].code_hash);
 			} else if (unfinished.contains(key)) {
-				alone.push_back(i);
+				alone.push_back(items[i]);
 			} else if (i % step == 0) {
-				together.push_back(i);
+				together.push_back(items[i]);
 			}
 		}
-	}
-	void Note(const char* kind, size_t index) {
-		std::scoped_lock lock(m_mutex);
-		m_journal << kind << ' ' << std::hex << Key(index) << std::endl;
 	}
 	void CountFailure(std::string_view message, uint64_t hash) {
 		std::scoped_lock lock(m_mutex);
@@ -687,295 +1001,334 @@ private:
 		if (failure.count++ == 0) failure.sample = hash;
 	}
 
-	void Work(const std::vector<size_t>& items, uint32_t threads) {
-		std::atomic<size_t> next = 0;
-		std::atomic<size_t> done = 0;
-		const auto          now  = [] {
-            return std::chrono::duration_cast<std::chrono::milliseconds>(
-                       Clock::now().time_since_epoch())
-                .count();
-		};
-		std::vector<std::jthread> workers;
-		for (uint32_t t = 0; t < threads; t++) {
-			workers.emplace_back([&, t] {
-				auto& worker = m_workers[t];
-				for (auto i = next++; i < items.size(); i = next++) {
-					worker.since = now();
-					worker.index = items[i];
-					Prepare(items[i]);
-					worker.index = SIZE_MAX;
-					done++;
+	static int64_t Now() {
+		return std::chrono::duration_cast<std::chrono::milliseconds>(
+		           Clock::now().time_since_epoch())
+		    .count();
+	}
+
+	// Threads are detached, so one that never returns can be left behind; they only touch the
+	// shaders, the results under the lock, and what they own.
+	std::shared_ptr<Slot> StartWorker(std::shared_ptr<Job> job) {
+		auto slot = std::make_shared<Slot>();
+		std::thread([this, slot, job = std::move(job)] {
+			for (auto i = job->next++; i < job->items.size(); i = job->next++) {
+				const auto index = job->items[i];
+				slot->since      = Now();
+				slot->index      = index;
+				{
+					std::scoped_lock lock(m_mutex);
+					m_journal << "begin " << std::hex << Key(index) << std::endl;
 				}
-			});
-		}
+				auto        result = m_results[index];
+				std::string message;
+				if (!Recoverable([&] { result.status = Prepare(index, result); }, message)) {
+					result.status =
+					    result.driver_us != 0 ? Status::DriverFailed : Status::TranslateFailed;
+				}
+				{
+					std::scoped_lock lock(m_mutex);
+					if (slot->abandoned) return;
+					m_results[index] = std::move(result);
+					m_journal << "end " << std::hex << Key(index) << std::endl;
+					slot->index = SIZE_MAX;
+				}
+				if (!message.empty()) CountFailure(message, m_binaries[index].code_hash);
+				job->done++;
+			}
+		}).detach();
+		return slot;
+	}
+
+	void Work(const std::vector<size_t>& items, uint32_t threads) {
+		if (items.empty()) return;
+		const auto job = std::make_shared<Job>();
+		job->items     = items;
+		std::vector<std::shared_ptr<Slot>> slots;
+		for (uint32_t t = 0; t < threads; t++) slots.push_back(StartWorker(job));
 		const auto start = Clock::now();
 		auto       said  = start;
-		while (done < items.size()) {
+		auto       saved = start;
+		while (job->done < items.size()) {
 			std::this_thread::sleep_for(std::chrono::milliseconds {100});
-			for (uint32_t t = 0; t < threads; t++) {
-				const auto index = m_workers[t].index.load();
-				if (index != SIZE_MAX &&
-				    now() - m_workers[t].since.load() >
-				        std::chrono::milliseconds {StallTimeout}.count() &&
-				    m_workers[t].index.load() == index) {
-					Stalled(threads);
+			SetShaderProgress(m_finished + job->done, m_total);
+			for (auto& slot: slots) {
+				if (Now() - slot->since.load() > std::chrono::milliseconds {StallTimeout}.count() &&
+				    slot->index.load() != SIZE_MAX && GiveUp(*slot)) {
+					job->done++;
+					slot = StartWorker(job);
 				}
+			}
+			if (Clock::now() - saved > SaveInterval) {
+				SaveCache();
+				saved = Clock::now();
 			}
 			if (Clock::now() - said < std::chrono::seconds {5}) continue;
 			said = Clock::now();
 			const auto seconds = SecondsSince(start);
 			Log::WriteToConsoleAndLog(
 			    fmt::format("Preparing shaders: {} of {} ({:.0f} s, {:.0f} per second)\n",
-			                done.load(), items.size(), seconds, done.load() / seconds));
+			                job->done.load(), items.size(), seconds, job->done.load() / seconds));
 		}
+		m_finished += items.size();
+		SetShaderProgress(m_finished, m_total);
 	}
 
 	// A worker that never returns (an endless loop, or a lock an error left closed) cannot be
-	// stopped. The journal makes the next run find it.
-	[[noreturn]] void Stalled(uint32_t threads) {
-		std::string text = "Preparing shaders stopped: no progress on";
-		for (uint32_t t = 0; t < threads; t++) {
-			const auto index = m_workers[t].index.load();
-			if (index != SIZE_MAX) text += fmt::format(" {:016x}", m_binaries[index].code_hash);
+	// stopped. Another one takes over.
+	bool GiveUp(Slot& slot) {
+		std::unique_lock lock(m_mutex, std::try_to_lock);
+		if (!lock.owns_lock()) return false;
+		const auto index = slot.index.load();
+		if (index == SIZE_MAX ||
+		    Now() - slot.since.load() <= std::chrono::milliseconds {StallTimeout}.count()) {
+			return false;
 		}
-		Log::WriteToConsoleAndLog(text + "\nStart it again to continue without them.\n");
-		std::fflush(nullptr);
-		std::_Exit(2);
+		slot.abandoned          = true;
+		m_results[index].status = Status::Stalled;
+		m_journal << "end " << std::hex << Key(index) << std::endl;
+		m_abandoned++;
+		Log::WriteToConsoleAndLog(
+		    fmt::format("Preparing shaders: gave up on {:016x}\n", m_binaries[index].code_hash));
+		if (m_abandoned > std::max(4u, m_threads)) {
+			Log::WriteToConsoleAndLog("Preparing shaders stopped: too many do not finish.\n");
+			std::fflush(nullptr);
+			std::_Exit(2);
+		}
+		return true;
 	}
 
-	void Prepare(size_t index) {
-		const auto& binary = m_binaries[index];
-		auto&       result = m_results[index];
-		switch (binary.Type()) {
-			case Prospero::ShaderBinaryType::kCs: result.stage = ShaderType::Compute; break;
-			case Prospero::ShaderBinaryType::kPs: result.stage = ShaderType::Pixel; break;
-			case Prospero::ShaderBinaryType::kGs: result.stage = ShaderType::Vertex; break;
-			case Prospero::ShaderBinaryType::kFs: result.status = Status::RayTracing; return;
-			default: result.status = Status::DrawState; return;
+	void SaveCache() {
+		const auto           start = Clock::now();
+		std::vector<uint8_t> bytes;
+		size_t               size   = 0;
+		auto                 result = vk::Result::eIncomplete;
+		for (uint32_t i = 0; i < 4u && result == vk::Result::eIncomplete; i++) {
+			// Workers keep adding, so leave room.
+			result = g_graphics->device.getPipelineCacheData(m_cache, &size, nullptr);
+			if (result != vk::Result::eSuccess) break;
+			size += 16u << 20u;
+			bytes.resize(size);
+			result = g_graphics->device.getPipelineCacheData(m_cache, &size, bytes.data());
 		}
-		Note("begin", index);
-		std::string message;
-		if (!Recoverable([&] { Translate(index); }, message)) {
-			result.status =
-			    result.compile_us != 0 ? Status::DriverFailed : Status::TranslateFailed;
-			CountFailure(message, binary.code_hash);
+		if (result != vk::Result::eSuccess) {
+			Log::WriteToConsoleAndLog("Prepared shaders: the driver gave no cache data\n");
+			return;
 		}
-		Note("end", index);
+		bytes.resize(size);
+		m_cache_bytes = size;
+		const bool ok = WriteDriverCacheFile(*g_graphics, m_cache_path, bytes);
+		Log::WriteToConsoleAndLog(fmt::format("Prepared shaders: {} {:.0f} MB in {:.1f} s\n",
+		                                      ok ? "saved" : "could not save", size / 1e6,
+		                                      SecondsSince(start)));
 	}
 
-	void Translate(size_t index) {
+	// What a shader's files say, and `guess` for the rest. False if it needs more of the draw.
+	bool SetUp(size_t index, Input& input, const Guess* guess) const {
 		const auto&     binary = m_binaries[index];
 		const auto&     shader = binary.Header();
-		auto&           result = m_results[index];
 		const auto      code   = reinterpret_cast<uint64_t>(binary.code.data());
 		const Registers registers(shader);
-		auto            start = Clock::now();
 		ShaderMapUserData(code, {.type                = binary.Type(),
 		                         .user_data           = shader.user_data,
 		                         .input_semantics     = shader.input_semantics,
 		                         .num_input_semantics = shader.num_input_semantics,
 		                         .code_size_bytes     = shader.shader_size,
 		                         .scratch_size_dwords = shader.scratch_size_dw_per_thread});
-
-		ShaderParams                     params;
-		ShaderVertexInputInfo            vertex {};
-		ShaderPixelInputInfo             pixel {};
-		ShaderComputeInputInfo           compute {};
-		ShaderRecompiler::CompileOptions options {.stage   = result.stage,
-		                                          .dump_ir = false,
-		                                          .profile = &m_profile};
-		IR::PushData::Window             window;
-		if (result.stage == ShaderType::Vertex) {
+		input.stage           = m_results[index].stage;
+		auto& options         = input.options;
+		options.stage         = input.stage;
+		options.dump_ir       = false;
+		options.profile       = &m_profile;
+		if (input.stage == ShaderType::Vertex) {
 			if (KYTY_PM4_GET(registers.Stage(Pm4::SPI_SHADER_PGM_RSRC2_GS), SPI_SHADER_PGM_RSRC2_GS,
 			                 LDS_SIZE) != 0 ||
 			    (shader.specials != nullptr &&
 			     (shader.specials->vgt_shader_stages_en.value & 0x20u) != 0)) {
-				result.status = Status::DrawState;
-				return;
+				ShaderUnmapUserData(code);
+				return false;
 			}
-			params                    = PrepareVertex(shader, registers, code, vertex);
-			options.input_info.vertex = &vertex;
+			input.params              = PrepareVertex(shader, registers, code, input.vertex);
+			options.input_info.vertex = &input.vertex;
 			options.user_data_base    = 8;
-			options.wave_size         = vertex.wave_size;
-			window                    = IR::PushData::GraphicsWindow(false, false, 0);
-			BuildStageStaticKey(vertex, result.static_state);
-		} else if (result.stage == ShaderType::Pixel) {
-			params                   = PreparePixel(shader, registers, code, pixel);
-			options.input_info.pixel = &pixel;
-			options.wave_size        = pixel.wave_size;
-			window                   = IR::PushData::GraphicsWindow(false, false, 0);
-			BuildStageStaticKey(pixel, result.static_state);
+			options.wave_size         = input.vertex.wave_size;
+			input.window              = IR::PushData::GraphicsWindow(false, false, 0);
+			for (uint32_t i = 0; guess != nullptr && i < guess->attributes; i++) {
+				const auto word = static_cast<uint32_t>(guess->resources[i]);
+				input.vertex.resources[i].fields[3] =
+				    (AttributeFormat(word >> 12u) << 12u) | (word & 0xfffu);
+			}
+		} else if (input.stage == ShaderType::Pixel) {
+			input.params = PreparePixel(shader, registers, code,
+			                            guess != nullptr ? std::span<const uint32_t>(guess->inputs)
+			                                             : std::span<const uint32_t> {},
+			                            input.pixel);
+			options.input_info.pixel = &input.pixel;
+			options.wave_size        = input.pixel.wave_size;
+			input.window             = IR::PushData::GraphicsWindow(false, false, 0);
+			if (guess != nullptr) {
+				const auto targets                   = guess->targets.first;
+				input.pixel.target_packed_unorm_mask = static_cast<uint8_t>(targets);
+				input.pixel.target_round_mode        = static_cast<uint8_t>(targets >> 8u);
+				input.pixel.target_uint_mask         = static_cast<uint8_t>(targets >> 16u);
+				input.pixel.target_sint_mask         = static_cast<uint8_t>(targets >> 24u);
+				input.pixel.target_ufloat_clamp_mask = static_cast<uint8_t>(guess->targets.second);
+			}
 		} else {
-			params                     = PrepareCompute(shader, registers, code, compute);
-			options.input_info.compute = &compute;
-			options.wave_size          = compute.wave_size;
-			BuildStageStaticKey(compute, result.static_state);
+			input.params               = PrepareCompute(shader, registers, code, input.compute);
+			options.input_info.compute = &input.compute;
+			options.wave_size          = input.compute.wave_size;
 		}
-		result.user_data_count = params.user_data_count;
-		options.shader_hash    = params.hash;
-		options.user_data      = std::span(params.user_data).first(params.user_data_count);
-		options.back_code      = params.back_code;
+		ShaderUnmapUserData(code);
+		options.shader_hash = input.params.hash;
+		options.user_data   = std::span(input.params.user_data).first(input.params.user_data_count);
+		options.back_code   = input.params.back_code;
+		return true;
+	}
 
-		const auto source = ShaderRecompiler::PrepareShaderSource(params.code, options);
-		if (source.unsupported_call_pc != UINT32_MAX || !source.calls.empty()) {
-			result.status = Status::Calls;
-			return;
+	std::vector<Guess> Guesses(size_t index, const Input& input, const IR::ResourcePlan& plan) const {
+		const auto        state = input.State();
+		Learner::Features features;
+		if (input.stage == ShaderType::Vertex) {
+			for (uint32_t i = 0; i < AttributeCount(state); i++) {
+				features.push_back(AttributeFeature | state[StateAttributes + size_t {i} * 3u]);
+			}
 		}
-		auto translated     = ShaderRecompiler::TranslateProgram(source.decoded, options);
+		const auto attributes = static_cast<uint32_t>(features.size());
+		for (const auto& buffer: plan.info.buffers) {
+			features.push_back(BufferFeature | uint32_t {buffer.formatted});
+		}
+		std::vector<Guess> result;
+		for (auto& values: m_knowledge.Resources(input.stage).Guess(features, 2)) {
+			result.push_back({.resources = std::move(values), .attributes = attributes});
+		}
+		if (input.stage != ShaderType::Pixel) return result;
+
+		// Targets are uncertain more often than what the vertex shader writes, and buffers hardly.
+		const auto& shader  = m_binaries[index].Header();
+		auto        inputs  = m_knowledge.Inputs(
+            Semantics(shader.input_semantics, shader.num_input_semantics));
+		const auto targets = m_knowledge.Targets(state);
+		result.resize(1);
+		result[0].inputs  = inputs[0];
+		result[0].targets = targets[0];
+		auto other        = result[0];
+		if (targets.size() > 1) {
+			other.targets = targets[1];
+			result.push_back(other);
+		}
+		if (inputs.size() > 1) {
+			other         = result[0];
+			other.inputs  = inputs[1];
+			result.push_back(other);
+		}
+		return result;
+	}
+
+	Status Prepare(size_t index, Result& result) {
+		Input input;
+		if (!SetUp(index, input, nullptr)) return Status::DrawState;
+		result.user_data_count = input.params.user_data_count;
+
+		auto       start  = Clock::now();
+		const auto source = ShaderRecompiler::PrepareShaderSource(input.params.code, input.options);
+		if (source.unsupported_call_pc != UINT32_MAX || !source.calls.empty()) return Status::Calls;
+		const auto plan = IR::ExtractResourcePlan(
+		    ShaderRecompiler::TranslateProgram(source.decoded, input.options).program);
 		result.translate_us = MicrosSince(start);
+		if (!plan.srt_plan_complete || !plan.resource_tracking_complete) return Status::Unresolved;
+		if (ReadsIndirectly(plan)) return Status::Indirect;
 
-		start           = Clock::now();
-		const auto plan = IR::ExtractResourcePlan(translated.program);
-		result.plan_us  = MicrosSince(start);
-		if (!plan.srt_plan_complete || !plan.resource_tracking_complete) {
-			result.status = Status::Unresolved;
-			return;
-		}
-		if (ReadsIndirectly(plan)) {
-			result.status = Status::Indirect;
-			return;
-		}
-		result.specialization = GuessSpecialization(plan);
-
-		start         = Clock::now();
-		auto compiled = ShaderRecompiler::CompileProgram(std::move(translated), options,
-		                                                 result.specialization, window);
-		ShaderModule module;
-		module.info        = std::move(compiled.program).TakeCompiledInfo();
-		result.compile_us  = std::max(1u, MicrosSince(start));
-		result.push_start  = module.info.bindings.push_data_start_dword;
-		result.spirv_bytes = static_cast<uint32_t>(compiled.spirv.size() * 4u);
-		// Spread evenly over the shaders, whatever order they were found in.
-		const bool sample = binary.code_hash % SampleStep == 0;
-		if (sample) {
-			std::vector<uint8_t> packed(ZSTD_compressBound(result.spirv_bytes));
-			const auto size = ZSTD_compress(packed.data(), packed.size(), compiled.spirv.data(),
-			                                result.spirv_bytes, 3);
-			if (ZSTD_isError(size) == 0) result.packed_bytes = static_cast<uint32_t>(size);
-			if (result.stage != ShaderType::Compute) {
-				Keep(Half {.hash        = binary.code_hash,
-				           .spirv       = compiled.spirv,
-				           .info        = module.info,
-				           .attributes  = static_cast<uint32_t>(vertex.resources_num),
-				           .inputs      = pixel.input_num,
-				           .target_mask = result.stage == ShaderType::Pixel ? TargetMask(pixel) : 0u},
-				     result.stage);
+		for (const auto& guess: Guesses(index, input, plan)) {
+			Input attempt;
+			if (!SetUp(index, attempt, &guess)) return Status::DrawState;
+			Variant variant;
+			variant.state   = attempt.State();
+			auto       specialization = GuessSpecialization(plan);
+			for (size_t i = 0; i < specialization.buffers.size(); i++) {
+				specialization.buffers[i] = UnpackBuffer(guess.resources[guess.attributes + i]);
 			}
+			variant.buffers = specialization.buffers;
+			if (std::ranges::find(result.variants, variant) != result.variants.end()) continue;
+
+			start         = Clock::now();
+			auto compiled = ShaderRecompiler::CompileProgram(
+			    ShaderRecompiler::TranslateProgram(source.decoded, attempt.options), attempt.options,
+			    specialization, attempt.window);
+			ShaderModule module;
+			module.info  = std::move(compiled.program).TakeCompiledInfo();
+			variant.code = XXH3_64bits(compiled.spirv.data(), compiled.spirv.size() * 4u);
+			result.compile_us += MicrosSince(start);
+			result.spirv_bytes += static_cast<uint32_t>(compiled.spirv.size() * 4u);
+			start            = Clock::now();
+			result.driver_us = std::max(1u, result.driver_us); // Where an error came from.
+			Build(module, compiled.spirv);
+			result.driver_us += MicrosSince(start);
+			result.variants.push_back(std::move(variant));
 		}
-		const auto spirv = WithNonce(compiled.spirv);
-		result.driver_us = Build(module, spirv, sample ? m_cache : nullptr);
-		if (sample) result.cached_us = Build(module, spirv, m_cache);
-		result.status = Status::Ready;
+		return Status::Ready;
 	}
 
-	static uint32_t TargetMask(const ShaderPixelInputInfo& pixel) {
-		uint32_t mask = 0;
-		for (uint32_t i = 0; i < 8u; i++) {
-			const auto slot = ShaderPixelExportTarget(pixel.target_shader_mask, i);
-			if (pixel.target_output_mode[i] != 0 && slot < 8u) mask |= 1u << slot;
-		}
-		return mask;
-	}
-
-	void Keep(Half half, ShaderType stage) {
-		std::scoped_lock lock(m_mutex);
-		auto& halves = stage == ShaderType::Vertex ? m_vertex_halves : m_pixel_halves;
-		if (halves.size() < MaxHalves * 2u) halves.push_back(std::move(half));
-	}
-
-	// Builds the stage on its own in the driver and drops it. Returns the time, or 0 if the card
-	// cannot build a pixel shader without its vertex shader.
-	uint32_t Build(ShaderModule& module, std::span<const uint32_t> spirv, vk::PipelineCache cache) {
-		const auto stage = module.info.stage;
-		if (stage == ShaderType::Pixel && !g_graphics->pipeline_library_enabled) return 0;
+	// Has the driver build the stage as the game will ask for it; the cache keeps the result.
+	void Build(ShaderModule& module, std::span<const uint32_t> spirv) const {
+		const auto              device = g_graphics->device;
 		PipelineCache::Pipeline pipeline;
-		uint32_t                time = 0;
-		if (stage != ShaderType::Compute && g_graphics->pipeline_library_enabled) {
-			const auto layout = CreateStageLayout(module.info);
-			const auto start  = Clock::now();
-			module.module     = CompileSPV(spirv, g_graphics->device);
-			pipeline.pipeline =
-			    CreatePart(stage == ShaderType::Vertex ? Part::Vertex : Part::Pixel, layout.layout,
-			               module.module, 0, 0, cache);
-			time = MicrosSince(start);
-			pipeline.pipeline_layout       = layout.layout;
-			pipeline.descriptor_set_layout = layout.set;
+		if (module.info.stage == ShaderType::Compute) {
+			module.module = CompileSPV(spirv, device);
+			CreateComputeLayouts(*g_graphics, pipeline, module);
+			pipeline.pipeline = CreateComputePipeline(*g_graphics, pipeline.pipeline_layout,
+			                                          ComputePipelineSource(module), m_cache);
 		} else {
-			const auto start = Clock::now();
-			module.module    = CompileSPV(spirv, g_graphics->device);
-			if (stage == ShaderType::Compute) {
-				CreatePipelineInternal(*g_graphics, pipeline, module, cache);
-			} else {
-				// Attribute formats are not known here; the times without halves are rough anyway.
-				GraphicsPipelineKey key {};
-				key.static_params.topology  = vk::PrimitiveTopology::eTriangleList;
-				key.rendering.depth_format  = vk::Format::eD32Sfloat;
-				key.vertex_input            = VertexInput(32);
-				CreatePipelineInternal(*g_graphics, pipeline, key, {&module}, cache);
-			}
-			time = MicrosSince(start);
+			const bool vertex = module.info.stage == ShaderType::Vertex;
+			const auto part   = vertex ? PipelinePart::Vertex : PipelinePart::Pixel;
+			module.module     = CompileSPV(PartCode(part, spirv), device);
+			pipeline.descriptor_set_layout = CreatePartSetLayout(*g_graphics, &module);
+			pipeline.pipeline_layout       = CreatePartLayout(
+                *g_graphics, vertex ? pipeline.descriptor_set_layout : nullptr,
+                vertex ? nullptr : pipeline.descriptor_set_layout);
+			// The defaults are what nearly every draw has.
+			pipeline.pipeline =
+			    CreatePipelinePart(*g_graphics, part, PartKey(part, GraphicsPipelineKey {}), &module,
+			                       module.module, pipeline.pipeline_layout, m_cache, false);
 		}
-		g_graphics->device.destroyPipeline(pipeline.pipeline, nullptr);
-		Destroy({pipeline.descriptor_set_layout, pipeline.pipeline_layout});
-		g_graphics->device.destroyShaderModule(module.module, nullptr);
-		module.module = nullptr;
-		return std::max(1u, time);
-	}
-
-	static PipelineVertexInputState VertexInput(uint32_t attributes) {
-		PipelineVertexInputState input;
-		attributes            = std::min(attributes, 32u);
-		input.binding_count   = static_cast<uint8_t>(attributes);
-		input.attribute_count = static_cast<uint8_t>(attributes);
-		for (uint32_t i = 0; i < attributes; i++) {
-			input.bindings[i].stride    = 16;
-			input.attributes[i].binding = static_cast<uint8_t>(i);
-			input.attributes[i].format  = static_cast<uint8_t>(GuessFormat);
-		}
-		return input;
+		device.destroyPipeline(pipeline.pipeline, nullptr);
+		device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
+		device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+		device.destroyShaderModule(module.module, nullptr);
 	}
 
 	static std::string Times(std::vector<uint32_t>& values) {
-		std::erase(values, 0u);
 		if (values.empty()) return "none";
 		std::ranges::sort(values);
-		uint64_t   sum = 0;
+		uint64_t sum = 0;
 		for (const auto value: values) sum += value;
-		const auto at  = [&](size_t percent) {
-            return values[(values.size() - 1) * percent / 100] / 1000.0;
+		const auto at = [&](size_t percent) {
+			return values[(values.size() - 1) * percent / 100] / 1000.0;
 		};
-		return fmt::format("{} built, {:.1f} s of processor time, mean {:.1f} ms, half under {:.1f}, "
+		return fmt::format("{:.1f} s of processor time, mean {:.1f} ms, half under {:.1f}, "
 		                   "95% under {:.1f}, slowest {:.0f}",
-		                   values.size(), sum / 1e6, sum / 1000.0 / values.size(), at(50), at(95),
-		                   at(100));
+		                   sum / 1e6, sum / 1000.0 / values.size(), at(50), at(95), at(100));
 	}
 
 	void Summarize() {
-		Say(fmt::format("\nPrepared on {} threads in {:.1f} s\n", m_threads, m_wall_seconds));
+		Say(fmt::format("\nPrepared {} shaders on {} threads in {:.1f} s; {:.0f} MB driver cache\n",
+		                m_total, m_threads, m_wall_seconds, m_cache_bytes / 1e6));
 		for (const auto stage:
 		     {ShaderType::Vertex, ShaderType::Pixel, ShaderType::Compute, ShaderType::Unknown}) {
 			std::array<uint32_t, static_cast<size_t>(Status::Count)> counts {};
-			std::vector<uint32_t> translate, plan, compile, driver, cold, cached;
-			uint64_t spirv = 0, sample_spirv = 0, sample_packed = 0;
-			uint32_t total = 0;
+			std::vector<uint32_t> translate, compile, driver;
+			uint64_t              spirv = 0, variants = 0;
+			uint32_t              total = 0;
 			for (const auto& result: m_results) {
 				if (result.stage != stage) continue;
 				total++;
 				counts[static_cast<size_t>(result.status)]++;
 				if (result.status != Status::Ready) continue;
 				translate.push_back(result.translate_us);
-				plan.push_back(result.plan_us);
 				compile.push_back(result.compile_us);
 				driver.push_back(result.driver_us);
 				spirv += result.spirv_bytes;
-				if (result.cached_us != 0) {
-					cold.push_back(result.driver_us);
-					cached.push_back(result.cached_us);
-				}
-				if (result.packed_bytes != 0) {
-					sample_spirv += result.spirv_bytes;
-					sample_packed += result.packed_bytes;
-				}
+				variants += result.variants.size();
 			}
 			if (total == 0) continue;
 			Say(fmt::format("\n{}: {}\n",
@@ -986,24 +1339,11 @@ private:
 				if (counts[i] != 0) Say(fmt::format("  {:6} {}\n", counts[i], StatusNames[i]));
 			}
 			if (translate.empty()) continue;
-			Say("  translate: " + Times(translate) + "\n");
-			Say("  resources: " + Times(plan) + "\n");
-			Say("  SPIR-V:    " + Times(compile) + "\n");
-			Say("  driver:    " + Times(driver) + "\n");
-			Say("  sample without the driver's cache: " + Times(cold) + "\n");
-			Say("  same sample with it:               " + Times(cached) + "\n");
-			Say(fmt::format("  SPIR-V size {:.0f} MB, compressed about {:.0f} MB\n",
-			                spirv / 1048576.0,
-			                sample_spirv != 0
-			                    ? spirv / 1048576.0 * sample_packed / sample_spirv
-			                    : 0.0));
+			Say(fmt::format("  {} versions built, {:.0f} MB of SPIR-V\n", variants, spirv / 1e6));
+			Say("  first look: " + Times(translate) + "\n");
+			Say("  translate:  " + Times(compile) + "\n");
+			Say("  driver:     " + Times(driver) + "\n");
 		}
-		size_t cache_bytes = 0;
-		(void)g_graphics->device.getPipelineCacheData(m_cache, &cache_bytes, nullptr);
-		uint32_t sampled = 0;
-		for (const auto& result: m_results) sampled += result.cached_us != 0 ? 1u : 0u;
-		Say(fmt::format("\nDriver cache of the {} sampled shaders: {:.1f} MB\n", sampled,
-		                cache_bytes / 1048576.0));
 		std::vector<std::pair<std::string, Failure>> failures(m_failures.begin(), m_failures.end());
 		std::ranges::sort(failures, [](const auto& a, const auto& b) {
 			return a.second.count > b.second.count;
@@ -1016,283 +1356,180 @@ private:
 	}
 
 	// What a used version has that the guess has not; empty when they are the same.
-	static std::set<std::string> Differences(const Result& guess, uint32_t user_data_count,
-	                                         std::span<const uint32_t> static_state,
-	                                         const ShaderModule&       module) {
+	static std::set<std::string> Differences(const Result& result, const Variant& guess,
+	                                         const Version& used) {
 		std::set<std::string> found;
-		const auto differ = [&](bool different, const char* name) {
-			if (different) found.insert(name);
+		const auto            differ = [&](bool different, const char* name) {
+            if (different) found.insert(name);
 		};
-		differ(guess.user_data_count != user_data_count, "user data");
-		if (guess.static_state.size() != static_state.size()) {
+		differ(result.user_data_count != used.user_data_count, "user data");
+		if (guess.state.size() != used.state.size()) {
 			found.insert("state length");
 		} else {
-			for (size_t i = 0; i < static_state.size(); i++) {
-				if (guess.static_state[i] != static_state[i]) {
-					found.insert(fmt::format("state {}", i));
-				}
+			for (size_t i = 0; i < used.state.size(); i++) {
+				if (guess.state[i] == used.state[i]) continue;
+				found.insert(used.stage == ShaderType::Pixel && i >= StateInputs
+				                 ? "interpolants"
+				             : used.stage == ShaderType::Vertex && i >= StateAttributes
+				                 ? "attributes"
+				                 : fmt::format("state {}", i));
 			}
 		}
-		const auto& a = guess.specialization;
-		const auto& b = module.specialization;
-		differ(a.buffers.size() != b.buffers.size(), "buffer count");
-		for (size_t i = 0; i < std::min(a.buffers.size(), b.buffers.size()); i++) {
-			const auto& x = a.buffers[i];
-			const auto& y = b.buffers[i];
+		differ(!used.plain, "images");
+		differ(guess.buffers.size() != used.buffers.size(), "buffer count");
+		for (size_t i = 0; i < std::min(guess.buffers.size(), used.buffers.size()); i++) {
+			const auto& x = guess.buffers[i];
+			const auto& y = used.buffers[i];
 			differ(x.packed_stride != y.packed_stride, "buffer stride");
 			differ(x.descriptor_format != y.descriptor_format, "buffer format");
 			differ(x.descriptor_swizzle != y.descriptor_swizzle, "buffer swizzle");
-			differ(x.zero_stride_oob != y.zero_stride_oob, "buffer bounds");
-			differ(x.scalar_empty != y.scalar_empty, "buffer empty");
+			differ(x.zero_stride_oob != y.zero_stride_oob || x.scalar_empty != y.scalar_empty,
+			       "buffer empty");
 			differ(x.indirect_root != y.indirect_root, "buffer table");
 		}
-		differ(a.images.size() != b.images.size(), "image count");
-		for (size_t i = 0; i < std::min(a.images.size(), b.images.size()); i++) {
-			const auto& x = a.images[i];
-			const auto& y = b.images[i];
-			differ(x.numeric_class != y.numeric_class, "image type");
-			differ(x.dimension != y.dimension, "image dimension");
-			differ(x.mip_count != y.mip_count, "image mips");
-			differ(x.conversion_format != y.conversion_format, "image conversion");
-			differ(x.shader_swizzle != y.shader_swizzle, "image swizzle");
-			differ(x.srgb_decode != y.srgb_decode, "image srgb");
-			differ(x.cube != y.cube, "image cube");
-			differ(x.skip_degamma != y.skip_degamma, "image degamma");
-			differ(x.fmask != y.fmask, "image fmask");
-			differ(x.heap != y.heap, "image heap");
-			differ(x.indirect_root != y.indirect_root, "image table");
-		}
-		differ(a.samplers != b.samplers, "samplers");
-		if (found.empty()) {
-			differ(guess.push_start != module.info.bindings.push_data_start_dword, "push start");
-		}
+		if (found.empty()) differ(used.code != 0 && guess.code != used.code, "code");
 		return found;
 	}
 
 	void Compare() {
-		if (!g_used) return;
 		std::unordered_map<uint64_t, std::vector<size_t>> by_code;
 		for (size_t i = 0; i < m_binaries.size(); i++) {
-			by_code[m_binaries[i].code_hash].push_back(i);
+			if (m_results[i].status != Status::Same) by_code[m_binaries[i].code_hash].push_back(i);
 		}
 		struct Tally {
-			uint32_t versions = 0, missing = 0, not_ready = 0, same = 0;
-			std::set<uint64_t>              programs;
-			std::map<std::string, uint32_t> single;
+			uint32_t versions = 0, missing = 0, not_ready = 0, same = 0, held = 0, held_same = 0;
 			std::map<std::string, uint32_t> combined;
 			std::map<std::string, uint32_t> reasons;
 		};
 		std::map<ShaderType, Tally> tallies;
-		g_used([&](ShaderType stage, uint64_t hash, uint32_t user_data_count,
-		           std::span<const uint32_t> static_state, const ShaderModule& module) {
-			auto& tally = tallies[stage];
+		for (const auto& used: m_versions | std::views::values) {
+			auto& tally = tallies[used.stage];
 			tally.versions++;
-			tally.programs.insert(hash);
-			const auto found = by_code.find(hash);
+			tally.held += HeldOut(used.hash) ? 1u : 0u;
+			const auto found = by_code.find(used.hash);
 			if (found == by_code.end()) {
 				tally.missing++;
-				return;
+				continue;
 			}
 			std::optional<std::set<std::string>> best;
 			Status                               status = Status::NotRun;
 			for (const auto index: found->second) {
 				const auto& result = m_results[index];
-				if (result.status != Status::Ready || result.stage != stage) {
-					status = result.status;
-					continue;
+				if (result.status != Status::Ready) status = result.status;
+				for (const auto& variant: result.variants) {
+					auto differences = Differences(result, variant, used);
+					if (!best || differences.size() < best->size()) best = std::move(differences);
 				}
-				auto differences = Differences(result, user_data_count, static_state, module);
-				if (!best || differences.size() < best->size()) best = std::move(differences);
 			}
 			if (!best) {
 				tally.not_ready++;
 				tally.reasons[StatusNames[static_cast<size_t>(status)]]++;
-				return;
-			}
-			if (best->empty()) {
+			} else if (best->empty()) {
 				tally.same++;
-				return;
+				tally.held_same += HeldOut(used.hash) ? 1u : 0u;
+			} else {
+				std::string all;
+				for (const auto& name: *best) all += (all.empty() ? "" : ", ") + name;
+				tally.combined[all]++;
 			}
-			std::string all;
-			for (const auto& name: *best) {
-				tally.single[name]++;
-				all += (all.empty() ? "" : ", ") + name;
-			}
-			tally.combined[all]++;
-		});
-		Say("\nGuesses against the versions the game has used so far\n");
-		const auto list = [&](const std::map<std::string, uint32_t>& counts, size_t most) {
-			std::vector<std::pair<std::string, uint32_t>> sorted(counts.begin(), counts.end());
-			std::ranges::sort(sorted, [](const auto& a, const auto& b) { return a.second > b.second; });
-			for (size_t i = 0; i < std::min(sorted.size(), most); i++) {
-				Say(fmt::format("    {:5} {}\n", sorted[i].second, sorted[i].first));
+		}
+		if (!m_versions.empty()) {
+			Say("\nPrepared shaders against the versions the game has used so far\n");
+		}
+		const auto list = [&](const std::map<std::string, uint32_t>& counts) {
+			for (const auto& name: Top(counts, 20)) {
+				Say(fmt::format("    {:5} {}\n", counts.at(name), name));
 			}
 		};
 		for (const auto& [stage, tally]: tallies) {
-			Say(fmt::format("{}: {} programs, {} versions: {} guessed right, {} guessed wrong, {} not "
-			                "prepared, {} not in the files\n",
-			                ShaderRecompiler::StageName(stage), tally.programs.size(), tally.versions,
-			                tally.same,
+			Say(fmt::format("{}: {} versions: {} right, {} wrong, {} not prepared, {} not in the files",
+			                ShaderRecompiler::StageName(stage), tally.versions, tally.same,
 			                tally.versions - tally.same - tally.not_ready - tally.missing,
 			                tally.not_ready, tally.missing));
-			if (!tally.reasons.empty()) {
-				Say("  not prepared because\n");
-				list(tally.reasons, 12);
+			if (tally.held != 0) {
+				Say(fmt::format("; not learned from: {} right of {}", tally.held_same, tally.held));
 			}
-			if (!tally.single.empty()) {
-				Say("  wrong in\n");
-				list(tally.single, 60);
-				Say("  wrong together\n");
-				list(tally.combined, 25);
-			}
-		}
-	}
-
-	// Whole pipelines against the same shaders built apart and joined.
-	void TestHalves() {
-		if (!g_graphics->pipeline_library_enabled || m_vertex_halves.empty()) return;
-		std::vector<uint32_t> whole, vertex, pixel, rest, join;
-		uint32_t              failed = 0;
-		uint32_t              alone  = 0;
-		for (size_t i = 0; i < m_pixel_halves.size() && whole.size() < MaxHalves; i++) {
-			const auto& ps   = m_pixel_halves[i];
-			const auto  need = ps.inputs >= 32u ? UINT32_MAX : (1u << ps.inputs) - 1u;
-			const Half* vs   = nullptr;
-			for (size_t j = 0; j < m_vertex_halves.size() && vs == nullptr; j++) {
-				const auto& candidate = m_vertex_halves[(i + j) % m_vertex_halves.size()];
-				if ((candidate.info.param_export_mask & need) == need) vs = &candidate;
-			}
-			if (vs == nullptr) {
-				alone++;
-				continue;
-			}
-			std::string message;
-			if (!Recoverable([&] { TestPair(*vs, ps, whole, vertex, pixel, rest, join); }, message)) {
-				failed++;
-				CountFailure(message, ps.hash);
-				Say("Halves: " + GroupName(message) + "\n");
-			}
-		}
-		Say(fmt::format("\nVertex and pixel shaders built apart and joined ({} pairs, {} failed, {} "
-		                "without a partner)\n",
-		                whole.size(), failed, alone));
-		Say("  whole pipeline: " + Times(whole) + "\n");
-		Say("  vertex half:    " + Times(vertex) + "\n");
-		Say("  pixel half:     " + Times(pixel) + "\n");
-		Say("  other two:      " + Times(rest) + "\n");
-		Say("  joining:        " + Times(join) + "\n");
-	}
-
-	static void TestPair(const Half& vs, const Half& ps, std::vector<uint32_t>& whole,
-	                     std::vector<uint32_t>& vertex, std::vector<uint32_t>& pixel,
-	                     std::vector<uint32_t>& rest, std::vector<uint32_t>& join) {
-		const auto device = g_graphics->device;
-		const auto load   = [&](const Half& half) {
-            ShaderModule module;
-            module.info   = half.info;
-            module.module = CompileSPV(WithNonce(half.spirv), device);
-            return module;
-		};
-		GraphicsPipelineKey key {};
-		key.static_params.topology  = vk::PrimitiveTopology::eTriangleList;
-		key.rendering.depth_format  = vk::Format::eD32Sfloat;
-		key.rendering.color_count   = static_cast<uint32_t>(std::bit_width(ps.target_mask));
-		for (uint32_t i = 0; i < key.rendering.color_count; i++) {
-			if ((ps.target_mask >> i & 1u) == 0) continue;
-			key.rendering.color_formats[i]  = vk::Format::eR16G16B16A16Sfloat;
-			key.static_params.color_mask[i] = 0xfu;
-		}
-		// The driver gets one attribute per buffer, in the format the guess used.
-		key.vertex_input = VertexInput(vs.attributes);
-
-		const auto              whole_vs = load(vs);
-		const auto              whole_ps = load(ps);
-		PipelineCache::Pipeline pipeline;
-		auto                    start = Clock::now();
-		CreatePipelineInternal(*g_graphics, pipeline, key, {&whole_vs, nullptr, nullptr, &whole_ps},
-		                       nullptr);
-		const auto whole_us = MicrosSince(start);
-
-		const auto   half_vs = load(vs);
-		const auto   half_ps = load(ps);
-		const auto   layout  = pipeline.pipeline_layout;
-		vk::Pipeline parts[4];
-		start    = Clock::now();
-		parts[0] = CreatePart(Part::Vertex, layout, half_vs.module, 0, 0, nullptr);
-		const auto vertex_us = MicrosSince(start);
-		start    = Clock::now();
-		parts[1] = CreatePart(Part::Pixel, layout, half_ps.module, 0, ps.target_mask, nullptr);
-		const auto pixel_us = MicrosSince(start);
-		start    = Clock::now();
-		parts[2] = CreatePart(Part::VertexInput, nullptr, nullptr, vs.attributes, 0, nullptr);
-		parts[3] = CreatePart(Part::Output, nullptr, nullptr, 0, ps.target_mask, nullptr);
-		const auto rest_us = MicrosSince(start);
-
-		start = Clock::now();
-		vk::PipelineLibraryCreateInfoKHR libraries {};
-		libraries.libraryCount = 4;
-		libraries.pLibraries   = parts;
-		vk::GraphicsPipelineCreateInfo info {};
-		info.pNext  = &libraries;
-		info.layout = layout;
-		vk::Pipeline joined = nullptr;
-		RequireVulkanSuccess(device.createGraphicsPipelines(nullptr, 1, &info, nullptr, &joined),
-		                     "join pipeline libraries");
-		const auto join_us = MicrosSince(start);
-		whole.push_back(std::max(1u, whole_us));
-		vertex.push_back(std::max(1u, vertex_us));
-		pixel.push_back(std::max(1u, pixel_us));
-		rest.push_back(std::max(1u, rest_us));
-		join.push_back(std::max(1u, join_us));
-
-		device.destroyPipeline(joined, nullptr);
-		for (const auto part: parts) device.destroyPipeline(part, nullptr);
-		device.destroyPipeline(pipeline.pipeline, nullptr);
-		Destroy({pipeline.descriptor_set_layout, pipeline.pipeline_layout});
-		for (const auto* module: {&whole_vs, &whole_ps, &half_vs, &half_ps}) {
-			device.destroyShaderModule(module->module, nullptr);
+			Say("\n");
+			if (!tally.reasons.empty()) Say("  not prepared because\n");
+			list(tally.reasons);
+			if (!tally.combined.empty()) Say("  wrong in\n");
+			list(tally.combined);
 		}
 	}
 
 	void Write() {
 		std::ofstream(m_report) << m_text;
-		auto path = m_report;
+		auto          path = m_report;
 		std::ofstream table(path.replace_extension(".csv"));
-		table << "code,settings,type,status,code_bytes,translate_us,plan_us,compile_us,driver_us,"
-		         "cached_us,spirv_bytes,packed_bytes,buffers,images,samplers\n";
+		table << "code,settings,type,status,code_bytes,versions,first_us,translate_us,driver_us,"
+		         "spirv_bytes\n";
 		for (size_t i = 0; i < m_binaries.size(); i++) {
 			const auto& b = m_binaries[i];
 			const auto& r = m_results[i];
-			table << fmt::format("{:016x},{:016x},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
-			                     b.code_hash, b.settings_hash, static_cast<uint32_t>(b.Type()),
-			                     static_cast<uint32_t>(r.status), b.code.size() * 4u, r.translate_us,
-			                     r.plan_us, r.compile_us, r.driver_us, r.cached_us, r.spirv_bytes,
-			                     r.packed_bytes, r.specialization.buffers.size(),
-			                     r.specialization.images.size(), r.specialization.samplers.size());
+			if (r.status == Status::Same || r.status == Status::NotRun) continue;
+			table << fmt::format("{:016x},{:016x},{},{},{},{},{},{},{},{}\n", b.code_hash,
+			                     b.settings_hash, static_cast<uint32_t>(b.Type()),
+			                     static_cast<uint32_t>(r.status), b.code.size() * 4u,
+			                     r.variants.size(), r.translate_us, r.compile_us, r.driver_us,
+			                     r.spirv_bytes);
 		}
 	}
 };
+
+std::filesystem::path MarkerPath(const std::string& title_id) {
+	return Folder / (title_id + ".prepared.key");
+}
+
+// What the prepared file depends on.
+std::string Marker() {
+	const auto& properties = g_graphics->GetPhysicalDeviceProperties();
+	uint64_t    device     = XXH3_64bits(properties.pipelineCacheUUID.data(), VK_UUID_SIZE);
+	return fmt::format("{:016x} {:016x} {:08x} {}", g_source.build_key, device,
+	                   properties.driverVersion, GuessVersion);
+}
 
 } // namespace
 
 bool Enabled() { return EnvNumber("KYTY_PREPARE_SHADERS") != 0; }
 
-void SetSource(GraphicContext& graphics, std::function<void(const UsedVisitor&)> used) {
+bool Needed() { return g_needed; }
+
+void SetSource(GraphicContext& graphics, const std::string& title_id, Source source) {
 	g_graphics = &graphics;
-	g_used     = std::move(used);
+	g_source   = std::move(source);
+	std::string   marker;
+	std::ifstream file(MarkerPath(title_id));
+	std::getline(file, marker);
+	g_needed = Enabled() && !title_id.empty() &&
+	           (EnvNumber("KYTY_PREPARE_SHADERS") > 1 || marker != Marker() ||
+	            !Common::File::IsFileExisting(PreparedCachePath(title_id)));
 }
 
-void Run(const std::filesystem::path& game, const std::string& title_id) {
+bool Run(const std::filesystem::path& game, const std::string& title_id) {
 	EXIT_IF(g_graphics == nullptr);
 	Log::WriteToConsoleAndLog("Looking for the game's shaders\n");
-	const std::filesystem::path folder = "_PipelineCache";
-	std::error_code             ignored;
-	std::filesystem::create_directories(folder, ignored);
+	SetShaderProgress(0, 0);
+	std::error_code ignored;
+	std::filesystem::create_directories(Folder, ignored);
 	ShaderFiles::Stats stats;
 	const auto         start    = Clock::now();
 	auto               binaries = ShaderFiles::Scan(game, stats);
-	Preparer(std::move(binaries), folder / (title_id + ".prepare.txt"))
-	    .Run(stats, SecondsSince(start));
+	const bool         found    = !binaries.empty();
+	// Never destroyed when a worker was left behind.
+	auto       preparer = std::make_unique<Preparer>(std::move(binaries), title_id);
+	const bool clean    = preparer->Run(stats, SecondsSince(start));
+	const bool whole    = EnvNumber("KYTY_PREPARE_SHADERS") == 1;
+	if (whole && found) std::ofstream(MarkerPath(title_id)) << Marker() << '\n';
+	HideShaderProgress();
+	if (!clean) {
+		(void)preparer.release();
+		Log::WriteToConsoleAndLog("The shaders are ready. Start the game again.\n");
+		return false;
+	}
+	preparer.reset();
+	g_needed = false;
+	if (whole && g_source.finished) g_source.finished();
+	return whole;
 }
 
 } // namespace Libs::Graphics::ShaderPrepare
