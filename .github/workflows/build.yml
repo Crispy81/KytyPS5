@@ -151,6 +151,14 @@ jobs:
           path: _Build/windows/install/**
           if-no-files-found: error
 
+      # The linker map turns sampled addresses into function names.
+      - name: Upload linker map
+        uses: actions/upload-artifact@v4
+        with:
+          name: KytyPS5-Linker-Map
+          path: _Build/windows/**/kyty_emulator_*.map
+          if-no-files-found: warn
+
       - name: Publish test build
         if: github.repository == 'Crispy81/KytyPS5' && github.head_ref == 'fix/requiem-tiles'
         shell: pwsh
