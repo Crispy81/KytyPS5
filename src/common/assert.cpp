@@ -3,6 +3,7 @@
 #include "common/subsystems.h"
 #include "kytyGitVersion.h"
 
+#include <atomic>
 #include <csetjmp>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,8 @@ struct Recovery {
 };
 thread_local Recovery* t_recovery = nullptr;
 
+std::atomic<void (*)(std::string_view)> g_exit_reporter {nullptr};
+
 } // namespace
 
 [[noreturn]] static void DbgReport(const char* title, std::string_view text, const char* file,
@@ -26,6 +29,9 @@ thread_local Recovery* t_recovery = nullptr;
 		t_recovery         = nullptr;
 		*recovery->message = fmt::format("{} in {}:{}", text, file, line);
 		std::longjmp(recovery->buffer, 1);
+	}
+	if (const auto reporter = g_exit_reporter.load(); reporter != nullptr) {
+		reporter(text);
 	}
 	Log::WriteToConsoleAndLog(fmt::format("--- Build ---\n{}\n{}\n{} in {}:{}\n", KYTY_BUILD_LABEL,
 	                                      title, text, file, line));
@@ -45,6 +51,10 @@ void DbgNotImplementedHandler(const char* expr, const char* file, int line) {
 
 void DbgExitHandler(const char* file, int line, std::string_view text) {
 	DbgReport("--- Error ---", text, file, line);
+}
+
+void SetExitReporter(void (*reporter)(std::string_view text)) {
+	g_exit_reporter = reporter;
 }
 
 bool RunRecoverable(void (*function)(void*), void* context, std::string& message) {

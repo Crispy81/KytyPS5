@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cinttypes>
 #include <map>
 #include <mutex>
 #include <string_view>
@@ -78,7 +79,9 @@ MasterSemaphore::~MasterSemaphore() {
 void MasterSemaphore::Refresh() {
 	uint64_t   counter = 0;
 	const auto result  = m_graphics.device.getSemaphoreCounterValue(m_semaphore, &counter);
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	if (result != vk::Result::eSuccess) {
+		EXIT("vkGetSemaphoreCounterValue failed: %s\n", vk::to_string(result).c_str());
+	}
 
 	// Device loss can return UINT64_MAX even with eSuccess. It cannot be a completed
 	// tick: do not retire all outstanding resources or destroy diagnostic evidence.
@@ -110,7 +113,9 @@ void MasterSemaphore::Wait(uint64_t tick, std::source_location where) {
 	                                         Common::DebugCounters::Counter::GpuWaitNs);
 	const auto start  = std::chrono::steady_clock::now();
 	const auto result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	if (result != vk::Result::eSuccess) {
+		EXIT("vkWaitSemaphores failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
+	}
 	if (Common::HostProfile::Enabled()) {
 		g_wait_profile.Add(where, static_cast<uint64_t>(
 		                              std::chrono::duration_cast<std::chrono::nanoseconds>(

@@ -31,6 +31,8 @@
 #include <chrono>
 #include <map>
 #include <atomic>
+#include <string_view>
+#include <unordered_set>
 #include <cstdlib>
 #include <algorithm>
 #include <optional>
@@ -38,6 +40,16 @@
 namespace Libs::Graphics {
 
 static thread_local CommandScheduler* g_deferred_callback_scheduler = nullptr;
+
+namespace {
+std::mutex                     g_schedulers_mutex;
+std::vector<CommandScheduler*> g_schedulers;       // For ReportDeviceLost.
+std::unordered_set<uint64_t>   g_stored_pipelines; // By handle, filled at startup.
+
+uint64_t PipelineHandle(vk::Pipeline pipeline) {
+	return reinterpret_cast<uint64_t>(static_cast<VkPipeline>(pipeline));
+}
+} // namespace
 
 CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemaphore& master)
     : m_graphics(graphics), m_master(master) {
@@ -106,10 +118,16 @@ bool CommandScheduler::InDeferredOperation() noexcept {
 CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics)
     : m_master(graphics), m_context(context), m_graphics(graphics),
       m_command_pool(graphics, m_master), m_command(*this),
-      m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {}
+      m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {
+	std::scoped_lock lock(g_schedulers_mutex);
+	g_schedulers.push_back(this);
+	Common::SetExitReporter(&CommandScheduler::ReportDeviceLost);
+}
 
 CommandScheduler::~CommandScheduler() {
 	Shutdown();
+	std::scoped_lock lock(g_schedulers_mutex);
+	std::erase(g_schedulers, this);
 }
 
 void CommandScheduler::Shutdown() {
@@ -828,11 +846,16 @@ static bool GpuMarkersRequested() {
 	return requested;
 }
 
+void NoteStoredPipeline(vk::Pipeline pipeline) {
+	if (GpuMarkersRequested()) g_stored_pipelines.insert(PipelineHandle(pipeline));
+}
+
 void CommandScheduler::NoteGpuPipeline(vk::Pipeline pipeline, bool joined, bool pushed) {
 	if (!GpuMarkersRequested()) return;
-	const auto handle    = reinterpret_cast<uint64_t>(static_cast<VkPipeline>(pipeline));
-	const auto first_use = m_gpu_trace_first_use.try_emplace(handle, m_gpu_trace_count).first->second;
-	m_gpu_trace_pipeline = {handle, first_use, joined, pushed};
+	const auto handle    = PipelineHandle(pipeline);
+	const auto first_use =
+	    m_gpu_trace_first_use.try_emplace(handle, m_gpu_trace_count.load()).first->second;
+	m_gpu_trace_pipeline = {handle, first_use, joined, pushed, g_stored_pipelines.contains(handle)};
 }
 
 void CommandScheduler::MarkGpuWork(const char* kind, uint64_t shader, uint64_t secondary,
@@ -943,8 +966,9 @@ static void LogDeviceFault(const GraphicContext& graphics) {
 }
 
 void CommandScheduler::DumpGpuWork(uint64_t failed_tick, uint64_t completed_tick) const {
-	const uint64_t count = std::min<uint64_t>(m_gpu_trace_count, GpuTraceCapacity);
-	const uint64_t begin = m_gpu_trace_count - count;
+	const uint64_t recorded = m_gpu_trace_count;
+	const uint64_t count    = std::min<uint64_t>(recorded, GpuTraceCapacity);
+	const uint64_t begin    = recorded - count;
 	// Markers hold the low 32 bits of a record count.
 	uint32_t reached = 0, finished = 0;
 	if (m_gpu_markers != nullptr) {
@@ -952,18 +976,18 @@ void CommandScheduler::DumpGpuWork(uint64_t failed_tick, uint64_t completed_tick
 		std::memcpy(&reached, m_gpu_markers->Mapped().data(), 4u);
 		std::memcpy(&finished, m_gpu_markers->Mapped().data() + 4u, 4u);
 		Log::WriteToConsoleAndLog(fmt::sprintf(
-		    "GPU MARKERS: recorded=%" PRIu64 " reached=%u finished=%u\n", m_gpu_trace_count, reached,
+		    "GPU MARKERS: recorded=%" PRIu64 " reached=%u finished=%u\n", recorded, reached,
 		    finished));
 	}
 	uint64_t pending = begin;
-	while (pending < m_gpu_trace_count &&
+	while (pending < recorded &&
 	       m_gpu_trace[pending % GpuTraceCapacity].tick <= completed_tick) {
 		++pending;
 	}
 	Log::WriteToConsoleAndLog(fmt::sprintf(
 	    "GPU TRACE: failed_tick=%" PRIu64 " last_known_completed=%" PRIu64
 	    " retained=%" PRIu64 " pending_records=%" PRIu64 "\n",
-	    failed_tick, completed_tick, count, m_gpu_trace_count - pending));
+	    failed_tick, completed_tick, count, recorded - pending));
 	const auto emit = [&](uint64_t i) {
 		const auto& e = m_gpu_trace[i % GpuTraceCapacity];
 		std::string groups;
@@ -995,6 +1019,7 @@ void CommandScheduler::DumpGpuWork(uint64_t failed_tick, uint64_t completed_tick
 			groups += p.first_use == i
 			              ? std::string(" NEW")
 			              : fmt::sprintf(" first-used=%" PRIu64 "-jobs-ago", i - p.first_use);
+			if (p.stored) groups += " from-store";
 		}
 		Log::WriteToConsoleAndLog(fmt::sprintf(
 		    "GPU TRACE: tick=%" PRIu64 " %s shader=0x%016" PRIx64
@@ -1005,14 +1030,29 @@ void CommandScheduler::DumpGpuWork(uint64_t failed_tick, uint64_t completed_tick
 	// Include context immediately before the last observed completion, then the first
 	// outstanding commands and the newest commands. Never flood the crash log.
 	const uint64_t first = pending - std::min<uint64_t>(pending - begin, 16);
-	const uint64_t end = std::min<uint64_t>(m_gpu_trace_count, pending + 256);
+	const uint64_t end = std::min<uint64_t>(recorded, pending + 256);
 	for (uint64_t i = first; i < end; ++i) emit(i);
-	const uint64_t tail = m_gpu_trace_count - std::min<uint64_t>(count, 256);
+	const uint64_t tail = recorded - std::min<uint64_t>(count, 256);
 	if (tail > end) {
 		Log::WriteToConsoleAndLog("GPU TRACE: intervening records omitted\n");
 	}
-	for (uint64_t i = std::max(tail, end); i < m_gpu_trace_count; ++i) emit(i);
+	for (uint64_t i = std::max(tail, end); i < recorded; ++i) emit(i);
 	Log::WriteToConsoleAndLog("GPU TRACE: end (recorded commands, not proof of execution)\n");
+}
+
+void CommandScheduler::ReportDeviceLost(std::string_view error) {
+	// Another thread's fatal error must not end the process while the dump is being written.
+	static std::recursive_timed_mutex            mutex;
+	static bool                                  reported = false;
+	std::unique_lock<std::recursive_timed_mutex> lock(mutex, std::chrono::seconds {10});
+	if (!lock || reported || error.find("DeviceLost") == std::string_view::npos) return;
+	reported = true;
+	Log::WriteToConsoleAndLog(fmt::format("GPU LOST: first noticed by: {}\n", error));
+	std::scoped_lock schedulers(g_schedulers_mutex);
+	for (const auto* scheduler: g_schedulers) {
+		scheduler->DumpGpuWork(scheduler->CurrentTick() - 1, scheduler->m_master.KnownGpuTick());
+	}
+	if (!g_schedulers.empty()) LogDeviceFault(g_schedulers.front()->m_graphics);
 }
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
@@ -1071,10 +1111,6 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	GpuTimeCollect();
 
 	if (result != vk::Result::eSuccess) {
-		if (result == vk::Result::eErrorDeviceLost) {
-			DumpGpuWork(tick, m_master.KnownGpuTick());
-			LogDeviceFault(m_graphics);
-		}
 		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
 	}
 

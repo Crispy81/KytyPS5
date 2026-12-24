@@ -10,6 +10,7 @@
 #include <array>
 #include <source_location>
 #include <memory>
+#include <atomic>
 #include <string_view>
 #include <tuple>
 #include <map>
@@ -32,6 +33,10 @@ void FrameDiffBoundary();
 // being recorded.
 [[nodiscard]] bool     FrameDiffActive();
 [[nodiscard]] uint64_t FrameDiffFrame();
+
+// Names a pipeline rebuilt from the shader store at startup in the device-loss dump
+// (KYTY_GPU_MARKERS=1). Called before the GPU thread draws.
+void NoteStoredPipeline(vk::Pipeline pipeline);
 
 // GPU thread: the submission being processed came from a guest compute queue (KYTY_GPU_PROFILE).
 inline bool g_guest_compute_queue = false;
@@ -132,6 +137,7 @@ private:
 		uint64_t first_use = 0; // The first record that used it.
 		bool     joined    = false;
 		bool     pushed    = false;
+		bool     stored    = false; // Rebuilt from the shader store at startup.
 	};
 	struct GpuTraceEntry {
 		uint64_t tick, shader, secondary, a, b, c;
@@ -140,6 +146,9 @@ private:
 	};
 	static constexpr size_t GpuTraceCapacity = 32768;
 	void DumpGpuWork(uint64_t failed_tick, uint64_t completed_tick) const;
+	// Any thread can be the first to notice a lost device: the fatal error it raises comes here
+	// (Common::SetExitReporter), and the first one writes the dump of every scheduler.
+	static void ReportDeviceLost(std::string_view error);
 
 	void BeginNext();
 	void PriorityOperationsThread(std::stop_token stop);
@@ -159,7 +168,7 @@ private:
 	std::mutex                   m_operation_mutex;
 	std::condition_variable      m_operation_available;
 	std::vector<GpuTraceEntry>    m_gpu_trace = std::vector<GpuTraceEntry>(GpuTraceCapacity);
-	uint64_t                     m_gpu_trace_count = 0;
+	std::atomic<uint64_t>        m_gpu_trace_count {0}; // The dump can come from another thread.
 	GpuTracePipeline             m_gpu_trace_pipeline; // For the next record.
 	std::unordered_map<uint64_t, uint64_t> m_gpu_trace_first_use; // By pipeline handle.
 	std::unique_ptr<Buffer>      m_indirect_args_ring;

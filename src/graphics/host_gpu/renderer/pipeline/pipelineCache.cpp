@@ -1407,6 +1407,12 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 	}
 	ShaderRecompiler::IR::SetSpecializationFailureSink(LogSpecializationFailure);
 	WarmUp(shader_store);
+	for (const auto& pipeline: m_graphics_pipelines | std::views::values) {
+		NoteStoredPipeline(pipeline.pipeline);
+	}
+	for (const auto& pipeline: m_compute_pipelines | std::views::values) {
+		NoteStoredPipeline(pipeline.pipeline);
+	}
 }
 
 void PipelineCache::UsePrepared() {
