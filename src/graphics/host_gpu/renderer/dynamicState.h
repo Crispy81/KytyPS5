@@ -94,11 +94,26 @@ struct DynamicState {
 	float                line_width {};
 	vk::ImageAspectFlags feedback_loop_aspects {};
 
+	/// The guest graphics pipeline bound in the current command buffer, or null when unknown.
+	vk::Pipeline bound_pipeline = nullptr;
+
 	/// Commits the dynamic state to the provided command buffer.
 	void Commit(const GraphicContext& graphics, vk::CommandBuffer cmdbuf);
 
 	/// Invalidates all dynamic state to be flushed into the next command buffer.
-	void Invalidate() { std::memset(&dirty_state, 0xFF, sizeof(dirty_state)); }
+	void Invalidate() {
+		std::memset(&dirty_state, 0xFF, sizeof(dirty_state));
+		bound_pipeline = nullptr;
+	}
+
+	/// Whether the pipeline still has to be bound; it counts as bound from here on.
+	[[nodiscard]] bool TakePipelineBind(const vk::Pipeline pipeline) {
+		if (bound_pipeline == pipeline) {
+			return false;
+		}
+		bound_pipeline = pipeline;
+		return true;
+	}
 
 	void SetViewports(std::span<const vk::Viewport> viewports_) {
 		EXIT_IF(viewports_.size() > viewports.size());

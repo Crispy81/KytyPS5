@@ -77,6 +77,7 @@ public:
 		m_maybe_cpu_dirty = false;
 		m_cpu_dirty_begin = 0;
 		m_cpu_dirty_end   = UINT64_MAX;
+		NoteChange();
 		HeapChanged();
 	}
 	// A CPU write to [address, address + size): uploads may skip layers it does not reach.
@@ -106,6 +107,7 @@ public:
 		if (!IsCpuDirty()) {
 			m_maybe_cpu_hash  = HashGuestEdges();
 			m_maybe_cpu_dirty = true;
+			NoteChange();
 			HeapChanged();
 		}
 	}
@@ -123,11 +125,15 @@ public:
 
 	[[nodiscard]] bool IsGpuModified() const noexcept { return m_gpu_modified; }
 	void               MarkGpuModified() noexcept { m_gpu_modified = true; }
-	void               ClearGpuModified() noexcept { m_gpu_modified = false; }
+	void               ClearGpuModified() noexcept {
+		m_gpu_modified = false;
+		NoteChange();
+	}
 
 	[[nodiscard]] bool IsBufferModified() const noexcept { return m_buffer_modified; }
 	void               MarkBufferModified() noexcept {
 		m_buffer_modified = true;
+		NoteChange();
 		HeapChanged();
 	}
 	void               ClearBufferModified() noexcept { m_buffer_modified = false; }
@@ -147,6 +153,10 @@ public:
 		return info.IsDepth() ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
 		                      : vk::ImageLayout::eShaderReadOnlyOptimal;
 	}
+	// KYTY_DRAW_REUSE: the next acquisition must check the image again. Any thread, under
+	// TextureCache::m_lock; the GPU thread compares the count without it.
+	void NoteChange() noexcept { changes.fetch_add(1, std::memory_order_release); }
+
 	struct HeapChange {
 		GuestRange data;
 		uint64_t   serial = 0;
@@ -207,6 +217,28 @@ public:
 	uint64_t         raw_sync_serial  = 0;
 	// The garbage-collector frame of the last GPU write binding.
 	uint64_t         tick_gpu_written = 0;
+	// KYTY_DRAW_REUSE: what an acquisition left behind, valid while `changes` holds. GPU thread.
+	struct Acquired {
+		uint64_t tick    = ~uint64_t {0}; // The garbage-collector frame.
+		uint32_t changes = 0;
+	};
+	struct AcquiredTarget: Acquired {
+		uint64_t             dirty_generation = 0; // Buffer writes recorded by then.
+		uint64_t             meta_changes     = 0;
+		uint32_t             image_layer      = 0;
+		vk::Format           format           = vk::Format::eUndefined;
+		GuestRange           data;
+		GuestRange           stencil;
+		ImageMetadataInfo    metadata;
+		ImageSubresources    resources;
+		ImageId              plane {};
+		uint64_t             plane_serial  = 0;
+		uint32_t             plane_changes = 0;
+		bool                 plane_written = false;
+	};
+	std::atomic<uint32_t> changes {0};
+	Acquired              acquired;
+	AcquiredTarget        acquired_target;
 	// Resident image heap elements that select this image.
 	std::atomic<uint32_t> heap_refs {0};
 

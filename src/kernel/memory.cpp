@@ -8,6 +8,7 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
+#include "common/writeWatch.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -844,7 +845,10 @@ static uint64_t FindGuestFreeRange(uint64_t search_addr, uint64_t size, uint64_t
 
 bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
 	NotePageHistory("write-back", vaddr, size, data);
-	return g_guest_address_space->TryWriteBacking(vaddr, data, size);
+	Common::WriteWatch::Note(vaddr, size);
+	const bool written = g_guest_address_space->TryWriteBacking(vaddr, data, size);
+	Common::WriteWatch::Note(vaddr, size);
+	return written;
 }
 
 bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
@@ -852,11 +856,17 @@ bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 }
 
 bool TryCopyBacking(uint64_t dst, uint64_t src, uint64_t size) {
-	return g_guest_address_space->TryCopyBacking(dst, src, size);
+	Common::WriteWatch::Note(dst, size);
+	const bool copied = g_guest_address_space->TryCopyBacking(dst, src, size);
+	Common::WriteWatch::Note(dst, size);
+	return copied;
 }
 
 bool TryFillBacking(uint64_t vaddr, uint32_t value, uint64_t size) {
-	return g_guest_address_space->TryFillBacking(vaddr, value, size);
+	Common::WriteWatch::Note(vaddr, size);
+	const bool filled = g_guest_address_space->TryFillBacking(vaddr, value, size);
+	Common::WriteWatch::Note(vaddr, size);
+	return filled;
 }
 
 uint64_t EqualBackingBytes(uint64_t first, uint64_t second, uint64_t size) {

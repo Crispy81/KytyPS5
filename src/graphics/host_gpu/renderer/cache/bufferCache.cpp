@@ -672,6 +672,17 @@ bool CopySkipEnabled() {
 	return enabled;
 }
 
+// KYTY_COPY_IMAGE_RESTORE=1: a large copy that puts an image's guest bytes back over what the GPU
+// drew leaves guest memory alone when it still holds them, and the card restores the image from
+// texels it kept. Unreal Engine restores its shadow maps this way every frame.
+bool CopyImageRestoreEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_COPY_IMAGE_RESTORE");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+
 // GPU thread: its own reads of GPU-written memory (KYTY_DIRECT_READ).
 struct DirectReadStats {
 	uint64_t pages = 0, exact = 0, bytes = 0, ns = 0; // Made (or, at level 2, possible).
@@ -696,7 +707,8 @@ struct CopyBufferStats {
 	uint64_t sampled = 0, sampled_ns = 0, sampled_bytes = 0, same_bytes = 0;
 	// KYTY_COPY_SKIP.
 	uint64_t compared = 0, compared_bytes = 0, compare_ns = 0, unchanged = 0, parts = 0,
-	         part_bytes = 0, over_image = 0, not_backed = 0;
+	         part_bytes = 0, over_image = 0, not_backed = 0,
+	         unmapped = 0, images = 0, image_bytes = 0;
 };
 CopyBufferStats g_copy_buffer_stats;
 
@@ -3226,6 +3238,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 
 void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
                              bool src_gds) {
+	KYTY_HOST_SCOPE("copy.buffer");
 	ApplyCpuPatches();
 	const bool dst_memory = !dst_gds;
 	const bool src_memory = !src_gds;
@@ -3260,6 +3273,24 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 			NoteCommandWrite(dst_vaddr, size, nullptr);
 			return;
 		}
+		if (CopyImageRestoreEnabled() && size >= CopyTargetSize && !ZeroCopyEnabled()) {
+			auto& context = m_scheduler.Context();
+			if (context.IsMapped(dst_vaddr, size) && context.IsMapped(src_vaddr, size)) {
+				// Bytes still on their way to either side land first.
+				(void)context.WaitWriteBacks(src_vaddr, size);
+				WaitInflightPublished(src_vaddr, size);
+				(void)context.WaitWriteBacks(dst_vaddr, size);
+				WaitInflightPublished(dst_vaddr, size);
+				if (m_texture_cache.RestoreCopy(dst_vaddr, src_vaddr, size)) {
+					// A buffer over the image may hold what the GPU drew.
+					if (IsRegionRegistered(dst_vaddr, size)) {
+						InvalidateMemory(dst_vaddr, size);
+					}
+					NoteCommandWrite(dst_vaddr, size, nullptr);
+					return;
+				}
+			}
+		}
 		const auto start = std::chrono::steady_clock::now();
 		// A page protected again before the copy reaches it still faults.
 		bool alias = false;
@@ -3278,7 +3309,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		const auto opened = std::chrono::steady_clock::now();
 		CopyTarget* target = nullptr;
 		bool        sample = false;
-		if (size >= CopyTargetSize && ::Common::HostProfile::Enabled()) {
+		if (size >= CopyTargetSize && ::Common::HostProfile::Detailed()) {
 			target = &g_copy_targets[dst_vaddr];
 			target->repeats += target->src == src_vaddr && target->size == size ? 1u : 0u;
 			target->src  = src_vaddr;
@@ -3291,7 +3322,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 				target->sampled_bytes += size;
 				target->same_bytes += same;
 				target->buffer = IsRegionRegistered(dst_vaddr, size);
-				target->image  = static_cast<bool>(m_texture_cache.FindImageFromRange(dst_vaddr, size));
+				target->image  = m_texture_cache.IsRegionRegistered(dst_vaddr, size);
 				stats.sampled++;
 				stats.sampled_bytes += size;
 				stats.same_bytes += same;
@@ -3353,9 +3384,14 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 bool BufferCache::CopyChangedParts(uint64_t dst, uint64_t src, uint64_t size) {
 	auto& stats   = g_copy_buffer_stats;
 	auto& context = m_scheduler.Context();
-	// An image over the destination can hold newer contents than guest memory: bytes that are the
-	// same there still have to replace it.
-	if (!context.IsMapped(dst, size) || m_texture_cache.IsRegionRegistered(dst, size)) {
+	if (!context.IsMapped(dst, size)) {
+		stats.unmapped++;
+		return false;
+	}
+	// An image the GPU wrote can hold newer contents than guest memory: bytes that are the same
+	// there still have to replace it. Any other image already matches them.
+	bool any_image = false;
+	if (m_texture_cache.HasGpuImageInRegion(dst, size, &any_image)) {
 		stats.over_image++;
 		return false;
 	}
@@ -3374,6 +3410,8 @@ bool BufferCache::CopyChangedParts(uint64_t dst, uint64_t src, uint64_t size) {
 	}
 	stats.compared++;
 	stats.compared_bytes += size;
+	stats.images += any_image ? 1u : 0u;
+	stats.image_bytes += any_image ? size : 0u;
 	stats.unchanged += parts.empty() ? 1u : 0u;
 	uint64_t changed = 0;
 	for (const auto& [offset, bytes]: parts) {
@@ -3395,7 +3433,7 @@ bool BufferCache::CopyChangedParts(uint64_t dst, uint64_t src, uint64_t size) {
 	}
 	stats.parts += parts.size();
 	stats.part_bytes += changed;
-	if (!::Common::HostProfile::Enabled()) {
+	if (!::Common::HostProfile::Detailed()) {
 		return true;
 	}
 	auto& target = g_copy_targets[dst];
@@ -3407,6 +3445,7 @@ bool BufferCache::CopyChangedParts(uint64_t dst, uint64_t src, uint64_t size) {
 	target.sampled_bytes += size;
 	target.same_bytes += size - changed;
 	target.buffer = IsRegionRegistered(dst, size);
+	target.image  = any_image;
 	if (++g_copy_sample % CopySampleEvery == 0) {
 		const auto check = std::chrono::steady_clock::now();
 		stats.sampled++;
@@ -3831,6 +3870,9 @@ void BufferCache::NotePassedWait(uint64_t vaddr, uint32_t value) {
 }
 
 void BufferCache::ReportCopyBuffer(double seconds) {
+	if (CopyImageRestoreEnabled()) {
+		m_texture_cache.ReportRestores(seconds);
+	}
 	const auto s    = std::exchange(g_copy_buffer_stats, {});
 	const auto rate = [seconds](uint64_t value) { return static_cast<double>(value) / seconds; };
 	const auto mib  = [&](uint64_t value) { return rate(value) / 1048576.0; };
@@ -3851,11 +3893,11 @@ void BufferCache::ReportCopyBuffer(double seconds) {
 	     mib(s.sampled_bytes), rate(s.sampled_ns) / 1e6, percent(s.same_bytes, s.sampled_bytes),
 	     g_copy_different, rate(s.fills), mib(s.fill_bytes), rate(s.fill_ns) / 1e6, rate(s.fill_alias));
 	LOGF("CopySkip: skip %d, compared %.0f/s %.1f MiB/s taking %.1f ms/s, unchanged %.0f/s | written "
-	     "%.0f parts/s %.1f MiB/s (%.1f%% of the bytes) | left to the plain copy: image or unmapped "
-	     "%.0f/s, not backed %.0f/s\n",
+	     "%.0f parts/s %.1f MiB/s (%.1f%% of the bytes) | left to the plain copy: GPU image "
+	     "%.0f/s, unmapped %.0f/s, not backed %.0f/s | compared over images %.0f/s %.1f MiB/s\n",
 	     CopySkipEnabled() ? 1 : 0, rate(s.compared), mib(s.compared_bytes), rate(s.compare_ns) / 1e6,
 	     rate(s.unchanged), rate(s.parts), mib(s.part_bytes), percent(s.part_bytes, s.compared_bytes),
-	     rate(s.over_image), rate(s.not_backed));
+	     rate(s.over_image), rate(s.unmapped), rate(s.not_backed), rate(s.images), mib(s.image_bytes));
 	{
 		using ::Common::DebugCounters::Counter;
 		static uint64_t buffers = 0, textures = 0;
@@ -4254,7 +4296,7 @@ void BufferCache::CollectBda(const RangeSet& mapped) {
 		m_bda_fallback_logged = m_bda_fallback_pages;
 	}
 	KYTY_HOST_SCOPE("bda.sync");
-	const bool profiled = ::Common::HostProfile::Enabled();
+	const bool profiled = ::Common::HostProfile::Detailed();
 	g_bda_stats.syncs++;
 	bool cpu_due = false;
 	if (BdaEpochEnabled()) {
@@ -4789,7 +4831,7 @@ int BufferCache::SharedAccessLevel() {
 }
 
 bool BufferCache::SharedAccessWatched() {
-	return SharedAccessLevel() != 0 || (::Common::HostProfile::Enabled() && !ZeroCopyRequested());
+	return SharedAccessLevel() != 0 || (::Common::HostProfile::Detailed() && !ZeroCopyRequested());
 }
 
 BufferCache::SharedWait::~SharedWait() {

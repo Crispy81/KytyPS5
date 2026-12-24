@@ -203,11 +203,11 @@ struct PageManager::Impl {
 		    mode == Common::VirtualMemory::Mode::ReadWrite ? open_slot : close_slot);
 		struct Note {
 			uint64_t                              bytes;
-			std::chrono::steady_clock::time_point start = ::Common::HostProfile::Enabled()
+			std::chrono::steady_clock::time_point start = ::Common::HostProfile::Detailed()
 			                                                  ? std::chrono::steady_clock::now()
 			                                                  : std::chrono::steady_clock::time_point {};
 			~Note() {
-				if (::Common::HostProfile::Enabled()) {
+				if (::Common::HostProfile::Detailed()) {
 					t_protect_calls.ns += static_cast<uint64_t>(
 					    std::chrono::duration_cast<std::chrono::nanoseconds>(
 					        std::chrono::steady_clock::now() - start)

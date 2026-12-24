@@ -18,6 +18,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/drawReuse.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
@@ -556,6 +557,9 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
 }
 
 TextureCache::~TextureCache() {
+	for (auto& [address, kept]: m_kept_texels) {
+		ReleaseKeptSource(kept);
+	}
 	m_slot_images.ForEach([&](ImageId id, const Image& image) {
 		if (image.registered) {
 			UnregisterImage(id);
@@ -1019,6 +1023,7 @@ void TextureCache::UntrackImage(ImageId id) {
 	const auto size      = image.track_addr_end - image.track_addr;
 	image.track_addr     = 0;
 	image.track_addr_end = 0;
+	image.NoteChange();
 	if (size != 0) {
 		m_page_manager.UpdatePageWatchers<false>(address, size);
 	}
@@ -1033,6 +1038,7 @@ void TextureCache::UntrackImageHead(ImageId id) {
 	const auto address = Common::AlignDown(begin + TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE);
 	const auto size    = address - begin;
 	image.track_addr   = address;
+	image.NoteChange();
 	image.HeapChanged();
 	if (image.track_addr == image.track_addr_end) {
 		MarkAsMaybeDirty(id, image);
@@ -1051,6 +1057,7 @@ void TextureCache::UntrackImageTail(ImageId id) {
 	const auto address   = Common::AlignDown(end, TRACKER_PAGE_SIZE);
 	const auto size      = end - address;
 	image.track_addr_end = address;
+	image.NoteChange();
 	image.HeapChanged();
 	if (image.track_addr == image.track_addr_end) {
 		MarkAsMaybeDirty(id, image);
@@ -1060,7 +1067,7 @@ void TextureCache::UntrackImageTail(ImageId id) {
 	}
 }
 
-void TextureCache::TrackImageDownload(ImageId id, Image& image) {
+bool TextureCache::TrackImageDownload(ImageId id, Image& image) {
 	// Small tiled targets are written back too: games read GPU results such as reductions and
 	// simulation state from them on the CPU (PPSA04263 keeps the origin of its ocean wave grid
 	// in a 1x1 R32G32 target, and its water physics read it to sample the wave heights).
@@ -1070,7 +1077,9 @@ void TextureCache::TrackImageDownload(ImageId id, Image& image) {
 	if (info.IsTiled() ? m_readback_tiled_images && texels <= TiledReadbackMaxTexels()
 	                   : m_readback_linear_images) {
 		m_download_images.insert(id);
+		return true;
 	}
+	return false;
 }
 
 void TextureCache::ValidateImageDesc(const ImageDesc& desc) const {
@@ -1484,6 +1493,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 			}
 			if (metadata->second.owner == cached_id) {
 				metadata->second.owner = replacement_id;
+				NoteMetaChange();
 			}
 		}
 	}
@@ -1744,7 +1754,18 @@ bool TextureCache::CanDownload(const Image& image) const {
 	       info.LinearSize() != 0;
 }
 
-void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_offset) {
+namespace {
+// KYTY_COPY_IMAGE_RESTORE, under m_lock.
+struct RestoreStats {
+	uint64_t restored = 0, bytes = 0, used = 0, late = 0, compared = 0, kept = 0;
+	uint64_t no_texels = 0, different = 0, other = 0, no_room = 0;
+	uint64_t wrong = 0, since_sample = 0; // Since the start.
+};
+RestoreStats g_restore_stats;
+} // namespace
+
+void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_offset,
+                               KeptTexels* kept) {
 	auto& destination = image.depth_id ? m_slot_images[image.depth_id] : image;
 	const auto& info        = image.info;
 	const auto  binding     = image.depth_id ? BindingType::DepthTarget : UploadBinding(image);
@@ -1758,6 +1779,9 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 		const auto linear = m_tiler.Detile(source.Handle(), source_offset, info);
 		const auto copies = info.BufferCopies(linear.offset);
 		destination.Upload(copies, linear.buffer, linear.offset, linear.size);
+		if (kept != nullptr) {
+			KeepTexels(*kept, linear.buffer, linear.offset, linear.size, copies);
+		}
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
 		return;
 	}
@@ -1804,6 +1828,9 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 		copies[0].imageExtent       = info.extent;
 	}
 	destination.Upload(copies, linear.buffer, linear.offset, linear.size);
+	if (kept != nullptr) {
+		KeepTexels(*kept, linear.buffer, linear.offset, linear.size, copies);
+	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
 }
 
@@ -1877,16 +1904,217 @@ void TextureCache::InitializeImage(ImageId id) {
 		image.RefreshComplete();
 		return;
 	}
+	KeptTexels* kept = upload ? FindKeptTexels(image) : nullptr;
+	if (kept != nullptr && std::exchange(kept->pending, false)) {
+		if (kept->changes == image.changes.load(std::memory_order_relaxed) &&
+		    !kept->image_writes.written.load(std::memory_order_acquire) &&
+		    !image.IsBufferModified()) {
+			image.Upload(kept->copies, kept->texels->Handle(), 0, kept->texels->Size());
+			image.RefreshComplete();
+			g_restore_stats.used++;
+			return;
+		}
+		g_restore_stats.late++;
+	}
+	if (kept != nullptr) {
+		// The texels stand for the guest bytes, which a GPU-written buffer range does not hold.
+		if (!kept->wanted || image.IsBufferModified() ||
+		    image.track_addr != image.info.data.address ||
+		    image.track_addr_end != image.info.data.End() ||
+		    m_buffer_cache.IsRegionGpuModified(image.info.data.address, image.info.data.size)) {
+			kept = nullptr;
+		} else {
+			kept->image_writes.Set(image.info.data.address, image.info.data.size);
+		}
+	}
 	if (upload) {
 		const auto [source, source_offset] =
 		    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
 		if (source == nullptr) {
 			EXIT("TextureCache: failed to obtain image upload source\n");
 		}
-		UploadImage(image, *source, source_offset);
+		UploadImage(image, *source, source_offset, kept);
+		if (kept != nullptr) {
+			kept->changes = image.changes.load(std::memory_order_relaxed);
+		}
 		image.ClearBufferModified();
 	}
 	image.RefreshComplete();
+}
+
+TextureCache::KeptTexels* TextureCache::FindKeptTexels(const Image& image) {
+	if (m_kept_texels.empty() || image.depth_id) {
+		return nullptr;
+	}
+	const auto found = m_kept_texels.find(image.info.data.address);
+	return found != m_kept_texels.end() && found->second.serial == image.serial ? &found->second
+	                                                                            : nullptr;
+}
+
+void TextureCache::ReleaseKeptSource(KeptTexels& kept) {
+	if (std::exchange(kept.source_watched, false)) {
+		m_page_manager.UpdatePageWatchers<false>(kept.source, kept.size);
+	}
+	kept.source_writes.Clear();
+	kept.source = 0;
+}
+
+void TextureCache::DropKeptTexels(KeptTexels& kept) {
+	ReleaseKeptSource(kept);
+	kept.pending = false;
+	kept.wanted  = false;
+	if (kept.texels) {
+		m_kept_texel_bytes -= kept.texels->Size();
+		if (m_scheduler.Active()) {
+			// Commands already recorded may read it.
+			m_scheduler.DeferOperation([texels = std::move(kept.texels)]() mutable { texels.reset(); });
+		}
+		kept.texels.reset();
+	}
+}
+
+void TextureCache::KeepTexels(KeptTexels& kept, vk::Buffer texels, uint64_t offset, uint64_t size,
+                              std::span<const vk::BufferImageCopy> copies) {
+	constexpr uint64_t MaxBytes = 256ull << 20u;
+	kept.wanted = false;
+	if (kept.texels && kept.texels->Size() != size) {
+		DropKeptTexels(kept);
+	}
+	if (!kept.texels) {
+		if (size > MaxBytes - std::min(MaxBytes, m_kept_texel_bytes) ||
+		    m_total_used_memory + 2 * MaxBytes >= m_critical_gc_memory) {
+			g_restore_stats.no_room++;
+			return;
+		}
+		kept.texels = std::make_unique<Buffer>(
+		    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0,
+		    vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst, size);
+		m_kept_texel_bytes += size;
+	}
+	kept.copies.assign(copies.begin(), copies.end());
+	for (auto& copy: kept.copies) {
+		copy.bufferOffset -= offset;
+	}
+	m_scheduler.EndRendering();
+	const auto        command = m_scheduler.Current().Handle();
+	vk::MemoryBarrier barrier {};
+	barrier.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
+	barrier.dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite;
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                        vk::PipelineStageFlagBits::eTransfer, {}, 1, &barrier, 0, nullptr, 0,
+	                        nullptr);
+	const vk::BufferCopy region {offset, 0, size};
+	command.copyBuffer(texels, kept.texels->Handle(), 1, &region);
+	barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+	barrier.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                        vk::PipelineStageFlagBits::eAllCommands, {}, 1, &barrier, 0, nullptr, 0,
+	                        nullptr);
+	g_restore_stats.kept++;
+}
+
+bool TextureCache::RestoreCopy(uint64_t address, uint64_t source, uint64_t size) {
+	std::scoped_lock lock {m_lock};
+	auto&            stats = g_restore_stats;
+	Image*           image = nullptr;
+	uint32_t         count = 0;
+	ForEachImageInRegion(address, size, [&](ImageId, Image& owner) {
+		image = &owner;
+		count++;
+	});
+	if (count == 0) {
+		return false;
+	}
+	const auto& info = image->info;
+	if (count != 1 || !image->registered || image->depth_id || info.data.address != address ||
+	    info.data.size != size || info.resources.levels != 1 || info.resources.layers != 1 ||
+	    info.samples != 1 || image->backing.samples != 1 || image->zero_init ||
+	    info.metadata.compression != VideoOutCompression::Uncompressed ||
+	    ((address | source | size) & (TRACKER_PAGE_SIZE - 1)) != 0 ||
+	    (source < address + size && address < source + size)) {
+		stats.other++;
+		return false;
+	}
+	auto& kept = m_kept_texels[address];
+	kept.tick  = m_gc_tick;
+	if (kept.serial != image->serial || kept.size != size) {
+		DropKeptTexels(kept);
+		kept.serial   = image->serial;
+		kept.size     = size;
+		kept.failures = 0;
+	}
+	const auto refuse = [&](uint64_t& reason) {
+		reason++;
+		kept.pending = false;
+		// Keeping texels costs a copy and a watch: after failures in a row, try now and then only.
+		kept.failures++;
+		kept.wanted = kept.failures < 8 || kept.failures % 64 == 0;
+		return false;
+	};
+	if (!kept.texels || kept.changes != image->changes.load(std::memory_order_relaxed) ||
+	    kept.image_writes.written.load(std::memory_order_acquire)) {
+		return refuse(stats.no_texels);
+	}
+	const bool known = kept.source_watched && kept.source == source &&
+	                   !kept.source_writes.written.load(std::memory_order_acquire);
+	if (!known) {
+		ReleaseKeptSource(kept);
+		// Watched before the comparison, so a write after it is noticed.
+		kept.source = source;
+		kept.source_writes.Set(source, size);
+		m_page_manager.UpdatePageWatchers<true>(source, size);
+		kept.source_watched = true;
+	}
+	// Every 64th restore checks the watching itself.
+	const bool sample = known && ++stats.since_sample % 64 == 0;
+	if (!known || sample) {
+		stats.compared++;
+		if (LibKernel::Memory::EqualBackingBytes(address, source, size) != size) {
+			if (known && stats.wrong++ < 32) {
+				LOGF("ImageRestore: WRONG: a write went unnoticed: src=0x%016" PRIx64
+				     " dst=0x%016" PRIx64 " size=0x%" PRIx64 "\n",
+				     source, address, size);
+			}
+			ReleaseKeptSource(kept);
+			return refuse(stats.different);
+		}
+	}
+	// As after a CPU write to the whole image, but its pages stay watched.
+	image->MarkCpuDirty();
+	kept.changes  = image->changes.load(std::memory_order_relaxed);
+	kept.pending  = true;
+	kept.failures = 0;
+	stats.restored++;
+	stats.bytes += size;
+	return true;
+}
+
+void TextureCache::CollectKeptTexels() {
+	const bool full = m_total_used_memory >= m_critical_gc_memory;
+	for (auto it = m_kept_texels.begin(); it != m_kept_texels.end();) {
+		auto& kept = it->second;
+		if (kept.tick + 240 < m_gc_tick || (full && !kept.pending)) {
+			DropKeptTexels(kept);
+			it = m_kept_texels.erase(it);
+		} else {
+			++it;
+		}
+	}
+}
+
+void TextureCache::ReportRestores(double seconds) {
+	std::scoped_lock lock {m_lock};
+	const auto       s    = g_restore_stats;
+	const auto       rate = [seconds](uint64_t value) { return static_cast<double>(value) / seconds; };
+	LOGF("ImageRestore: restored %.1f/s %.1f MiB/s, used %.1f/s, too late %.1f/s | compared %.1f/s | "
+	     "copied: no texels %.1f/s, different %.1f/s, not one whole image %.1f/s, no room %.1f/s | "
+	     "kept %.1f/s, %zu images %.0f MiB | wrong %" PRIu64 " since the start\n",
+	     rate(s.restored), rate(s.bytes) / 1048576.0, rate(s.used), rate(s.late), rate(s.compared),
+	     rate(s.no_texels), rate(s.different), rate(s.other), rate(s.no_room), rate(s.kept),
+	     m_kept_texels.size(), static_cast<double>(m_kept_texel_bytes) / 1048576.0, s.wrong);
+	g_restore_stats              = {};
+	g_restore_stats.wrong        = s.wrong;
+	g_restore_stats.since_sample = s.since_sample;
 }
 
 // One hash per layer of the guest bytes; zero for a layer past the image's own mapping, whose bytes
@@ -2047,6 +2275,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		image.info.metadata = desc.info.metadata;
 		// Native color metadata must not retain a reused HTile clear flag.
 		m_surface_metas.erase(range.address);
+		NoteMetaChange();
 		if (range.size == 0 || view.level_count != 1) {
 			return;
 		}
@@ -2635,6 +2864,10 @@ ImageId TextureCache::FindImageFromRange(uint64_t address, uint64_t size, bool e
 
 vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	KYTY_HOST_SCOPE("tex.find-texture");
+	const bool reuse = DrawReuse::Enabled() && desc.type == BindingType::Texture;
+	if (reuse && CanReuseTexture(m_slot_images[id], desc)) {
+		return m_slot_images[id].FindView(desc.view_info);
+	}
 	std::scoped_lock lock {m_lock};
 	auto&            image = m_slot_images[id];
 	TouchImage(image);
@@ -2668,17 +2901,139 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 		case BindingType::Texture: break;
 		case BindingType::Storage:
 			CommitGpuWrite(image);
-			TrackImageDownload(id, image);
+			(void)TrackImageDownload(id, image);
 			if (first_write) {
 				m_download_images.insert(id);
 			}
 			break;
 		default: EXIT("TextureCache: invalid texture binding\n");
 	}
+	if (reuse) {
+		(void)NoteAcquired(image);
+	}
 	return image.FindView(desc.view_info);
 }
 
+// The state RefreshImage leaves when it has nothing to do: watched all over and up to date.
+bool TextureCache::NoteAcquired(Image& image) {
+	if (!image.registered || image.depth_id || image.IsCpuDirty() || image.IsBufferModified() ||
+	    image.track_addr != image.info.data.address ||
+	    image.track_addr_end != image.info.data.End()) {
+		return false;
+	}
+	image.acquired = {m_gc_tick, image.changes.load(std::memory_order_relaxed)};
+	return true;
+}
+
+bool TextureCache::CanReuseTexture(const Image& image, const ImageDesc& desc) const {
+	auto& stats = DrawReuse::g_stats.textures;
+	if (image.acquired.tick != m_gc_tick) {
+		stats.first++;
+		return false;
+	}
+	// The stencil plane has a record of its own to refresh.
+	if (image.acquired.changes != image.changes.load(std::memory_order_acquire) ||
+	    !image.registered || image.depth_id || image.binding.needs_rebind ||
+	    (image.info.HasSeparateStencil() && desc.info.data.address >= image.info.stencil.address &&
+	     desc.info.data.End() <= image.info.stencil.End())) {
+		stats.changed++;
+		return false;
+	}
+	stats.reused++;
+	return true;
+}
+
+void TextureCache::NoteAcquiredTarget(ImageId id, Image& image, const ImageDesc& desc, bool depth) {
+	auto& kept = image.acquired_target;
+	kept.tick  = ~uint64_t {0};
+	if (!NoteAcquired(image)) {
+		return;
+	}
+	kept.plane = {};
+	if (depth && image.info.HasSeparateStencil()) {
+		kept.plane = FindStencilPlane(image, desc.info.stencil);
+		if (!desc.info.HasSeparateStencil() || !kept.plane) {
+			return;
+		}
+		const auto& plane = m_slot_images[kept.plane];
+		if (plane.depth_id != id || plane.IsCpuDirty() || plane.IsBufferModified() ||
+		    plane.track_addr != plane.info.data.address ||
+		    plane.track_addr_end != plane.info.data.End()) {
+			return;
+		}
+		kept.plane_serial  = plane.serial;
+		kept.plane_changes = plane.changes.load(std::memory_order_relaxed);
+		kept.plane_written = Config::StencilRawReadsEnabled() && IsRawStencilPlane(plane);
+	} else if (depth && desc.info.HasSeparateStencil()) {
+		return;
+	}
+	kept.changes          = image.acquired.changes;
+	kept.dirty_generation = m_buffer_cache.DirtyGeneration();
+	kept.meta_changes     = m_meta_changes.load(std::memory_order_relaxed);
+	kept.image_layer      = desc.image_layer;
+	kept.format           = desc.info.pixel_format;
+	kept.data             = desc.info.data;
+	kept.stencil          = desc.info.stencil;
+	kept.metadata         = desc.info.metadata;
+	kept.resources        = desc.info.resources;
+	kept.tick             = m_gc_tick;
+}
+
+// Whether acquiring the target again would only count another GPU write, which it then does.
+bool TextureCache::ReuseTarget(ImageId id, const ImageDesc& desc, bool depth) {
+	auto&       image = m_slot_images[id];
+	const auto& kept  = image.acquired_target;
+	auto&       stats = depth ? DrawReuse::g_stats.depths : DrawReuse::g_stats.colors;
+	if (kept.tick != m_gc_tick) {
+		stats.first++;
+		return false;
+	}
+	if (kept.changes != image.changes.load(std::memory_order_acquire) || !image.registered ||
+	    image.depth_id || image.binding.needs_rebind || !image.IsGpuModified() ||
+	    TextureTrace::Active()) {
+		stats.changed++;
+		return false;
+	}
+	Image* plane = nullptr;
+	if (depth) {
+		if (kept.meta_changes != m_meta_changes.load(std::memory_order_acquire) ||
+		    kept.image_layer != desc.image_layer || kept.format != desc.info.pixel_format ||
+		    kept.data != desc.info.data || kept.stencil != desc.info.stencil ||
+		    kept.metadata != desc.info.metadata || kept.resources != desc.info.resources ||
+		    image.info.metadata != desc.info.metadata) {
+			stats.changed++;
+			return false;
+		}
+		if (kept.plane) {
+			plane = m_slot_images.try_get(kept.plane);
+			if (plane == nullptr || plane->serial != kept.plane_serial || !plane->registered ||
+			    plane->depth_id != id ||
+			    plane->changes.load(std::memory_order_acquire) != kept.plane_changes ||
+			    plane->stencil_subresources != image.stencil_subresources ||
+			    (kept.plane_written && !plane->IsGpuModified())) {
+				stats.changed++;
+				return false;
+			}
+		}
+	}
+	// Each GPU write drops the older buffer writes over the image; there are none to drop while no
+	// buffer range gained GPU-written bytes.
+	if (kept.dirty_generation != m_buffer_cache.DirtyGeneration()) {
+		stats.buffers++;
+		return false;
+	}
+	image.gpu_write_serial++;
+	if (plane != nullptr && kept.plane_written) {
+		plane->gpu_write_serial++;
+	}
+	stats.reused++;
+	return true;
+}
+
 vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) {
+	if (DrawReuse::Enabled() && ReuseTarget(id, desc, false)) {
+		return m_slot_images[id].FindView(desc.view_info);
+	}
 	std::scoped_lock lock {m_lock};
 	auto&            image = m_slot_images[id];
 	if (TextureTrace::Active()) {
@@ -2692,11 +3047,19 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) 
 	image.usage.render_target = true;
 	RefreshImage(id);
 	CommitGpuWrite(image);
-	TrackImageDownload(id, image);
+	// A submission empties the download list, so a target on it is acquired in full every time.
+	if (!TrackImageDownload(id, image) && DrawReuse::Enabled()) {
+		NoteAcquiredTarget(id, image, desc, false);
+	} else {
+		image.acquired_target.tick = ~uint64_t {0};
+	}
 	return image.FindView(desc.view_info);
 }
 
 vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
+	if (DrawReuse::Enabled() && ReuseTarget(id, desc, true)) {
+		return m_slot_images[id].FindView(desc.view_info);
+	}
 	std::scoped_lock lock {m_lock};
 	auto&            image = m_slot_images[id];
 	if (!image.registered || image.depth_id || image.binding.needs_rebind) {
@@ -2732,6 +3095,9 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 		}
 		if (inserted && image.info.htile_initial_clear) {
 			metadata->second.clear_mask.set();
+		}
+		if (metadata->second.owner != id) {
+			NoteMetaChange();
 		}
 		metadata->second.owner = id;
 		if (std::ranges::find(metadata->second.users, id) == metadata->second.users.end()) {
@@ -2792,6 +3158,9 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 			const auto plane = FindStencilPlane(image, desc.info.stencil);
 			if (plane) RefreshImage(plane);
 		}
+	}
+	if (DrawReuse::Enabled()) {
+		NoteAcquiredTarget(id, image, desc, true);
 	}
 	return image.FindView(desc.view_info);
 }
@@ -3507,6 +3876,11 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 	Common::SmallVector<ImageId, 8> image_ids;
 	ForEachImageInRegion(page_begin, page_end - page_begin,
 	                     [&](ImageId id, Image&) { image_ids.push_back(id); });
+	for (auto& [kept_address, kept]: m_kept_texels) {
+		if (kept.source_watched && kept.source < page_end && page_begin < kept.source + kept.size) {
+			ReleaseKeptSource(kept);
+		}
+	}
 	if (image_ids.size() != 0) {
 		::Common::FaultProfile::t_tags |= ::Common::FaultProfile::TagImage;
 	}
@@ -3588,6 +3962,7 @@ bool TextureCache::ClaimMetaRange(uint64_t address, uint64_t size) {
 				     address, static_cast<uint32_t>(it->index), static_cast<uint32_t>(meta.owner.index));
 			}
 			meta.owner = *it;
+			NoteMetaChange();
 			return true;
 		}
 	}
@@ -3623,6 +3998,7 @@ void TextureCache::ReleaseMeta(ImageId id, uint64_t address) {
 	if (found == m_surface_metas.end()) {
 		return;
 	}
+	NoteMetaChange();
 	auto& meta = found->second;
 	std::erase(meta.users, id);
 	if (meta.owner != id) {
@@ -3713,6 +4089,7 @@ bool TextureCache::NoteMetaCopy(uint64_t source, uint64_t address, uint64_t size
 	}
 	m_meta_fills.erase(address);
 	m_meta_copies[address] = {size, m_gc_tick};
+	NoteMetaChange();
 	return true;
 }
 
@@ -3729,6 +4106,7 @@ void TextureCache::NoteMetaFill(uint64_t address, uint64_t size, uint32_t value)
 		              [&](const auto& entry) { return m_gc_tick - entry.second.tick > 1; });
 	}
 	m_meta_fills[address] = {size, m_gc_tick};
+	NoteMetaChange();
 }
 
 void TextureCache::NoteTileClears(uint64_t address, uint64_t size) {
@@ -3793,9 +4171,28 @@ bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
 	return registered;
 }
 
+bool TextureCache::HasGpuImageInRegion(uint64_t address, uint64_t size, bool* any_image) {
+	std::scoped_lock lock {m_lock};
+	bool             newer = false;
+	*any_image             = false;
+	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+		*any_image = true;
+		// A stencil plane's state is kept by its depth image.
+		newer = image.IsGpuModified() || image.depth_id;
+		return newer;
+	});
+	return newer;
+}
+
 bool TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	bool             written_back = false;
+	NoteMetaChange();
+	for (auto& [kept_address, kept]: m_kept_texels) {
+		if (kept.source_watched && kept.source < address + size && address < kept.source + kept.size) {
+			ReleaseKeptSource(kept);
+		}
+	}
 	m_surface_metas.erase(m_surface_metas.lower_bound(address),
 	                      m_surface_metas.lower_bound(address + size));
 	m_htile_layouts.erase(m_htile_layouts.lower_bound(address),
@@ -3968,6 +4365,9 @@ void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;
 	FinishEvictions();
+	if (!m_kept_texels.empty()) {
+		CollectKeptTexels();
+	}
 	if (const auto frames = TextureTrace::g_frames.load(std::memory_order_relaxed); frames != 0) {
 		TraceImageStatistics(tick);
 		TextureTrace::g_frames.store(frames - 1, std::memory_order_relaxed);

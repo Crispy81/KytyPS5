@@ -5,6 +5,7 @@
 #include "common/threadUsage.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/drawReuse.h"
 
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/pipeline/srtAhead.h"
@@ -24,6 +25,7 @@
 #include <vector>
 #include <iterator>
 #include <tuple>
+#include <utility>
 #include <chrono>
 #include <map>
 #include <atomic>
@@ -394,6 +396,23 @@ void PerfLog() {
 	const auto at = [&](Counter counter) { return rate[static_cast<size_t>(counter)]; };
 	::Common::ThreadUsage::Log(seconds);
 	SrtAhead::Report(seconds);
+	if (DrawReuse::Enabled()) {
+		const auto stats = std::exchange(DrawReuse::g_stats, {});
+		const auto log   = [seconds](const char* name, const DrawReuse::Outcome& outcome) {
+			LOGF("DrawReuse: %-8s reused %.0f/s, in full: first this frame %.0f/s, changed %.0f/s, "
+			     "after buffer writes %.0f/s\n",
+			     name, static_cast<double>(outcome.reused) / seconds,
+			     static_cast<double>(outcome.first) / seconds,
+			     static_cast<double>(outcome.changed) / seconds,
+			     static_cast<double>(outcome.buffers) / seconds);
+		};
+		log("textures", stats.textures);
+		log("colors", stats.colors);
+		log("depths", stats.depths);
+		LOGF("DrawReuse: pipelines kept %.0f/s, bound %.0f/s\n",
+		     static_cast<double>(stats.pipelines_kept) / seconds,
+		     static_cast<double>(stats.pipelines_bound) / seconds);
+	}
 	if (::Common::HostProfile::Enabled()) {
 		::Common::HostProfile::Report(seconds, [](const char* name, double ms, double count) {
 			LOGF("HostProfile: %-28s %8.1f ms/s %9.0f/s\n", name, ms, count);

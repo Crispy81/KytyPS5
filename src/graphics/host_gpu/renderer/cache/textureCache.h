@@ -6,6 +6,7 @@
 #include "common/lruCache.h"
 #include "common/slotVector.h"
 #include "common/smallVector.h"
+#include "common/writeWatch.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
@@ -98,11 +99,19 @@ public:
 	[[nodiscard]] bool ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
 	                                        uint32_t packed_clear);
 	void               InvalidateMemory(uint64_t address, uint64_t size);
+	// KYTY_COPY_IMAGE_RESTORE: a guest copy over a whole image. True when guest memory already
+	// holds the copied bytes, and the image's next use takes their texels from the card instead of
+	// uploading them. Otherwise the caller copies, and the next upload keeps its texels.
+	[[nodiscard]] bool RestoreCopy(uint64_t address, uint64_t source, uint64_t size);
+	void               ReportRestores(double seconds);
 	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size);
 	// Writes a copy into whole levels of one layer of a GPU-written image straight into it, and
 	// returns false for any other copy.
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);
 	[[nodiscard]] bool IsRegionRegistered(uint64_t address, uint64_t size);
+	// Whether an image over the range may hold contents newer than guest memory. The other images
+	// hold guest memory's bytes, or are marked to read them again. any_image: whether there is one.
+	[[nodiscard]] bool HasGpuImageInRegion(uint64_t address, uint64_t size, bool* any_image);
 
 	[[nodiscard]] bool IsMeta(uint64_t address);
 	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t slice);
@@ -291,7 +300,37 @@ private:
 	void                      UntrackImageHead(ImageId id);
 	void                      UntrackImageTail(ImageId id);
 	void                      MarkAsMaybeDirty(ImageId id, Image& image);
-	void                      TrackImageDownload(ImageId id, Image& image);
+	// Whether the image is on the list of images written back at the next submission.
+	bool                      TrackImageDownload(ImageId id, Image& image);
+	// KYTY_DRAW_REUSE. Noted under m_lock, checked on the GPU thread without it.
+	bool               NoteAcquired(Image& image);
+	void               NoteAcquiredTarget(ImageId id, Image& image, const ImageDesc& desc, bool depth);
+	[[nodiscard]] bool CanReuseTexture(const Image& image, const ImageDesc& desc) const;
+	[[nodiscard]] bool ReuseTarget(ImageId id, const ImageDesc& desc, bool depth);
+	// Whatever FindDepthTarget reads or updates for a metadata range changed.
+	void NoteMetaChange() noexcept { m_meta_changes.fetch_add(1, std::memory_order_release); }
+	// KYTY_COPY_IMAGE_RESTORE: the texels of an image a guest copy keeps restoring. m_lock.
+	struct KeptTexels {
+		uint64_t                         serial = 0; // The image.
+		uint64_t                         size   = 0;
+		uint64_t                         tick   = 0; // Its last guest copy.
+		std::unique_ptr<Buffer>          texels;     // What the image's guest bytes hold, detiled.
+		std::vector<vk::BufferImageCopy> copies;
+		uint32_t                         changes  = 0; // Image::changes while they hold it.
+		bool                             wanted   = false; // Keep the next upload.
+		bool                             pending  = false; // The next upload takes them.
+		uint32_t                         failures = 0;     // In a row.
+		uint64_t                         source   = 0;     // Known to hold the same bytes.
+		bool                             source_watched = false;
+		Common::WriteWatch::Range        source_writes;
+		Common::WriteWatch::Range        image_writes;
+	};
+	[[nodiscard]] KeptTexels* FindKeptTexels(const Image& image);
+	void                      ReleaseKeptSource(KeptTexels& kept);
+	void                      DropKeptTexels(KeptTexels& kept);
+	void KeepTexels(KeptTexels& kept, vk::Buffer texels, uint64_t offset, uint64_t size,
+	                std::span<const vk::BufferImageCopy> copies);
+	void                      CollectKeptTexels();
 	[[nodiscard]] static bool SameBacking(const ImageInfo& cached, const ImageInfo& requested,
 	                                      bool exact_format);
 	[[nodiscard]] static BindingType UploadBinding(const Image& image);
@@ -308,7 +347,8 @@ private:
 	// Uploads only the layers CPU writes reached, keeping GPU-written layers.
 	[[nodiscard]] bool          UploadCpuDirtyLayers(ImageId id);
 	[[nodiscard]] bool          CanDownload(const Image& image) const;
-	void UploadImage(Image& image, Buffer& source, uint64_t source_offset);
+	void UploadImage(Image& image, Buffer& source, uint64_t source_offset,
+	                 KeptTexels* kept = nullptr);
 	void DownloadImage(Image& image, Buffer& destination, uint64_t destination_offset,
 	                   uint64_t destination_size, uint32_t levels);
 	void DownloadDepth(Image& image, Buffer& destination, uint64_t destination_offset);
@@ -365,6 +405,9 @@ private:
 	std::unordered_map<ImageId, std::shared_ptr<Eviction>> m_evictions;
 	uint64_t                                          m_eviction_bytes = 0;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
+	std::atomic<uint64_t>                             m_meta_changes {0};
+	std::map<uint64_t, KeptTexels>                    m_kept_texels; // By image address.
+	uint64_t                                          m_kept_texel_bytes = 0;
 	// Every HTile range a depth target has used, kept while no depth image holds it (a game
 	// can hold the surface as a storage image between its depth passes).
 	struct HtileLayout {
