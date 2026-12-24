@@ -2212,6 +2212,10 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	return pipeline;
 }
 
+bool PipelineCache::HasComputePipeline(const ShaderComputeInputInfo& input_info) const {
+	return m_compute_pipelines.contains(input_info.stage.module->id);
+}
+
 PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info) {
 	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Compute)", profiler::colors::RedA100);
 

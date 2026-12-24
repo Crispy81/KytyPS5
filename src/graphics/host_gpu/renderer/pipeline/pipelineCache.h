@@ -220,6 +220,7 @@ public:
 	Pipeline& GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
 	                              const DrawTargets& targets);
 	Pipeline& GetComputePipeline(const ShaderComputeInputInfo& input_info);
+	[[nodiscard]] bool HasComputePipeline(const ShaderComputeInputInfo& input_info) const;
 
 private:
 	friend struct PipelineCacheTestAccess;

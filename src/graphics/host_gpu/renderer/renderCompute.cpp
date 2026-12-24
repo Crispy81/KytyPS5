@@ -45,11 +45,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <span>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include "graphics/host_gpu/renderer/debugBarrier.h"
@@ -967,6 +970,52 @@ static void PrepareRayQuery(RenderContext& context, const ShaderStageRuntime& st
 	bindings.shader_data[dword + 1] = static_cast<uint32_t>(address >> 32u);
 }
 
+// KYTY_DUMP_ISA=<hex hash>[,...]: writes what the driver made of those compute shaders to
+// _isa_<hash>.txt, where it offers VK_AMD_shader_info.
+static void DumpComputeIsa(const GraphicContext& graphics, vk::Pipeline pipeline, uint64_t hash) {
+	static const std::string wanted = [] {
+		const char* text = std::getenv("KYTY_DUMP_ISA");
+		return std::string {text != nullptr ? text : ""};
+	}();
+	const auto name = fmt::format("{:016x}", hash);
+	if (wanted.find(name) == std::string::npos) return;
+	const auto query = reinterpret_cast<PFN_vkGetShaderInfoAMD>(
+	    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(static_cast<VkDevice>(graphics.device),
+	                                                      "vkGetShaderInfoAMD"));
+	size_t      size = 0;
+	std::string text;
+	const auto  read = [&](void* data) {
+		return query(static_cast<VkDevice>(graphics.device), static_cast<VkPipeline>(pipeline),
+		             VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_INFO_TYPE_DISASSEMBLY_AMD, &size, data);
+	};
+	if (query == nullptr || read(nullptr) != VK_SUCCESS) {
+		LOGF("DumpIsa: the driver has no text of %s\n", name.c_str());
+		return;
+	}
+	text.resize(size);
+	if (read(text.data()) == VK_SUCCESS) std::ofstream("_isa_" + name + ".txt") << text.c_str();
+}
+
+// KYTY_NEW_COMPUTE=<sum>, to find why the first use of a compute pipeline can fail: 1 waits 5 ms
+// after creating one, 2 lets the GPU finish everything before that, 4 after it.
+static PipelineCache::Pipeline& FindComputePipeline(RenderContext&                context,
+                                                    const ShaderComputeInputInfo& input) {
+	static const uint32_t tests = [] {
+		const char* text = std::getenv("KYTY_NEW_COMPUTE");
+		return text != nullptr ? static_cast<uint32_t>(std::strtoul(text, nullptr, 10)) : 0u;
+	}();
+	auto&      cache  = context.GetPipelineCache();
+	const bool is_new = !cache.HasComputePipeline(input);
+	if (is_new && (tests & 2u) != 0) context.GetCommandScheduler().Finish();
+	auto& pipeline = cache.GetComputePipeline(input);
+	if (is_new) {
+		if ((tests & 1u) != 0) std::this_thread::sleep_for(std::chrono::milliseconds {5});
+		if ((tests & 4u) != 0) context.GetCommandScheduler().Finish();
+		DumpComputeIsa(context.GetGraphics(), pipeline.pipeline, input.stage.module->info.shader_hash);
+	}
+	return pipeline;
+}
+
 static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& input,
                              PreparedBindings& bindings, uint64_t indirect_args = 0) {
 	if (input.stage.module->info.bindings.descriptor_counts[
@@ -1129,7 +1178,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	static auto* const buffers_step  = ::Common::HostProfile::Register("dispatch.bind.buffers");
 	static auto* const commit_step   = ::Common::HostProfile::Register("dispatch.bind.commit");
 	begin_step(pipeline_step);
-	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
+	auto& pipeline = FindComputePipeline(m_context, input_info);
 	auto& bindings = m_compute_bindings;
 	begin_step(prepare_step);
 	PrepareBindings(input_info.stage, bindings);
@@ -1339,7 +1388,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	}
 	BuildHtileFromDepth(buffer, input_info.stage);
 	buffer.EndRendering();
-	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
+	auto& pipeline = FindComputePipeline(m_context, input_info);
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
 	PreparedBindings* descriptor_stage = &bindings;

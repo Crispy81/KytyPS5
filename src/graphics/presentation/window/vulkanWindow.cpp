@@ -428,6 +428,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	};
 	graphics.buffer_marker_enabled =
 	    env_on("KYTY_GPU_MARKERS") && add(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+	if (std::getenv("KYTY_DUMP_ISA") != nullptr) add(VK_AMD_SHADER_INFO_EXTENSION_NAME);
 	// KYTY_BDA_READS: pages left out of the uploads read it too.
 	if (env_on("KYTY_ZERO_COPY") || env_on("KYTY_BDA_FALLBACK") || env_on("KYTY_BDA_READS")) {
 		graphics.external_memory_host_enabled = add(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
