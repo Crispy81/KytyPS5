@@ -21,6 +21,11 @@ struct VulkanImage;
 
 inline constexpr uint32_t VULKAN_TARGET_API_VERSION = VK_API_VERSION_1_3;
 
+// KYTY_KEEP_FREED=<sum>, to find what is freed while the GPU still reads it: nothing of these
+// kinds is ever destroyed or used again, so memory runs out after some minutes.
+enum class Freed : uint32_t { Buffers = 1, Images = 2, DescriptorPools = 4, CommandBuffers = 8 };
+bool KeepsFreed(Freed kind);
+
 // KYTY_LATE_GC: device memory in use and the levels the caches start to free at (pressure) and free
 // hard at (critical), from the driver's current budget.
 struct GcLevels {
@@ -44,6 +49,8 @@ struct GraphicContext {
 	bool                               memory_budget_ext_enabled             = false;
 	// VK_EXT_device_fault: on device loss, the driver reports why (fault addresses, vendor info).
 	bool                               device_fault_enabled                  = false;
+	// VK_AMD_buffer_marker, only for KYTY_GPU_MARKERS.
+	bool                               buffer_marker_enabled                 = false;
 	// VK_EXT_graphics_pipeline_library, only for KYTY_PREPARE_SHADERS and KYTY_PIPELINE_HALVES.
 	bool                               pipeline_library_enabled              = false;
 	// Its parts join without compiling.

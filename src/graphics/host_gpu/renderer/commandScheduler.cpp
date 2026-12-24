@@ -71,7 +71,8 @@ vk::CommandBuffer CommandScheduler::CommandPool::Commit() {
 	auto       gpu_tick = m_master.KnownGpuTick();
 	const auto search   = [this, &gpu_tick](size_t begin, size_t end) -> std::optional<size_t> {
 		for (size_t index = begin; index < end; ++index) {
-			if (gpu_tick >= m_ticks[index]) {
+			if (gpu_tick >= m_ticks[index] &&
+			    (m_ticks[index] == 0 || !KeepsFreed(Freed::CommandBuffers))) {
 				m_ticks[index] = m_master.CurrentTick();
 				return index;
 			}
@@ -808,9 +809,39 @@ void CommandScheduler::TraceGpuWork(const char* kind, uint64_t shader, uint64_t 
 	}
 	ProfileMark(kind, shader, secondary, std::string_view {kind} == "dispatch" ? a * b * c : 0u);
 	Context().GetBufferCache().CommitWriteTicks(CurrentTick());
+	MarkGpuWork(kind, shader, secondary, a, b, c);
+}
+
+void CommandScheduler::MarkGpuWork(const char* kind, uint64_t shader, uint64_t secondary,
+                                   uint64_t a, uint64_t b, uint64_t c) {
 	m_gpu_trace[m_gpu_trace_count % GpuTraceCapacity] =
 	    {CurrentTick(), shader, secondary, a, b, c, kind};
 	++m_gpu_trace_count;
+
+	static const auto write = [this]() -> PFN_vkCmdWriteBufferMarkerAMD {
+		const char* text = std::getenv("KYTY_GPU_MARKERS");
+		if (text == nullptr || *text != '1') return nullptr;
+		const auto found =
+		    m_graphics.buffer_marker_enabled
+		        ? reinterpret_cast<PFN_vkCmdWriteBufferMarkerAMD>(
+		              VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(
+		                  static_cast<VkDevice>(m_graphics.device), "vkCmdWriteBufferMarkerAMD"))
+		        : nullptr;
+		LOGF("GpuMarkers: %s\n", found != nullptr ? "on" : "not offered by the driver");
+		return found;
+	}();
+	if (write == nullptr) return;
+	if (m_gpu_markers == nullptr) {
+		m_gpu_markers = std::make_unique<Buffer>(m_graphics, *this, MemoryUsage::Download, 0,
+		                                         vk::BufferUsageFlagBits::eTransferDst, 8u);
+		std::memset(m_gpu_markers->Mapped().data(), 0, 8u);
+	}
+	// Everything recorded before this is finished once the previous record is.
+	const auto command = static_cast<VkCommandBuffer>(m_command.Handle());
+	const auto buffer  = static_cast<VkBuffer>(m_gpu_markers->Handle());
+	const auto count   = static_cast<uint32_t>(m_gpu_trace_count);
+	write(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, buffer, 4u, count - 1u);
+	write(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, buffer, 0u, count);
 }
 
 bool CommandScheduler::IndirectArgsTraceEnabled() {
@@ -892,6 +923,16 @@ static void LogDeviceFault(const GraphicContext& graphics) {
 void CommandScheduler::DumpGpuWork(uint64_t failed_tick, uint64_t completed_tick) const {
 	const uint64_t count = std::min<uint64_t>(m_gpu_trace_count, GpuTraceCapacity);
 	const uint64_t begin = m_gpu_trace_count - count;
+	// Markers hold the low 32 bits of a record count.
+	uint32_t reached = 0, finished = 0;
+	if (m_gpu_markers != nullptr) {
+		m_gpu_markers->Invalidate(0, 8u);
+		std::memcpy(&reached, m_gpu_markers->Mapped().data(), 4u);
+		std::memcpy(&finished, m_gpu_markers->Mapped().data() + 4u, 4u);
+		Log::WriteToConsoleAndLog(fmt::sprintf(
+		    "GPU MARKERS: recorded=%" PRIu64 " reached=%u finished=%u\n", m_gpu_trace_count, reached,
+		    finished));
+	}
 	uint64_t pending = begin;
 	while (pending < m_gpu_trace_count &&
 	       m_gpu_trace[pending % GpuTraceCapacity].tick <= completed_tick) {
@@ -919,6 +960,12 @@ void CommandScheduler::DumpGpuWork(uint64_t failed_tick, uint64_t completed_tick
 			} else {
 				groups += (e.b & 1u) != 0 ? " guest=? gpu-dirty" : " guest=?";
 			}
+		}
+		if (reached != 0) {
+			const auto record = static_cast<uint32_t>(i + 1u);
+			groups += static_cast<int32_t>(record - finished) <= 0  ? " finished"
+			          : static_cast<int32_t>(record - reached) <= 0 ? " RUNNING"
+			                                                        : " not reached";
 		}
 		Log::WriteToConsoleAndLog(fmt::sprintf(
 		    "GPU TRACE: tick=%" PRIu64 " %s shader=0x%016" PRIx64

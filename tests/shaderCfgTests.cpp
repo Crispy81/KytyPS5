@@ -8452,6 +8452,8 @@ void TestNewShaderRecompilerLargeSetpcJumpTable() {
             CfgInstructionCoverage(structured, decoded.instructions.size()) ==
                 CfgInstructionCoverage(graph, decoded.instructions.size()),
         "structurizing a jump table changed instruction coverage");
+  Check(structured.blocks.size() <= graph.blocks.size() * 3u && structured.natural_loops.empty(),
+        "structurizing a jump table multiplied its blocks");
   std::vector<std::pair<uint32_t, uint32_t>> selectors;
   for (const auto &expression : structured.expressions) {
     if (expression.op == ShaderRecompiler::CFG::ConditionExpression::Op::Selector)

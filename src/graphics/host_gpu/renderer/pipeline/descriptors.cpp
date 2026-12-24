@@ -1463,7 +1463,6 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
                                     const PipelineCache::Pipeline&     pipeline,
                                     std::span<PreparedBindings* const> prepared_bindings) {
 	KYTY_PROFILER_FUNCTION();
-	const auto                     vk_buffer              = buffer.Stream();
 	size_t                         image_descriptor_count = 0;
 	ShaderRecompiler::IR::PushData push_data;
 	bool                           has_push_data = false;
@@ -1484,6 +1483,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		    buffer, pipeline_bind_point, pipeline.pipeline_layout,
 		    pipeline.joined ? PartImageHeapSet : ShaderRecompiler::IR::ImageHeapSet);
 	}
+	// Taken after the heap's upload, which can submit the command buffer when its ring is full.
+	const auto vk_buffer = buffer.Stream();
 	m_descriptor_images.resize(image_descriptor_count);
 	m_descriptor_writes.clear();
 	size_t image_cursor = 0;

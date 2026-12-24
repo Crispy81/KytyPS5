@@ -53,6 +53,11 @@ public:
 	                 uint64_t groups = 0);
 	void TraceGpuWork(const char* kind, uint64_t shader, uint64_t secondary,
 	                  uint64_t a, uint64_t b, uint64_t c);
+	// Records work for the device-loss dump. The emulator's own passes call it directly, guest
+	// draws and dispatches through TraceGpuWork. KYTY_GPU_MARKERS=1: the GPU also notes which
+	// record it reached and which it finished (VK_AMD_buffer_marker), and the dump prints both.
+	void MarkGpuWork(const char* kind, uint64_t shader, uint64_t secondary = 0, uint64_t a = 0,
+	                 uint64_t b = 0, uint64_t c = 0);
 	// KYTY_INDIRECT_ARGS_TRACE=1: copies the group counts of the last traced indirect dispatch
 	// into host memory on the GPU, so a device-loss dump can print what the GPU launched.
 	void TraceIndirectArgs(vk::CommandBuffer command, vk::Buffer source, uint64_t offset);
@@ -142,6 +147,7 @@ private:
 	std::vector<GpuTraceEntry>    m_gpu_trace = std::vector<GpuTraceEntry>(GpuTraceCapacity);
 	uint64_t                     m_gpu_trace_count = 0;
 	std::unique_ptr<Buffer>      m_indirect_args_ring;
+	std::unique_ptr<Buffer>      m_gpu_markers; // Records reached, records finished.
 	// GPU busy time from per-command-buffer timestamps, logged every five seconds.
 	static constexpr uint32_t    GpuTimeSlots = 1024;
 	void                         GpuTimeBegin();

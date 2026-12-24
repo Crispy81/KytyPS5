@@ -511,6 +511,7 @@ IR::ResourceSpecialization::Buffer UnpackBuffer(uint64_t value) {
 constexpr uint32_t AttributeFeature = 0x100; // | registers the shader loads.
 constexpr uint32_t BufferFeature    = 0x200; // | 1 if it is read through its format.
 // Where the static key holds what a guess decides (BuildStageStaticKey).
+constexpr size_t StateIndirect   = 9;  // Vertex: where an indirect draw has its offsets.
 constexpr size_t StateAttributes = 12; // Vertex: registers, attribute, format class and swizzle.
 constexpr size_t StateModes      = 26; // Pixel: output modes,
 constexpr size_t StateTargets    = 34; // integer and packed targets,
@@ -587,7 +588,11 @@ public:
 		}
 		for (const auto& buffer: version.buffers) {
 			if (buffer.indirect_root != IR::BufferResource::NoIndirectBuffer) return;
-			features.push_back(BufferFeature | (static_cast<uint32_t>(buffer.descriptor_format) != 0));
+			// A slot the draw left empty has no format whatever its shader reads. Nearly all of them
+			// are read through one, and as plain ones they would teach that plain buffers are empty.
+			features.push_back(BufferFeature |
+			                   (static_cast<uint32_t>(buffer.descriptor_format) != 0 ||
+			                    buffer.scalar_empty));
 			values.push_back(PackBuffer(buffer));
 		}
 		Stage(version.stage).Learn(features, values, weight);
@@ -698,6 +703,7 @@ struct Guess {
 	uint32_t                      attributes = 0;
 	std::pair<uint32_t, uint32_t> targets {};
 	Words                         inputs;
+	const Version*                known = nullptr; // Not a guess: a draw used this.
 };
 
 class Preparer {
@@ -774,6 +780,7 @@ private:
 	bool                             m_halves;
 	Knowledge                        m_knowledge;
 	Lines                            m_versions;
+	std::unordered_map<uint64_t, std::vector<const Version*>> m_known; // By shader, plain ones.
 	vk::PipelineCache                m_cache        = nullptr;
 	uint32_t                         m_threads      = 1;
 	uint32_t                         m_abandoned    = 0;
@@ -854,6 +861,9 @@ private:
 		{
 			std::ofstream file(m_versions_path);
 			for (const auto& line: m_versions | std::views::keys) file << line << '\n';
+		}
+		for (const auto& version: m_versions | std::views::values) {
+			if (version.plain && !HeldOut(version.hash)) m_known[version.hash].push_back(&version);
 		}
 
 		std::unordered_map<uint64_t, size_t> by_code;
@@ -1158,6 +1168,12 @@ private:
 				input.vertex.resources[i].fields[3] =
 				    (AttributeFormat(word >> 12u) << 12u) | (word & 0xfffu);
 			}
+			if (guess != nullptr && guess->known != nullptr) {
+				const auto word                         = guess->known->state[StateIndirect];
+				input.vertex.indirect_offsets.vertex   = static_cast<uint8_t>(word);
+				input.vertex.indirect_offsets.instance = static_cast<uint8_t>(word >> 8u);
+				input.vertex.indirect_draw             = (word >> 16u) != 0;
+			}
 		} else if (input.stage == ShaderType::Pixel) {
 			input.params = PreparePixel(shader, registers, code,
 			                            guess != nullptr ? std::span<const uint32_t>(guess->inputs)
@@ -1198,29 +1214,69 @@ private:
 		for (const auto& buffer: plan.info.buffers) {
 			features.push_back(BufferFeature | uint32_t {buffer.formatted});
 		}
-		std::vector<Guess> result;
-		for (auto& values: m_knowledge.Resources(input.stage).Guess(features, 2)) {
-			result.push_back({.resources = std::move(values), .attributes = attributes});
+		auto result = Known(index, input, plan, attributes);
+		// Compute shaders vary the most, and are the cheapest to build.
+		const size_t most = input.stage == ShaderType::Compute ? 3u : 2u;
+		if (input.stage != ShaderType::Pixel) {
+			for (auto& values: m_knowledge.Resources(input.stage).Guess(features, most)) {
+				result.push_back({.resources = std::move(values), .attributes = attributes});
+			}
+			return result;
 		}
-		if (input.stage != ShaderType::Pixel) return result;
 
 		// Targets are uncertain more often than what the vertex shader writes, and buffers hardly.
 		const auto& shader  = m_binaries[index].Header();
 		auto        inputs  = m_knowledge.Inputs(
             Semantics(shader.input_semantics, shader.num_input_semantics));
 		const auto targets = m_knowledge.Targets(state);
-		result.resize(1);
-		result[0].inputs  = inputs[0];
-		result[0].targets = targets[0];
-		auto other        = result[0];
+		auto       values  = m_knowledge.Resources(input.stage).Guess(features, 1);
+		values.resize(1);
+		Guess first {.resources  = std::move(values[0]),
+		             .attributes = attributes,
+		             .targets    = targets[0],
+		             .inputs     = inputs[0]};
+		result.push_back(first);
+		auto other = first;
 		if (targets.size() > 1) {
 			other.targets = targets[1];
 			result.push_back(other);
 		}
 		if (inputs.size() > 1) {
-			other         = result[0];
-			other.inputs  = inputs[1];
+			other        = first;
+			other.inputs = inputs[1];
 			result.push_back(other);
+		}
+		return result;
+	}
+
+	// What draws of this game used the shader with.
+	std::vector<Guess> Known(size_t index, const Input& input, const IR::ResourcePlan& plan,
+	                         uint32_t attributes) const {
+		std::vector<Guess> result;
+		const auto         found = m_known.find(m_binaries[index].code_hash);
+		if (found == m_known.end()) return result;
+		for (const auto* version: found->second) {
+			const auto& state = version->state;
+			if (version->stage != input.stage || state.size() != input.State().size() ||
+			    version->user_data_count != input.params.user_data_count ||
+			    version->buffers.size() != plan.info.buffers.size() ||
+			    std::ranges::any_of(version->buffers, [](const auto& buffer) {
+				    return buffer.indirect_root != IR::BufferResource::NoIndirectBuffer;
+			    })) {
+				continue;
+			}
+			Guess guess {.attributes = attributes, .known = version};
+			if (input.stage == ShaderType::Vertex && AttributeCount(state) != attributes) continue;
+			for (uint32_t i = 0; i < attributes; i++) {
+				guess.resources.push_back(state[StateAttributes + size_t {i} * 3u + 2u]);
+			}
+			for (const auto& buffer: version->buffers) guess.resources.push_back(PackBuffer(buffer));
+			if (input.stage == ShaderType::Pixel) {
+				if (state.size() < StateInputs) continue;
+				guess.targets = {state[StateTargets], state[StateClamp]};
+				guess.inputs.assign(state.begin() + StateInputs, state.end());
+			}
+			result.push_back(std::move(guess));
 		}
 		return result;
 	}
@@ -1244,6 +1300,8 @@ private:
 			if (!SetUp(index, attempt, &guess)) return Status::DrawState;
 			Variant variant;
 			variant.state   = attempt.State();
+			// The same code with other settings has versions of its own.
+			if (guess.known != nullptr && variant.state != guess.known->state) continue;
 			auto       specialization = GuessSpecialization(plan);
 			for (size_t i = 0; i < specialization.buffers.size(); i++) {
 				specialization.buffers[i] = UnpackBuffer(guess.resources[guess.attributes + i]);

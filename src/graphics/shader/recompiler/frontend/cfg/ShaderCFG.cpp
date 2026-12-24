@@ -952,6 +952,11 @@ public:
 			label->id = block.id;
 			labels.push_back(label);
 		}
+		if (source.only_tables && source.natural_loops.empty()) {
+			m_route_expressions.resize(labels.size(), UINT32_MAX);
+			NestByDominance();
+			return;
+		}
 		// Give every natural loop one backedge before eliminating gotos. Otherwise
 		// multiple latches become nested loops that retest the same exit predicate.
 		struct Continue { uint32_t header; uint32_t after; size_t body_size; Node* label; };
@@ -1002,32 +1007,7 @@ public:
 			} else if (term.kind == TerminatorKind::IndirectBranch &&
 			           term.indirect_selector_code != UINT32_MAX &&
 			           !term.indirect_selector_targets.empty()) {
-				// A goto per target, on tests captured like the condition above. The target with
-				// the most table entries needs none.
-				std::vector<std::pair<uint32_t, std::vector<uint32_t>>> cases;
-				for (size_t i = 0; i < term.indirect_selector_targets.size(); i++) {
-					const auto target = term.indirect_selector_targets[i];
-					auto       found  = std::ranges::find(cases, target,
-					                                      &std::pair<uint32_t, std::vector<uint32_t>>::first);
-					if (found == cases.end()) found = cases.emplace(cases.end(), target, std::vector<uint32_t> {});
-					found->second.push_back(term.indirect_selector_values[i]);
-				}
-				const auto rest = std::ranges::max_element(
-				    cases, {}, [](const auto& value) { return value.second.size(); });
-				auto& captures = m_table_captures[block.id];
-				for (auto it = cases.begin(); it != cases.end(); ++it) {
-					if (it == rest) continue;
-					uint32_t chosen = 0;
-					for (const auto value: it->second) {
-						chosen = Expression(ExprOp::Or, chosen,
-						                    Expression(ExprOp::Selector, term.indirect_selector_code, value));
-					}
-					const auto variable =
-					    CaptureVariable(static_cast<uint32_t>(source.blocks.size())) + m_table_variables++;
-					captures.push_back({variable, chosen});
-					add_goto(Expression(ExprOp::Variable, variable), it->first);
-				}
-				add_goto(1, rest->first);
+				for (const auto& [condition, target]: TableJumps(block)) add_goto(condition, target);
 			} else {
 				Fail("indirect control flow requires dispatcher lowering");
 			}
@@ -1449,7 +1429,151 @@ private:
 		return current;
 	}
 
+	using Jump = std::pair<uint32_t, uint32_t>; // Condition, target.
+
+	// A jump per target of a table, on tests captured like a branch condition. The target with the
+	// most table entries needs none.
+	std::vector<Jump> TableJumps(const BasicBlock& block) {
+		const auto& term = block.terminator;
+		std::vector<std::pair<uint32_t, std::vector<uint32_t>>> cases;
+		for (size_t i = 0; i < term.indirect_selector_targets.size(); i++) {
+			const auto target = term.indirect_selector_targets[i];
+			auto       found  = std::ranges::find(cases, target,
+			                                      &std::pair<uint32_t, std::vector<uint32_t>>::first);
+			if (found == cases.end()) found = cases.emplace(cases.end(), target, std::vector<uint32_t> {});
+			found->second.push_back(term.indirect_selector_values[i]);
+		}
+		const auto rest = std::ranges::max_element(
+		    cases, {}, [](const auto& value) { return value.second.size(); });
+		auto& captures = m_table_captures[block.id];
+		std::vector<Jump> jumps;
+		for (auto it = cases.begin(); it != cases.end(); ++it) {
+			if (it == rest) continue;
+			uint32_t chosen = 0;
+			for (const auto value: it->second) {
+				chosen = Expression(ExprOp::Or, chosen,
+				                    Expression(ExprOp::Selector, term.indirect_selector_code, value));
+			}
+			const auto variable =
+			    CaptureVariable(static_cast<uint32_t>(m_source.blocks.size())) + m_table_variables++;
+			captures.push_back({variable, chosen});
+			jumps.push_back({Expression(ExprOp::Variable, variable), it->first});
+		}
+		jumps.push_back({1, rest->first});
+		return jumps;
+	}
+
+	// Moving the gotos of a jump table wraps each target in the tests of those before it, which
+	// makes tens of blocks of every guest block. A graph without loops needs none of that: a block
+	// with one way in goes where its jump is; one with several goes after the block that dominates
+	// it, behind a flag its jumps set. Everything else a jump passes over is behind a flag too.
+	void NestByDominance() {
+		const auto& blocks = m_source.blocks;
+		std::vector<uint32_t> order; // Every block before those it jumps to.
+		std::vector<bool>     visited(blocks.size(), false);
+		std::vector<std::pair<uint32_t, size_t>> path {{m_source.entry_block, 0}};
+		visited[m_source.entry_block] = true;
+		while (!path.empty()) {
+			const auto [id, next] = path.back();
+			if (next == blocks[id].successors.size()) {
+				order.push_back(id);
+				path.pop_back();
+				continue;
+			}
+			path.back().second++;
+			const auto successor = blocks[id].successors[next];
+			if (!visited[successor]) {
+				visited[successor] = true;
+				path.push_back({successor, 0});
+			}
+		}
+		std::ranges::reverse(order);
+		std::vector<uint32_t> position(blocks.size(), UINT32_MAX);
+		for (uint32_t i = 0; i < order.size(); i++) position[order[i]] = i;
+
+		// The nearest block every way out passes; UINT32_MAX is the end of the program.
+		std::vector<uint32_t> after(blocks.size(), UINT32_MAX);
+		for (auto it = order.rbegin(); it != order.rend(); ++it) {
+			const auto& next = blocks[*it].successors;
+			if (next.empty()) continue;
+			auto common = next.front();
+			for (auto other: next) {
+				while (common != other && common != UINT32_MAX && other != UINT32_MAX) {
+					auto& earlier = position[common] < position[other] ? common : other;
+					earlier       = after[earlier];
+				}
+				if (other == UINT32_MAX) common = UINT32_MAX;
+			}
+			after[*it] = common;
+		}
+
+		m_merges.assign(blocks.size(), {});
+		m_always.assign(blocks.size(), false);
+		for (const auto id: order) { // So the merges of a block are in order as well.
+			if (blocks[id].predecessors.size() < 2) continue;
+			auto above = m_source.entry_block;
+			for (const auto dominator: blocks[id].dominators) {
+				if (dominator != id && position[dominator] > position[above]) above = dominator;
+			}
+			m_merges[above].push_back(id);
+			for (auto next = after[above]; next != UINT32_MAX; next = after[next]) {
+				if (next == id) m_always[id] = true;
+			}
+		}
+		Nest(m_root, m_source.entry_block);
+	}
+
+	void Nest(Node* parent, uint32_t id) {
+		const auto& block = m_source.blocks[id];
+		const auto& term  = block.terminator;
+		Insert(parent, parent->children.end(), Kind::Code)->id = id;
+		std::vector<Jump> jumps;
+		if (term.kind == TerminatorKind::Branch || (term.kind == TerminatorKind::ConditionalBranch &&
+		                                            term.true_block == term.false_block)) {
+			jumps = {{1, term.true_block}};
+		} else if (term.kind == TerminatorKind::ConditionalBranch) {
+			const auto condition = Expression(ExprOp::Variable, CaptureVariable(id));
+			jumps = {{condition, term.true_block},
+			         {Expression(ExprOp::Not, condition), term.false_block}};
+		} else if (term.kind == TerminatorKind::IndirectBranch) {
+			jumps = TableJumps(block);
+			uint32_t others = 0;
+			for (const auto& jump: jumps) {
+				if (jump.first != 1) others = Expression(ExprOp::Or, others, jump.first);
+			}
+			jumps.back().first = Expression(ExprOp::Not, others);
+		} else if (term.kind != TerminatorKind::Return) {
+			Fail("control flow without a known target");
+			return;
+		}
+		const auto merges = [&](uint32_t target) {
+			return m_source.blocks[target].predecessors.size() > 1;
+		};
+		for (const auto& [condition, target]: jumps) {
+			if (!merges(target) || m_always[target]) continue;
+			auto* set      = Insert(parent, parent->children.end(), Kind::Set);
+			set->id        = target;
+			set->condition = condition;
+		}
+		const auto within = [&](uint32_t condition, uint32_t target) {
+			auto* inside = parent;
+			if (condition != 1) {
+				inside            = Insert(parent, parent->children.end(), Kind::If);
+				inside->condition = condition;
+			}
+			Nest(inside, target);
+		};
+		for (const auto& [condition, target]: jumps) {
+			if (!merges(target)) within(condition, target);
+		}
+		for (const auto target: m_merges[id]) {
+			within(m_always[target] ? 1u : Expression(ExprOp::Variable, target), target);
+		}
+	}
+
 	const char* m_failure = nullptr;
+	std::vector<std::vector<uint32_t>> m_merges; // By the block that dominates them.
+	std::vector<bool> m_always; // Merges every way from that block leads to.
 	const Graph& m_source;
 	Graph m_graph;
 	std::deque<Node> m_nodes;

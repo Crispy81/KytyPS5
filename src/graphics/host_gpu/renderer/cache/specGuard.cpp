@@ -182,6 +182,7 @@ void SpecGuard::EmitGuard(CommandBuffer& buffer, StreamBuffer& stream) {
 	const auto count = static_cast<uint32_t>(m_entries.size());
 	command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
 	                      sizeof(count), &count);
+	m_scheduler.MarkGpuWork("host-guard", count);
 	command.dispatch((count + 63u) / 64u, 1, 1);
 
 	vk::MemoryBarrier2 after {};

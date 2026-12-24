@@ -439,6 +439,7 @@ void RenderExecutor::BuildHtileFromDepth(CommandBuffer& buffer, const ShaderStag
 		command.bindPipeline(vk::PipelineBindPoint::eCompute, m_htile_pipeline);
 		command.pushConstants(m_htile_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
 		                      sizeof(parameters), parameters.data());
+		m_context.GetCommandScheduler().MarkGpuWork("host-compute", info.data.address);
 		command.dispatch((info.extent.width + 63u) / 64u, (info.extent.height + 63u) / 64u,
 		                 layers);
 		const vk::MemoryBarrier after {.srcAccessMask = vk::AccessFlagBits::eShaderWrite,
@@ -1167,9 +1168,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	if (spec_guard != nullptr && spec_guard->HasGuard()) {
 		spec_guard->EmitGuard(buffer, m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream));
 	}
-	const auto vk_buffer = buffer.Stream();
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
+	const auto vk_buffer  = buffer.Stream();
 	const bool guest_sync = GuestBarriers() && !async_compute;
 	if (guest_sync) {
 		if (TakeGuestBarrier()) {

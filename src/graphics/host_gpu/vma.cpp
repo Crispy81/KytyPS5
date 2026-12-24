@@ -641,9 +641,22 @@ bool GraphicContext::FreePooledImages() const {
 	return true;
 }
 
+bool KeepsFreed(Freed kind) {
+	static const uint32_t kinds = [] {
+		const char* text = std::getenv("KYTY_KEEP_FREED");
+		return text != nullptr ? static_cast<uint32_t>(std::strtoul(text, nullptr, 10)) : 0u;
+	}();
+	return (kinds & static_cast<uint32_t>(kind)) != 0;
+}
+
 void GraphicContext::DeleteImage(VulkanImage& image) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image == nullptr || image.allocation == nullptr);
+	if (KeepsFreed(Freed::Images)) {
+		image.image      = nullptr;
+		image.allocation = nullptr;
+		return;
+	}
 
 	if (ImagePoolEnabled() || TargetPoolEnabled()) {
 		auto&            pool = GetImagePool();

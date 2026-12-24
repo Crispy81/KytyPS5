@@ -613,6 +613,7 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	const auto dispatch = [&](Mode mode, size_t groups) {
 		const Push push {table, mode};
 		command.pushConstants(m_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+		m_scheduler.MarkGpuWork("host-ray-tracing", mode, groups);
 		command.dispatch(static_cast<uint32_t>(groups), 1, 1);
 	};
 	if (!area.walks.empty()) {
