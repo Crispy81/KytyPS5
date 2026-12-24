@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINEPARTS_H_
 
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/shaderPrepare.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <array>
@@ -28,8 +29,11 @@ enum class PipelinePart : uint8_t { VertexInput, Vertex, Pixel, Output };
 inline constexpr uint32_t PartVertexSet    = 0;
 inline constexpr uint32_t PartPixelSet     = 1;
 inline constexpr uint32_t PartImageHeapSet = 2;
-inline constexpr vk::ShaderStageFlags PartPushStages =
-    vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment;
+// Guest geometry shaders run as mesh shaders, which take the vertex shader's part. Off without the
+// card's support or with KYTY_HALVES_MESH=0.
+[[nodiscard]] bool MeshPartsEnabled(const GraphicContext& graphics);
+// Of every part, whatever its stage: the layouts of joined parts must agree.
+[[nodiscard]] vk::ShaderStageFlags PartPushStages(const GraphicContext& graphics);
 
 // `key` with only what the part depends on; the driver sees the same input for equal keys.
 [[nodiscard]] GraphicsPipelineKey PartKey(PipelinePart part, const GraphicsPipelineKey& key);
@@ -50,10 +54,10 @@ inline constexpr vk::ShaderStageFlags PartPushStages =
                                               const ShaderModule* module, vk::ShaderModule code,
                                               vk::PipelineLayout layout, vk::PipelineCache cache,
                                               bool cached_only);
-// In the order of PipelinePart.
-[[nodiscard]] vk::Pipeline JoinPipelineParts(const GraphicContext&            graphics,
-                                             std::span<const vk::Pipeline, 4> parts,
-                                             vk::PipelineLayout               layout);
+// In the order of PipelinePart; a mesh shader has no vertex input.
+[[nodiscard]] vk::Pipeline JoinPipelineParts(const GraphicContext&         graphics,
+                                             std::span<const vk::Pipeline> parts,
+                                             vk::PipelineLayout            layout);
 
 // `spirv` when something needs a module's code after its compile; null otherwise.
 [[nodiscard]] std::shared_ptr<const std::vector<uint32_t>>
@@ -90,7 +94,7 @@ public:
 	};
 
 	PreparedPipelines(GraphicContext& graphics, vk::PipelineCache driver_cache,
-	                  const std::string& title_id);
+	                  const std::string& title_id, ShaderPrepare::ListModules modules);
 	~PreparedPipelines();
 	KYTY_CLASS_NO_COPY(PreparedPipelines);
 
@@ -131,7 +135,7 @@ private:
 	Part* GetPart(PipelinePart part, const GraphicsPipelineKey& key, const ShaderModule* module,
 	              bool compile, bool wait);
 	vk::PipelineLayout GetLayout(const Part& vertex, const Part& pixel);
-	void               Load(const std::filesystem::path& path);
+	void               Load(const std::filesystem::path& path, const std::string& title_id);
 	void               Report();
 	void               Alternate();
 
@@ -155,6 +159,8 @@ private:
 	std::array<uint64_t, 2>        m_frames {}; // Drawn whole and joined, at level 3.
 	std::array<uint64_t, 2>        m_card_ns {};
 	std::string                    m_last_report;
+	ShaderPrepare::ListModules     m_modules; // GPU thread.
+	ShaderPrepare::MissLog         m_misses;
 	std::jthread                   m_loader; // Last: ends before the rest goes.
 };
 

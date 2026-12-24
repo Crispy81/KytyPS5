@@ -547,7 +547,7 @@ vk::DescriptorSetLayout CreatePartSetLayout(const GraphicContext& graphics,
 
 vk::PipelineLayout CreatePartLayout(const GraphicContext& graphics, vk::DescriptorSetLayout vertex,
                                     vk::DescriptorSetLayout pixel) {
-	const vk::PushConstantRange push {PartPushStages, 0,
+	const vk::PushConstantRange push {PartPushStages(graphics), 0,
 	                                  ShaderRecompiler::IR::NativePushConstantSize};
 	std::array<vk::DescriptorSetLayout, 3> sets {};
 	sets[PartVertexSet]    = vertex;
@@ -582,6 +582,8 @@ vk::Pipeline CreatePipelinePart(const GraphicContext& graphics, PipelinePart par
 	vk::PipelineShaderStageCreateInfo stage {};
 	stage.module = code;
 	stage.pName  = "main";
+	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo mesh_subgroup_size {};
+	mesh_subgroup_size.requiredSubgroupSize = 32u;
 	vk::GraphicsPipelineCreateInfo info {};
 	info.pNext = &library;
 	info.flags = vk::PipelineCreateFlagBits::eLibraryKHR;
@@ -597,6 +599,12 @@ vk::Pipeline CreatePipelinePart(const GraphicContext& graphics, PipelinePart par
 		case PipelinePart::Vertex:
 			library.flags = vk::GraphicsPipelineLibraryFlagBitsEXT::ePreRasterizationShaders;
 			stage.stage   = vk::ShaderStageFlagBits::eVertex;
+			if (module != nullptr && module->info.stage == ShaderType::Mesh) {
+				stage.stage = vk::ShaderStageFlagBits::eMeshEXT;
+				if (module->info.wave_size == 32u && MeshWave32Enabled(graphics)) {
+					stage.pNext = &mesh_subgroup_size;
+				}
+			}
 			info.stageCount          = 1;
 			info.pViewportState      = &state.viewport;
 			info.pRasterizationState = &state.rasterizer;
@@ -625,7 +633,7 @@ vk::Pipeline CreatePipelinePart(const GraphicContext& graphics, PipelinePart par
 }
 
 vk::Pipeline JoinPipelineParts(const GraphicContext& graphics,
-                               std::span<const vk::Pipeline, 4> parts, vk::PipelineLayout layout) {
+                               std::span<const vk::Pipeline> parts, vk::PipelineLayout layout) {
 	vk::PipelineLibraryCreateInfoKHR libraries {};
 	libraries.libraryCount = static_cast<uint32_t>(parts.size());
 	libraries.pLibraries   = parts.data();

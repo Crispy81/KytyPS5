@@ -1411,8 +1411,15 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 
 void PipelineCache::UsePrepared() {
 	if (PreparedPipelines::Requested()) {
-		m_prepared = std::make_unique<PreparedPipelines>(m_graphics, m_driver_cache,
-		                                                 PipelineCacheTitleId());
+		m_prepared = std::make_unique<PreparedPipelines>(
+		    m_graphics, m_driver_cache, PipelineCacheTitleId(),
+		    [this](const ShaderPrepare::ModuleVisitor& visit) {
+			    for (const auto& [key, program]: m_program_cache) {
+				    for (const auto& module: program.modules) {
+					    visit(module.id, key.user_data_count, key.static_state);
+				    }
+			    }
+		    });
 	}
 }
 
