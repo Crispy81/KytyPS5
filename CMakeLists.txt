@@ -593,6 +593,13 @@ add_executable(memory_tracker_tests EXCLUDE_FROM_ALL
 target_link_libraries(memory_tracker_tests fmt::fmt common)
 target_include_directories(memory_tracker_tests PRIVATE ${inc_headers})
 
+add_executable(shader_files_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/ShaderFilesTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/shaderFiles.cpp"
+)
+target_link_libraries(shader_files_tests common fmt::fmt xxhash)
+target_include_directories(shader_files_tests PRIVATE ${inc_headers})
+
 add_executable(shader_vertex_metadata_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ShaderVertexMetadataTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/shaderVertexMetadata.cpp"
@@ -940,6 +947,7 @@ if(BUILD_TESTING)
 	add_test(NAME trinity_mode
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests> --trinity-only)
 	add_test(NAME psml COMMAND $<TARGET_FILE:psml_tests>)
+	add_test(NAME shader_files COMMAND $<TARGET_FILE:shader_files_tests>)
 	add_test(NAME pssr COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --pssr-only)
 	add_test(NAME guest_red_zone_patcher
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests> --red-zone-patcher-only)
@@ -1010,6 +1018,7 @@ if(BUILD_TESTING)
 		lru_cache_tests
 		common_tests
 		shader_vertex_metadata_tests
+		shader_files_tests
 		resource_materialization_tests
 		resource_tracking_tests
 		event_queue_lifetime_tests

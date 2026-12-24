@@ -20,6 +20,7 @@
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/shaderPrepare.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
@@ -1327,6 +1328,15 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 	InitializeDriverCache();
 	ShaderRecompiler::IR::SetSpecializationFailureSink(LogSpecializationFailure);
 	WarmUp(shader_store);
+	if (ShaderPrepare::Enabled()) {
+		ShaderPrepare::SetSource(m_graphics, [this](const ShaderPrepare::UsedVisitor& visit) {
+			for (const auto& [key, program]: m_program_cache) {
+				for (const auto& module: program.modules) {
+					visit(key.stage, key.hash, key.user_data_count, key.static_state, module);
+				}
+			}
+		});
+	}
 }
 
 PipelineCache::~PipelineCache() {

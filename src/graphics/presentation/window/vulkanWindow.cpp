@@ -430,6 +430,16 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	if (env_on("KYTY_ZERO_COPY") || env_on("KYTY_BDA_FALLBACK") || env_on("KYTY_BDA_READS")) {
 		graphics.external_memory_host_enabled = add(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
 	}
+	if (env_on("KYTY_PREPARE_SHADERS") &&
+	    HasExtension(available_extensions, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+	    HasExtension(available_extensions, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
+		vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT library {};
+		vk::PhysicalDeviceFeatures2                          query {.pNext = &library};
+		physical_device.getFeatures2(&query);
+		graphics.pipeline_library_enabled = library.graphicsPipelineLibrary == VK_TRUE &&
+		                                    add(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+		                                    add(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+	}
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
 	// Pixel shaders that export stencil (DB_SHADER_CONTROL stencil value export).
 	ShaderSetStencilExportSupported(add(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME));
@@ -679,7 +689,11 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    // its PS epilog cache only when this EXT feature is enabled and crashes in vkCmdDraw when
 	    // a depth- or stencil-writing fragment shader needs an epilog.
 	    vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT {.extendedDynamicState = VK_TRUE},
-	    vk::PhysicalDeviceFaultFeaturesEXT {.deviceFault = VK_TRUE}};
+	    vk::PhysicalDeviceFaultFeaturesEXT {.deviceFault = VK_TRUE},
+	    vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT {.graphicsPipelineLibrary = VK_TRUE}};
+	if (!graphics.pipeline_library_enabled) {
+		create.unlink<vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>();
+	}
 	if (!graphics.device_fault_enabled) create.unlink<vk::PhysicalDeviceFaultFeaturesEXT>();
 	if (!workgroup_layout.workgroupMemoryExplicitLayout) {
 		create.unlink<vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR>();

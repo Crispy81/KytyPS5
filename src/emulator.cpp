@@ -12,6 +12,7 @@
 #include "common/systemInfo.h"
 #include "common/threads.h"
 #include "common/titleGroups.h"
+#include "graphics/host_gpu/renderer/shaderPrepare.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/window.h"
 #include "kernel/fileSystem.h"
@@ -472,6 +473,11 @@ void Run(const RunOptions& options) {
 	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/hostapp");
 
 	MountSandboxDirs();
+
+	if (Libs::Graphics::ShaderPrepare::Enabled()) {
+		Libs::Graphics::ShaderPrepare::Run(options.app0_dir, title_id);
+		std::quick_exit(0);
+	}
 
 	Loader::AddContentLoad(options.addcont_dir, options.addcont, title_id);
 	auto* rt = Common::Singleton<Loader::RuntimeLinker>::Instance();
