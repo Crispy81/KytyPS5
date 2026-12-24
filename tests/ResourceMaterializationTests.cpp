@@ -139,6 +139,38 @@ Libs::Graphics::ShaderRecompiler::IR::Program MixedSamplerProgram() {
   return program;
 }
 
+// KYTY_SRT_AHEAD: a helper thread's materialization, with its working state in a context, must give
+// what the plain one gives and leave the shared plan alone.
+void CheckContextMatches(const Libs::Graphics::ShaderRecompiler::IR::ResourcePlan &plan,
+                         const Libs::Graphics::ShaderRecompiler::IR::SrtRuntime &runtime) {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  ResourceSnapshot expected, snapshot;
+  ResourceSpecialization expected_specialization, specialization;
+  Check(MaterializeResources(plan, runtime, expected, expected_specialization),
+        "plain materialization failed");
+  const auto scratch = plan.srt_scratch;
+  const auto keys = plan.material_keys;
+  SrtWalkContext context;
+  SetCurrentSrtWalkContext(&context);
+  const bool good = MaterializeResources(plan, runtime, snapshot, specialization);
+  context.failed = true;
+  ResourceSnapshot refused;
+  ResourceSpecialization refused_specialization;
+  const bool failed = !MaterializeResources(plan, runtime, refused, refused_specialization);
+  SetCurrentSrtWalkContext(nullptr);
+  Check(good && specialization == expected_specialization &&
+            snapshot.buffers == expected.buffers && snapshot.images == expected.images &&
+            snapshot.samplers == expected.samplers &&
+            snapshot.flattened_srt == expected.flattened_srt &&
+            snapshot.user_data == expected.user_data &&
+            snapshot.specialization_reads == expected.specialization_reads &&
+            snapshot.uniform_fill == expected.uniform_fill,
+        "materialization with a walk context differs from the plain one");
+  Check(plan.srt_scratch == scratch && plan.material_keys == keys,
+        "materialization with a walk context changed the shared plan");
+  Check(failed, "a failed walk context still gave resources");
+}
+
 void TestWalkerLoadsBypassSpecializationReader() {
   using namespace Libs::Graphics::ShaderRecompiler::IR;
   const uint32_t dword = 0x12345678;
@@ -156,6 +188,7 @@ void TestWalkerLoadsBypassSpecializationReader() {
   Check(snapshot.flattened_srt.size() == 1 &&
             snapshot.flattened_srt[0] == dword,
         "walker did not load the mapped SRT DWORD");
+  CheckContextMatches(plan, runtime);
 }
 
 void TestNativeNestedSrtRefresh() {
@@ -1433,6 +1466,7 @@ void TestIndirectImageSamplerClasses(bool mixed) {
             specialization.images[1].numeric_class ==
                 (mixed ? TextureNumericClass::Uint : TextureNumericClass::Float),
         "indirect image materialization rejected or changed a typed candidate");
+  CheckContextMatches(plan, runtime);
   const auto offset = specialization.images[0].indirect_mapping_offset;
   Check(snapshot.flattened_srt[offset] == 3u &&
             snapshot.flattened_srt[offset + 2u] == 0u &&

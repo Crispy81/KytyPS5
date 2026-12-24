@@ -2,6 +2,8 @@
 
 #include "common/alignment.h"
 
+#include <cstdio>
+
 namespace Libs::Graphics {
 namespace {
 
@@ -161,7 +163,16 @@ void ImageInfo::UpdateSize() {
 		                                          IsVolume() ? extent.depth : 1u,
 		                                          resources.levels,
 		                                          resources.layers};
-		EXIT_NOT_IMPLEMENTED(!TileGetTiledTextureLayout(description, surface, mip_layout.data()));
+		if (!TileGetTiledTextureLayout(description, surface, mip_layout.data())) {
+			std::fprintf(stderr,
+			             "Error: no tiled layout: addr=0x%010llx format=%u tile=%u %ux%ux%u "
+			             "levels=%u layers=%u\n",
+			             static_cast<unsigned long long>(data.address),
+			             static_cast<uint32_t>(guest_format), static_cast<uint32_t>(tile_mode),
+			             extent.width, extent.height, extent.depth, resources.levels,
+			             resources.layers);
+			EXIT_NOT_IMPLEMENTED(true);
+		}
 		tiling             = surface.texture;
 		first_tail_level   = surface.first_tail_level;
 		tiled_slice_stride = surface.block_slice_size;
@@ -181,6 +192,31 @@ void ImageInfo::UpdateSize() {
 			data.size = mip_layout[0].size = compact_size;
 		}
 	}
+}
+
+bool ImageInfo::WithoutLevels(uint32_t skip, ImageInfo& out) const {
+	// A lone level has a compact layout of its own.
+	if (!IsTiled() || IsVolume() || IsDepth() || samples != 1 || resources.layers != 1 ||
+	    skip > first_tail_level || skip + 2 > resources.levels) {
+		return false;
+	}
+	out                  = *this;
+	out.extent.width     = std::max(extent.width >> skip, 1u);
+	out.extent.height    = std::max(extent.height >> skip, 1u);
+	out.resources.levels = resources.levels - skip;
+	out.pitch            = 0;
+	out.data.size        = 0;
+	out.mip_layout       = {};
+	out.UpdateSize();
+	if (out.first_tail_level + skip != first_tail_level || out.data.size > data.size) {
+		return false;
+	}
+	for (uint32_t level = 0; level < out.resources.levels; ++level) {
+		if (out.mip_layout[level] != mip_layout[level + skip]) {
+			return false;
+		}
+	}
+	return true;
 }
 
 ImageLinearLayout ImageInfo::LinearLayout() const {

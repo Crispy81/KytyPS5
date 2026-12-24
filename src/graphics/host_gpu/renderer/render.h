@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "graphics/host_gpu/renderer/commandStream.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
@@ -11,7 +12,10 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <array>
+#include <memory>
+#include <source_location>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -101,7 +105,18 @@ public:
 	void BeginRendering(const RenderState& state) const;
 	void EndRendering() const;
 
-	[[nodiscard]] vk::CommandBuffer Handle() const noexcept { return m_buffer; }
+	// The command buffer itself, once the recording thread has made every queued call. It is the
+	// caller's until something goes to Stream() again.
+	[[nodiscard]] vk::CommandBuffer
+	Handle(const std::source_location& where = std::source_location::current()) const {
+		if (m_recorder != nullptr) {
+			m_recorder->Drain(where);
+		}
+		return m_buffer;
+	}
+	// For the commands of draws and dispatches: queued for the recording thread when there is one.
+	[[nodiscard]] CommandStream Stream() const { return {m_buffer, m_recorder.get()}; }
+	[[nodiscard]] CommandRecorder* Recorder() const noexcept { return m_recorder.get(); }
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
 	[[nodiscard]] HW::Context&      GetRegisters() const noexcept { return *m_registers; }
@@ -118,6 +133,11 @@ private:
 
 	void Begin();
 	void End() const;
+	// Rendering begins and ends in the queue while it holds commands, else directly.
+	[[nodiscard]] CommandStream RenderingStream() const {
+		return {m_buffer,
+		        m_recorder != nullptr && m_recorder->Recording() ? m_recorder.get() : nullptr};
+	}
 
 	RenderContext&      m_context;
 	GraphicContext&     m_graphics;
@@ -127,6 +147,7 @@ private:
 	HW::Context*        m_registers   = nullptr;
 	HW::UserConfig*     m_user_config = nullptr;
 	HW::Shader*         m_shaders     = nullptr;
+	std::unique_ptr<CommandRecorder> m_recorder; // KYTY_RECORD_THREAD
 
 	friend class CommandScheduler;
 };
@@ -148,6 +169,8 @@ public:
 	void ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request);
 
 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared);
+	void InspectBindings(const ShaderStageRuntime& runtime, const PreparedBindings& prepared);
+	void RefreshBindings(const ShaderStageRuntime& runtime, const PreparedBindings& prepared);
 	void                           FindBuffers(std::span<PreparedBindings* const> stages);
 	void                           RebindBuffers(PreparedBindings& bindings);
 	void                           RebindImages(PreparedBindings& bindings);
@@ -158,6 +181,16 @@ public:
 	                                            const ShaderRecompiler::IR::DescriptorValue& value);
 
 private:
+	[[nodiscard]] TextureBinding
+	ResolveTextureUncached(const ShaderRecompiler::IR::ImageResource&   resource,
+	                       const ShaderRecompiler::IR::DescriptorValue& value);
+	// KYTY_RESOLVE_MEMO: texture resolves by descriptor, valid while their stamps hold.
+	struct TextureMemo {
+		ShaderRecompiler::IR::DescriptorValue value;
+		TextureBinding                        binding;
+	};
+	std::unordered_map<uint64_t, TextureMemo> m_texture_memo;
+
 	// False, with nothing drawn, when the draw's indirect records need CPU counts.
 	bool DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args);
 	bool DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args);
@@ -190,10 +223,16 @@ private:
 	void                      BindRenderTarget(ImageId id);
 	void                      ResetBindings();
 	[[nodiscard]] bool        TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
-	                                                     const CommandBuffer&          buffer);
+	                                                     const CommandBuffer&          buffer,
+	                                                     const uint32_t* user_sgpr = nullptr);
 	[[nodiscard]] bool TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	                                        CommandBuffer& command, uint32_t group_x,
 	                                        uint32_t group_y, uint32_t group_z, uint32_t mode);
+	void                      BuildHtileFromDepth(CommandBuffer& buffer, const ShaderStageRuntime& stage);
+	void                      NoteHtileTileClears(CommandBuffer& buffer, const ShaderStageRuntime& stage);
+	void                      ApplyPendingTileClears(CommandBuffer& buffer, const RenderDepthInfo& depth);
+	void                      DrawTileClears(CommandBuffer& buffer, ImageId id, uint32_t layer,
+	                                         uint64_t address, uint64_t size);
 	[[nodiscard]] bool        Upscale(vk::CommandBuffer command, const Pssr::Request& request,
 	                                  Dlss::Inputs& inputs);
 
@@ -224,6 +263,13 @@ private:
 	vk::DescriptorSetLayout               m_pssr_descriptor_layout = nullptr;
 	vk::PipelineLayout                    m_pssr_pipeline_layout   = nullptr;
 	vk::Pipeline                          m_pssr_pipeline          = nullptr;
+	vk::DescriptorSetLayout               m_htile_descriptor_layout = nullptr;
+	vk::PipelineLayout                    m_htile_pipeline_layout   = nullptr;
+	vk::Pipeline                          m_htile_pipeline          = nullptr;
+	vk::DescriptorSetLayout               m_tile_clear_descriptor_layout = nullptr;
+	vk::PipelineLayout                    m_tile_clear_pipeline_layout   = nullptr;
+	// One pipeline per depth format.
+	std::vector<std::pair<vk::Format, vk::Pipeline>> m_tile_clear_pipelines;
 	std::vector<UpscalerContext>          m_upscaler_contexts;
 	std::array<MipStatsCounter, 256>      m_mip_stats {};
 

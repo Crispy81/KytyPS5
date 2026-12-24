@@ -1,8 +1,12 @@
 #include "common/hostException.h"
 #include "common/virtualMemory.h"
+#include "graphics/host_gpu/bdaReads.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
+#include "graphics/host_gpu/writeTimes.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -38,10 +42,12 @@
 
 namespace {
 
+using Libs::Graphics::BdaReads;
 using Libs::Graphics::GuestRange;
 using Libs::Graphics::MemoryTracker;
 using Libs::Graphics::PageManager;
 using Libs::Graphics::RangeSet;
+using Libs::Graphics::WriteTimes;
 using Libs::Graphics::TRACKER_ADDRESS_SIZE;
 
 void Check(bool value, const char *text) {
@@ -273,6 +279,115 @@ void MarkGpuModified(MemoryTracker &tracker, uint64_t address, uint64_t size) {
   tracker.ForEachUploadRange(
       address, size, true, [](uint64_t, uint64_t) noexcept {},
       []() noexcept {});
+}
+
+void TestWriteTimes() {
+  WriteTimes times;
+  // Random writes against a byte-per-address model.
+  std::array<uint64_t, 96> model{};
+  uint32_t seed = 12345;
+  const auto next = [&seed](uint32_t limit) {
+    seed = seed * 1664525u + 1013904223u;
+    return (seed >> 8u) % limit;
+  };
+  for (uint64_t tick = 1; tick <= 3000; ++tick) {
+    for (uint32_t i = next(3); i != 0; --i) {
+      const uint64_t begin = next(90);
+      const uint64_t size = 1 + next(6);
+      times.Bind(begin, size);
+      Check(times.Newest(begin, 1) == WriteTimes::Pending,
+            "a bound write has no tick yet");
+      std::fill_n(model.data() + begin, size, tick);
+    }
+    times.Record(tick);
+    if (next(16) == 0) {
+      // Merged neighbours may report a later finished tick, never an earlier one.
+      const uint64_t finished = tick - std::min<uint64_t>(tick, next(8));
+      times.Merge(finished);
+      for (auto &value : model) {
+        if (value != 0 && value <= finished) {
+          value = 1;
+        }
+      }
+    }
+    const uint64_t begin = next(90);
+    const uint64_t size = 1 + next(6);
+    uint64_t expected = 0;
+    bool known = true;
+    for (uint64_t i = begin; i < begin + size; ++i) {
+      known = known && model[i] != 0;
+      expected = std::max(expected, model[i]);
+    }
+    const uint64_t found = times.Newest(begin, size);
+    Check(known ? found >= expected && found != WriteTimes::Pending
+                : found == WriteTimes::Unknown,
+          "write time lookup matches the model");
+    Check(!known || expected == 1 || found == expected,
+          "an unfinished write keeps its own tick");
+  }
+}
+
+void TestBdaReads() {
+  using State = BdaReads::State;
+  using Use = BdaReads::Use;
+  constexpr uint32_t Observe = BdaReads::ObserveFrames;
+  constexpr uint32_t Hold = BdaReads::HoldFrames;
+  BdaReads reads;
+  std::vector<uint64_t> resumed;
+  const auto resume = [&resumed](uint64_t page) { resumed.push_back(page); };
+
+  Check(!reads.NoteRead(5, 0, resume) && reads.Check(5, 0) == Use::Unowned,
+        "a page without a buffer is not tracked");
+  reads.Own(4, 8, 10);
+  Check(!reads.HasChanges() && reads.Check(4, 10) == Use::Watching &&
+            reads.Check(4, 10 + Observe - 1) == Use::Watching &&
+            reads.Check(4, 10 + Observe) == Use::Unread,
+        "a page counts as unread only after the observation time");
+
+  // A read page loses its tag, is held, then is watched again.
+  Check(reads.NoteRead(5, 20, resume) && reads.StateOf(5) == State::Read &&
+            reads.TakeChanged() == std::vector<uint64_t>{5} && resumed.empty(),
+        "a read removes the tag");
+  Check(reads.Check(5, 20 + Hold - 1) == Use::Read && !reads.HasChanges() &&
+            reads.Check(5, 20 + Hold) == Use::Watching &&
+            reads.TakeChanged() == std::vector<uint64_t>{5} &&
+            reads.Check(5, 20 + Hold + Observe - 1) == Use::Watching,
+        "a held page is watched for the whole time again");
+
+  // A left-out page comes back on a read, a release and a keep, each time uploading again.
+  reads.Skip(4, 200);
+  reads.Skip(6, 200);
+  reads.Skip(7, 200);
+  Check(reads.SkippedCount() == 3 && reads.Check(4, 9000) == Use::Skipped &&
+            reads.TakeChanged() == std::vector<uint64_t>{4, 6, 7},
+        "skipped pages stay out");
+  Check(reads.NoteRead(4, 210, resume) && resumed == std::vector<uint64_t>{4} &&
+            reads.StateOf(4) == State::Read,
+        "a read brings a skipped page back");
+  reads.Release(0, 7, 220, resume);
+  Check(resumed == std::vector<uint64_t>{4, 6} && reads.StateOf(6) == State::Watched &&
+            reads.Check(6, 220 + Observe - 1) == Use::Watching,
+        "a release brings back only the pages in range");
+  reads.Keep(7, 8, 230, false, resume);
+  Check(resumed == std::vector<uint64_t>{4, 6, 7} && reads.SkippedCount() == 0 &&
+            reads.TakeChanged() == std::vector<uint64_t>{4, 6, 7},
+        "a keep brings a skipped page back");
+  Check(reads.NoteRead(7, 231, resume) && reads.StateOf(7) == State::Kept,
+        "a late report leaves a kept page alone");
+  reads.Skip(7, 232);
+  Check(reads.StateOf(7) == State::Kept && reads.Check(7, 230 + Hold) == Use::Watching,
+        "a held page cannot be skipped, but is watched again later");
+
+  // Kept for good: also under the next buffer.
+  reads.Keep(4, 5, 300, true, resume);
+  Check(reads.Check(4, 300 + 2 * Hold) == Use::Kept, "a page kept for good stays");
+  reads.Skip(6, 400);
+  reads.Disown(4, 8);
+  Check(reads.SkippedCount() == 0 && reads.StateOf(6) == State::None,
+        "a removed buffer leaves nothing skipped");
+  reads.Own(4, 8, 500);
+  Check(reads.StateOf(4) == State::Kept && reads.StateOf(6) == State::Watched,
+        "a new buffer keeps the page and watches the rest");
 }
 
 void TestRangeSet() {
@@ -1220,6 +1335,73 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size,
 
 } // namespace Libs::LibKernel::Memory
 
+void TestBatchedWriteFaults() {
+  constexpr uint64_t page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  constexpr uint64_t pages = 8;
+  auto *memory = Allocate(pages);
+  const auto base = reinterpret_cast<uint64_t>(memory);
+  {
+    TrackerHarness harness;
+    auto &tracker = harness.tracker;
+    uint64_t uploaded = 0;
+    const auto collect = [&] {
+      uploaded = 0;
+      tracker.ForEachUploadRange(
+          base, pages * page_size, false,
+          [&](uint64_t, uint64_t size) noexcept { uploaded += size / page_size; },
+          []() noexcept {});
+    };
+    const auto writable = [&](uint64_t page) {
+      return IsWritable(memory + page * page_size);
+    };
+    const auto fault = [&](uint64_t page, bool repeat, uint64_t sequential) {
+      Libs::Graphics::OpenedPages opened;
+      bool flushed = false;
+      tracker.InvalidatePage(
+          base + page * page_size, repeat, sequential, opened,
+          [&](uint64_t begin, uint64_t size) {
+            Check(begin <= base + page * page_size &&
+                      begin + size > base + page * page_size,
+                  "the queued span missed the faulting page");
+            Check(!writable(page), "a page opened before it was queued");
+          },
+          [&] { flushed = true; });
+      Check(!flushed, "a page without GPU data asked for a download");
+      return opened;
+    };
+    collect();
+    Check(uploaded == pages, "new pages were not all uploaded");
+
+    // Two pages written together, one that stays clean.
+    fault(1, true, 0);
+    fault(3, true, 0);
+    collect();
+    Check(uploaded == 2 && !writable(1) && !writable(3),
+          "written pages were not collected and closed");
+    Check(fault(1, true, 0).repeated == 1 && writable(1) && writable(3) && !writable(2),
+          "a fault did not open exactly the page written with it before");
+    collect();
+    Check(uploaded == 2, "an opened page was not uploaded");
+    // Its credit is used up: it has to fault again.
+    Check(fault(1, true, 0).repeated == 0 && !writable(3),
+          "a page opened more often than its level allows");
+    collect();
+
+    // Pages holding GPU data stay closed, whatever is written before them.
+    MarkGpuModified(tracker, base + 5 * page_size, page_size);
+    Check(fault(4, false, 3).sequential == 2 && writable(4) && !writable(5) && writable(6) &&
+              writable(7),
+          "a sequential run opened a page with GPU data");
+    Check(tracker.IsRegionGpuModified(base + 5 * page_size, page_size),
+          "a sequential run dropped a page's GPU data");
+    collect();
+    Check(uploaded == 3, "sequentially opened pages were not uploaded");
+    tracker.UnmarkRegionAsGpuModified(base + 5 * page_size, page_size);
+    tracker.MarkRegionAsCpuModified(base, pages * page_size);
+  }
+  Release(memory);
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && std::strcmp(argv[1], "--death") == 0) {
     RunDeathCase(argv[2]);
@@ -1230,6 +1412,8 @@ int main(int argc, char **argv) {
   }
   TestGuestRange();
   TestRangeSet();
+  TestWriteTimes();
+  TestBdaReads();
   TestQueriesDoNotRequireMappedOwnership();
   TestConcurrentRegionPublication();
   TestCpuDirtyUpload();
@@ -1246,6 +1430,7 @@ int main(int argc, char **argv) {
   TestDownloadDoesNotSerializeDisjointRegion();
   TestGpuUnmarkUsesRegionMask();
   TestFullRegionGpuUnmarkBatching();
+  TestBatchedWriteFaults();
   TestFatalPaths();
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
   TestFaultOnProtectedStack();

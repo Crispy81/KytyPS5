@@ -42,6 +42,8 @@ struct SrtRuntime {
 	uint64_t                  shader_base                = 0;
 	void*                     userdata                   = nullptr;
 	SrtMemoryReader           read_specialization_memory = nullptr;
+	// Reads callee shader code. Code is written by the CPU, so this may skip GPU synchronization.
+	SrtMemoryReader           read_code_memory = nullptr;
 	std::span<const uint32_t> workgroup_counts;
 	uint64_t                  indirect_args_address = 0;
 	ImageHeapSource*          image_heap            = nullptr;
@@ -82,6 +84,55 @@ bool WalkedImageActive(const ResourcePlan& plan, uint32_t image);
 // Length of the guest load at rip if it belongs to the walker running on this thread, else 0.
 // The exception handler completes such a load from the backing, else as a zero read.
 uint32_t SrtWalkerLoadLength(uint64_t rip);
+// When set before walkers compile, each walker load calls it instead of reading guest memory
+// directly, so loads of GPU-pending memory take no page fault (KYTY_SPEC_SRT).
+using SrtWalkerLoadHook = uint32_t (*)(uint64_t address);
+// The hook compiled walkers call, or nullptr when they load guest memory directly.
+[[nodiscard]] SrtWalkerLoadHook GetSrtWalkerLoadHook();
+void SetSrtWalkerLoadHook(SrtWalkerLoadHook hook);
+// Asked when a walker compiles and no hook is set: a hook for games without KYTY_SPEC_SRT
+// (KYTY_WALKER_HOOK), or nullptr for the plain load that the fault handler completes.
+using SrtWalkerLoadHookResolver = SrtWalkerLoadHook (*)();
+void SetSrtWalkerLoadHookResolver(SrtWalkerLoadHookResolver resolver);
+// KYTY_WALKER_INLINE (speed item 3c): pages the GPU thread found clean are read by the walker code
+// itself from their backing alias, without the hook call or a page fault. Filled and owned by the
+// GPU thread (kernel memory); an entry holds while both generation counters hold. Layout is read
+// by generated code: keep the offsets.
+struct SrtWalkerFastMemo {
+	struct Entry {
+		uint64_t page           = UINT64_MAX;
+		uint64_t generation     = 0;
+		uint64_t map_generation = 0;
+		uint64_t host           = 0; // Backing alias of the page; 0 means take the slow path.
+	};
+	static constexpr uint32_t Entries = 1024; // Power of two.
+	const uint64_t*           dirty_generation = nullptr; // offset 0
+	const uint64_t*           map_generation   = nullptr; // offset 8
+	uint64_t                  hits             = 0;       // offset 16
+	uint64_t                  reserved         = 0;
+	Entry                     entries[Entries] {};        // offset 32, 32 bytes each
+};
+// KYTY_SRT_AHEAD (speed plan step 1): while one is set on a thread, walks and materializations there
+// keep their working state in it instead of in the shared plan, load guest words through it (the
+// load hook must ask for it first) and stay silent about failures. The result is only a proposal:
+// the GPU thread checks every word it was made from before using it.
+struct SrtWalkContext {
+	// Longest table read whole; a longer one, probably from stale words, fails the walk.
+	static constexpr uint64_t MaxTableBytes = uint64_t {4} << 20u;
+
+	std::vector<uint64_t>                   scratch;
+	std::vector<uint32_t>                   material_keys;
+	std::vector<ResourcePlan::SelectorKeys> selector_keys;
+	uint32_t (*load)(void* userdata, uint64_t address) = nullptr;
+	void*                                   userdata     = nullptr;
+	bool                                    failed       = false; // Set by load or a table read.
+};
+[[nodiscard]] SrtWalkContext* CurrentSrtWalkContext();
+void                          SetCurrentSrtWalkContext(SrtWalkContext* context);
+
+// Returns the memo for a walk on this thread, or nullptr for the old path.
+using SrtWalkerFastMemoProvider = SrtWalkerFastMemo* (*)();
+void SetSrtWalkerFastMemoProvider(SrtWalkerFastMemoProvider provider);
 
 // Nonnegative affine coefficients: element zero is constant, remaining elements are
 // caller-selected leaves. Runtime range proofs must additionally exclude U32 wrap.

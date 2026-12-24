@@ -189,6 +189,58 @@ option(KYTY_BUILD_LAUNCHER "Build Qt launcher" ON)
 
 config_compiler_and_linker()
 
+# PS5 debug/fake packages (.pkg/.fpkg, src/common/pkgArchive.cpp, from MastaG/KytyPS5-Native PR 63):
+# Kraken blocks are decoded by the MIT oozextract decoder in 3rdparty/kyty_kraken, built with cargo.
+# Without cargo the build goes on without .pkg support.
+option(KYTY_ENABLE_PKG "Read PS5 debug/fake packages (.pkg/.fpkg) (requires cargo)" ON)
+set(KYTY_PKG_ENABLED FALSE)
+set(KYTY_KRAKEN_SOURCE_DIR "${KYTY_THIRD_PARTY_DIR}/kyty_kraken")
+if(KYTY_ENABLE_PKG)
+	find_program(KYTY_CARGO_EXECUTABLE NAMES cargo
+		HINTS "$ENV{HOME}/.cargo/bin" "$ENV{USERPROFILE}/.cargo/bin" "$ENV{CARGO_HOME}/bin")
+	if(KYTY_CARGO_EXECUTABLE)
+		set(KYTY_KRAKEN_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/kyty_kraken")
+		if(WIN32)
+			set(KYTY_KRAKEN_BUILT "${KYTY_KRAKEN_TARGET_DIR}/release/kyty_kraken.lib")
+			set(KYTY_KRAKEN_LIB "${KYTY_KRAKEN_TARGET_DIR}/kyty_kraken_out.lib")
+		else()
+			set(KYTY_KRAKEN_BUILT "${KYTY_KRAKEN_TARGET_DIR}/release/libkyty_kraken.a")
+			set(KYTY_KRAKEN_LIB "${KYTY_KRAKEN_TARGET_DIR}/libkyty_kraken_out.a")
+		endif()
+		file(GLOB_RECURSE KYTY_KRAKEN_SOURCES CONFIGURE_DEPENDS
+			"${KYTY_KRAKEN_SOURCE_DIR}/oozextract/src/*.rs"
+			"${KYTY_KRAKEN_SOURCE_DIR}/wrapper/src/*.rs"
+		)
+		add_custom_command(
+			OUTPUT "${KYTY_KRAKEN_LIB}"
+			COMMAND "${CMAKE_COMMAND}" -E make_directory "${KYTY_KRAKEN_TARGET_DIR}"
+			COMMAND "${KYTY_CARGO_EXECUTABLE}" build --release --locked
+				--manifest-path "${KYTY_KRAKEN_SOURCE_DIR}/wrapper/Cargo.toml"
+				--target-dir "${KYTY_KRAKEN_TARGET_DIR}"
+			COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${KYTY_KRAKEN_BUILT}" "${KYTY_KRAKEN_LIB}"
+			DEPENDS ${KYTY_KRAKEN_SOURCES}
+			COMMENT "Building kyty_kraken (oozextract)"
+			VERBATIM
+		)
+		add_custom_target(kyty_kraken_build DEPENDS "${KYTY_KRAKEN_LIB}")
+		add_library(kyty_kraken_lib STATIC IMPORTED GLOBAL)
+		set_target_properties(kyty_kraken_lib PROPERTIES IMPORTED_LOCATION "${KYTY_KRAKEN_LIB}")
+		add_dependencies(kyty_kraken_lib kyty_kraken_build)
+		if(WIN32)
+			# What the Rust standard library needs from Windows.
+			target_link_libraries(kyty_kraken_lib INTERFACE kernel32 advapi32 ntdll userenv ws2_32
+				bcrypt dbghelp synchronization)
+		elseif(LINUX)
+			find_package(Threads REQUIRED)
+			target_link_libraries(kyty_kraken_lib INTERFACE ${CMAKE_DL_LIBS} Threads::Threads m)
+		endif()
+		set(KYTY_PKG_ENABLED TRUE)
+		message(STATUS "PS5 PKG reader: enabled (cargo: ${KYTY_CARGO_EXECUTABLE})")
+	else()
+		message(WARNING "KYTY_ENABLE_PKG is ON but cargo was not found; building without .pkg support")
+	endif()
+endif()
+
 add_subdirectory("${KYTY_THIRD_PARTY_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/3rdparty")
 if(TARGET OpenAL AND CLANG)
 	function(kyty_patch_openal_source rel_path out_name search_str replace_str)
@@ -333,7 +385,7 @@ add_custom_command(
 	OUTPUT "${fault_buffer_shader_header}"
 	COMMAND ${CMAKE_COMMAND} -E make_directory "${gpu_tiler_generated_dir}"
 	COMMAND "${KYTY_GLSLANG_VALIDATOR}" -V --target-env vulkan1.3 -Os
-	        -DCACHING_PAGEBITS=14 -DMAX_PAGE_FAULTS=1024
+	        -DCACHING_PAGEBITS=14 -DMAX_PAGE_FAULTS=8192
 	        -o "${fault_buffer_shader_spv}" "${fault_buffer_shader_source}"
 	COMMAND ${CMAKE_COMMAND} -DINPUT=${fault_buffer_shader_spv} -DOUTPUT=${fault_buffer_shader_header}
 	        -DSYMBOL=FAULT_BUFFER_PROCESS_SPV -P "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
@@ -368,6 +420,9 @@ add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
 add_gpu_blit_shader(gpu_pssr_linear gpu_pssr_linear.comp)
 add_gpu_blit_shader(gpu_bvh_mirror gpu_bvh_mirror.comp)
 add_gpu_blit_shader(gpu_bvh_walk gpu_bvh_mirror.comp -DWALK=1)
+add_gpu_blit_shader(gpu_spec_guard gpu_spec_guard.comp)
+add_gpu_blit_shader(gpu_htile_from_depth gpu_htile_from_depth.comp)
+add_gpu_blit_shader(gpu_depth_from_htile gpu_depth_from_htile.frag)
 # At SPIR-V 1.6 glslang declares a task shader's workgroup size with LocalSizeId, which needs maintenance4.
 add_gpu_blit_shader(gpu_mesh_indirect gpu_mesh_indirect.task --target-env spirv1.5)
 list(APPEND kyty_emulator_src ${gpu_blit_shader_headers})
@@ -476,6 +531,14 @@ add_executable(archive_file_tests EXCLUDE_FROM_ALL
 target_link_libraries(archive_file_tests common ZArchive::zarchive)
 target_include_directories(archive_file_tests PRIVATE ${inc_headers})
 
+if(KYTY_PKG_ENABLED)
+	add_executable(pkg_archive_tests EXCLUDE_FROM_ALL
+		"${KYTY_TESTS_DIR}/PkgArchiveTests.cpp"
+	)
+	target_link_libraries(pkg_archive_tests common kyty_kraken_lib kyty_test_gtest)
+	target_include_directories(pkg_archive_tests PRIVATE ${inc_headers})
+endif()
+
 add_executable(trophy_system_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/TrophySystemTests.cpp"
 )
@@ -529,6 +592,13 @@ add_executable(memory_tracker_tests EXCLUDE_FROM_ALL
 )
 target_link_libraries(memory_tracker_tests fmt::fmt common)
 target_include_directories(memory_tracker_tests PRIVATE ${inc_headers})
+
+add_executable(shader_files_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/ShaderFilesTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/shaderFiles.cpp"
+)
+target_link_libraries(shader_files_tests common fmt::fmt xxhash)
+target_include_directories(shader_files_tests PRIVATE ${inc_headers})
 
 add_executable(shader_vertex_metadata_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ShaderVertexMetadataTests.cpp"
@@ -622,6 +692,12 @@ add_executable(occlusion_queries_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/OcclusionQueriesTests.cpp")
 target_link_libraries(occlusion_queries_tests common fmt::fmt Vulkan::Headers)
 target_include_directories(occlusion_queries_tests PRIVATE ${inc_headers})
+
+add_executable(command_recorder_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/CommandRecorderTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/commandRecorder.cpp")
+target_link_libraries(command_recorder_tests common fmt::fmt Vulkan::Headers kyty_test_gtest)
+target_include_directories(command_recorder_tests PRIVATE ${inc_headers})
 
 add_executable(ces_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CesTests.cpp")
 target_link_libraries(ces_tests common fmt::fmt SDL3::SDL3-static)
@@ -808,6 +884,9 @@ if(BUILD_TESTING)
 	add_test(NAME page_manager COMMAND $<TARGET_FILE:page_manager_tests>)
 	add_test(NAME build_flags COMMAND $<TARGET_FILE:build_flags_tests>)
 	add_test(NAME archive_file COMMAND $<TARGET_FILE:archive_file_tests>)
+	if(TARGET pkg_archive_tests)
+		add_test(NAME pkg_archive COMMAND $<TARGET_FILE:pkg_archive_tests>)
+	endif()
 	add_test(NAME trophy_system COMMAND $<TARGET_FILE:trophy_system_tests>)
 	add_test(NAME avplayer_file COMMAND $<TARGET_FILE:avplayer_file_tests>)
 	add_test(NAME vdecsw COMMAND $<TARGET_FILE:vdecsw_tests>)
@@ -831,6 +910,7 @@ if(BUILD_TESTING)
 	add_test(NAME png_enc COMMAND $<TARGET_FILE:png_enc_tests>)
 	add_test(NAME jpeg_dec COMMAND $<TARGET_FILE:jpeg_dec_tests>)
 	add_test(NAME jpeg_enc COMMAND $<TARGET_FILE:jpeg_enc_tests>)
+	add_test(NAME command_recorder COMMAND $<TARGET_FILE:command_recorder_tests>)
 	add_test(NAME occlusion_queries COMMAND $<TARGET_FILE:occlusion_queries_tests>)
 	add_test(NAME ces COMMAND $<TARGET_FILE:ces_tests>)
 	add_test(NAME save_data_dialog COMMAND $<TARGET_FILE:save_data_dialog_tests>)
@@ -867,6 +947,7 @@ if(BUILD_TESTING)
 	add_test(NAME trinity_mode
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests> --trinity-only)
 	add_test(NAME psml COMMAND $<TARGET_FILE:psml_tests>)
+	add_test(NAME shader_files COMMAND $<TARGET_FILE:shader_files_tests>)
 	add_test(NAME pssr COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --pssr-only)
 	add_test(NAME guest_red_zone_patcher
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests> --red-zone-patcher-only)
@@ -937,6 +1018,7 @@ if(BUILD_TESTING)
 		lru_cache_tests
 		common_tests
 		shader_vertex_metadata_tests
+		shader_files_tests
 		resource_materialization_tests
 		resource_tracking_tests
 		event_queue_lifetime_tests
@@ -956,6 +1038,7 @@ if(BUILD_TESTING)
 		jpeg_dec_tests
 		jpeg_enc_tests
 		occlusion_queries_tests
+		command_recorder_tests
 		ces_tests
 		save_data_dialog_tests
 		http_uri_parse_tests
@@ -984,6 +1067,36 @@ if(APPLE AND (CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64" OR
 endif()
 
 add_executable(kyty_emulator "${KYTY_SOURCE_DIR}/main.cpp" ${kyty_emulator_src})
+
+# The shader store keeps compiled shaders and pipelines across runs. Its key is a hash of the code
+# that produces or encodes its records (the recompiler, the shader input structures, the record
+# encoder and the pipeline key definitions), so builds that leave that code alone keep the store,
+# and changing it rebuilds the store. Pipeline creation, the texture cache and the renderer are
+# left out: pipelines are created again from their keys at start-up, and edits there used to throw
+# the whole store away, so every such build began with minutes of compiling. Editing an input
+# reruns this configure step, so the key cannot go stale.
+file(GLOB_RECURSE kyty_shader_store_inputs CONFIGURE_DEPENDS
+	"${KYTY_SOURCE_DIR}/graphics/shader/*.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/*.h"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/*.h"
+)
+file(GLOB kyty_shader_store_headers CONFIGURE_DEPENDS
+	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/*.h"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/vulkanCommon.h"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/pipelineSerialization.cpp"
+)
+list(APPEND kyty_shader_store_inputs ${kyty_shader_store_headers})
+list(SORT kyty_shader_store_inputs)
+set(kyty_shader_store_digests "")
+foreach(input IN LISTS kyty_shader_store_inputs)
+	file(SHA256 "${input}" digest)
+	string(APPEND kyty_shader_store_digests "${digest}")
+endforeach()
+string(SHA256 kyty_shader_store_hash "${kyty_shader_store_digests}")
+string(SUBSTRING "${kyty_shader_store_hash}" 0 15 kyty_shader_store_hash)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${kyty_shader_store_inputs})
+set_source_files_properties("${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/pipelineSerialization.cpp"
+	PROPERTIES COMPILE_DEFINITIONS "KYTY_SHADER_STORE_KEY=0x1${kyty_shader_store_hash}ull")
 configure_macos_guest_address_space(kyty_emulator)
 
 set(KYTY_TROPHY_UNLOCK_SOUND "${CMAKE_CURRENT_SOURCE_DIR}/assets/sounds/trophy-unlock.wav")

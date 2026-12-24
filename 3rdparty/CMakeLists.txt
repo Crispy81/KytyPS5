@@ -139,6 +139,7 @@ FetchContent_Declare(
 	GIT_SHALLOW FALSE
 	PATCH_COMMAND "${GIT_EXECUTABLE}" apply --ignore-whitespace
 		"${CMAKE_CURRENT_SOURCE_DIR}/patches/zarchive-reader.patch"
+		"${CMAKE_CURRENT_SOURCE_DIR}/patches/zarchive-writer.patch"
 	SOURCE_SUBDIR kyty-library-only
 )
 FetchContent_MakeAvailable(zstd zarchive_source)
@@ -157,7 +158,9 @@ add_library(zarchive STATIC
 add_library(ZArchive::zarchive ALIAS zarchive)
 target_include_directories(zarchive SYSTEM PUBLIC "${zarchive_source_SOURCE_DIR}/include")
 target_include_directories(zarchive PRIVATE "${zstd_SOURCE_DIR}/lib")
-target_link_libraries(zarchive PRIVATE libzstd_static)
+# The writer compresses blocks on all cores (patches/zarchive-writer.patch).
+find_package(Threads REQUIRED)
+target_link_libraries(zarchive PRIVATE libzstd_static Threads::Threads)
 target_compile_features(zarchive PRIVATE cxx_std_20)
 if(MSVC)
 	target_compile_options(zarchive PRIVATE /W0)

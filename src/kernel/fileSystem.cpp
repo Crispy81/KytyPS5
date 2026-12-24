@@ -192,6 +192,42 @@ static uint64_t ReadDirectory(File* file, void* buf, uint64_t count) {
 	return bytes;
 }
 
+// Reads into guest memory from the file's current position. The GPU caches write-protect the pages
+// they copy, and can do so again between InvalidateMemory and the host read. The host then refuses
+// the read instead of raising a fault the emulator can resolve, and the guest kept the old bytes
+// (The Last of Us Part I: rainbow colours from half-loaded color grading tables). Read what is
+// missing into a private buffer and copy it: the copy's faults reach the GPU caches.
+static uint32_t ReadIntoGuest(Common::File& f, void* buf, uint32_t size, uint64_t expected) {
+	constexpr uint32_t CHUNK = 1024u * 1024u;
+
+	const auto start = f.Tell();
+	uint32_t   done  = 0;
+	f.Read(buf, size, &done);
+	const auto wanted = static_cast<uint32_t>(std::min<uint64_t>(size, expected));
+	if (done >= wanted) {
+		return done;
+	}
+
+	static std::atomic<uint32_t> logged {0};
+	if (logged.fetch_add(1, std::memory_order_relaxed) < 64u) {
+		LOGF("FileRead: host read stopped at %u of %u bytes, pos=%" PRIu64
+		     " buf=0x%016" PRIx64 ": copying the rest\n",
+		     done, wanted, start, reinterpret_cast<uint64_t>(buf));
+	}
+	std::vector<uint8_t> chunk(std::min(CHUNK, wanted - done));
+	while (done < wanted) {
+		uint32_t read = 0;
+		f.Seek(start + done);
+		f.Read(chunk.data(), std::min(static_cast<uint32_t>(chunk.size()), wanted - done), &read);
+		if (read == 0) {
+			break;
+		}
+		std::memcpy(static_cast<uint8_t*>(buf) + done, chunk.data(), read);
+		done += read;
+	}
+	return done;
+}
+
 static int PosixToKernel(int posix_errno) {
 	return KERNEL_ERROR_UNKNOWN + posix_errno;
 }
@@ -711,8 +747,8 @@ int64_t KYTY_SYSV_ABI KernelRead(int d, void* buf, size_t nbytes) {
 	const auto remaining  = pos < file_size ? file_size - pos : 0;
 	Memory::InvalidateMemory(reinterpret_cast<uint64_t>(buf),
 	                         std::min<uint64_t>(nbytes, remaining));
-	uint32_t bytes_read = 0;
-	file->f.Read(buf, static_cast<uint32_t>(nbytes), &bytes_read);
+	const auto bytes_read =
+	    is_invalid ? 0u : ReadIntoGuest(file->f, buf, static_cast<uint32_t>(nbytes), remaining);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes_read);
 
 	file->mutex.Unlock();
@@ -838,9 +874,9 @@ int64_t KYTY_SYSV_ABI KernelPread(int d, void* buf, size_t nbytes, int64_t offse
 	    static_cast<uint64_t>(offset) < file_size ? file_size - static_cast<uint64_t>(offset) : 0;
 	Memory::InvalidateMemory(reinterpret_cast<uint64_t>(buf),
 	                         std::min<uint64_t>(nbytes, remaining));
-	uint32_t bytes_read = 0;
 	file->f.Seek(offset);
-	file->f.Read(buf, static_cast<uint32_t>(nbytes), &bytes_read);
+	const auto bytes_read =
+	    is_invalid ? 0u : ReadIntoGuest(file->f, buf, static_cast<uint32_t>(nbytes), remaining);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes_read);
 	file->f.Seek(pos);
 
@@ -941,8 +977,7 @@ int64_t KYTY_SYSV_ABI KernelPreadv(int d, const KernelIovec* iov, int iovcnt, in
 		}
 		const auto count = static_cast<uint32_t>(std::min<uint64_t>(buffer.iov_len, remaining));
 		Memory::InvalidateMemory(reinterpret_cast<uint64_t>(buffer.iov_base), count);
-		uint32_t bytes = 0;
-		file->f.Read(buffer.iov_base, count, &bytes);
+		const auto bytes = ReadIntoGuest(file->f, buffer.iov_base, count, remaining);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes);
 		bytes_read += bytes;
 		remaining -= bytes;

@@ -2,6 +2,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "gpu_tiler_shaders/gpu_tiler_demote_d16_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_depth_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_promote_d16_spv.h"
@@ -18,11 +19,15 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/helperPass.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <chrono>
+#include <cinttypes>
 #include <cstring>
 #include <limits>
 
@@ -47,7 +52,7 @@ TileManager::TileManager(GraphicContext& graphics, CommandScheduler& scheduler,
 	               nullptr};
 
 	vk::DescriptorSetLayoutCreateInfo descriptor_info {};
-	descriptor_info.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+	descriptor_info.flags        = HelperSetFlags();
 	descriptor_info.bindingCount = static_cast<uint32_t>(bindings.size());
 	descriptor_info.pBindings    = bindings.data();
 	RequireVulkanSuccess(m_graphics.device.createDescriptorSetLayout(&descriptor_info, nullptr,
@@ -64,6 +69,12 @@ TileManager::TileManager(GraphicContext& graphics, CommandScheduler& scheduler,
 	RequireVulkanSuccess(
 	    m_graphics.device.createPipelineLayout(&layout_info, nullptr, &m_pipeline_layout),
 	    "create TileManager pipeline layout");
+
+	if (PipelineFirstEnabled(PipelineFirstTiler)) {
+		for (uint32_t slot = 0; slot < PipelineCount; slot++) {
+			static_cast<void>(GetPipeline(slot));
+		}
+	}
 }
 
 TileManager::~TileManager() {
@@ -219,7 +230,11 @@ vk::Pipeline TileManager::GetPipeline(uint32_t slot) {
 	const uint32_t                   values[] {1u << element_index, direction_index};
 	const vk::SpecializationMapEntry entries[] {{0, 0, 4}, {1, 4, 4}};
 	const vk::SpecializationInfo     specialization {2, entries, sizeof(values), values};
+	const auto                       start = std::chrono::steady_clock::now();
 	m_pipelines[slot] = CreatePipeline(shaders[family_index], &specialization);
+	const std::chrono::duration<double, std::milli> elapsed =
+	    std::chrono::steady_clock::now() - start;
+	LOGF("Tiler pipeline created: slot=0x%x %.2f ms\n", slot, elapsed.count());
 	return m_pipelines[slot];
 }
 
@@ -296,14 +311,19 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 		    index == 2 ? vk::DescriptorType::eUniformBuffer : vk::DescriptorType::eStorageBuffer;
 		writes[index].pBufferInfo = &infos[index];
 	}
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0,
-	                             static_cast<uint32_t>(writes.size()), writes.data());
-	command.bindPipeline(vk::PipelineBindPoint::eCompute, GetPipeline(tiling.pipeline_slot));
+	const bool new_pipeline = m_pipelines[tiling.pipeline_slot] == nullptr;
+	BindHelperPass(m_scheduler, command, vk::PipelineBindPoint::eCompute,
+	               GetPipeline(tiling.pipeline_slot), m_descriptor_layout, m_pipeline_layout,
+	               static_cast<uint32_t>(writes.size()), writes.data());
 	const uint64_t groups   = (uint64_t {tiling.num_texels} + 63u) / 64u;
 	const uint32_t groups_y = static_cast<uint32_t>(
 	    (groups + limits.maxComputeWorkGroupCount[0] - 1u) / limits.maxComputeWorkGroupCount[0]);
 	const uint32_t groups_x = static_cast<uint32_t>((groups + groups_y - 1u) / groups_y);
 	EXIT_NOT_IMPLEMENTED(groups_y > limits.maxComputeWorkGroupCount[1]);
+	m_scheduler.NoteGpuPipeline(m_pipelines[tiling.pipeline_slot], false,
+	                            !BoundTablesEnabled());
+	m_scheduler.MarkGpuWork(new_pipeline ? "host-tile-new" : "host-tile", tiling.pipeline_slot,
+	                        tiling.num_texels, source_offset, target_offset, target_capacity);
 	command.dispatch(groups_x, groups_y, 1);
 
 	barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite;
@@ -311,6 +331,20 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
 	                        vk::PipelineStageFlagBits::eAllCommands, {}, 0, nullptr, 1,
 	                        &barriers[1], 0, nullptr);
+}
+
+// Names the texture behind a very large conversion buffer; a wrong descriptor shows up here too.
+static void LogLargeConversion(const char* kind, const ImageInfo& info, uint64_t linear_size) {
+	static std::atomic<uint32_t> logged {0};
+	if (linear_size < 256ull * 1024 * 1024 ||
+	    logged.fetch_add(1, std::memory_order_relaxed) >= 64) {
+		return;
+	}
+	LOGF("Large texture %s: addr=0x%016" PRIx64 " size=0x%" PRIx64 " linear=0x%" PRIx64
+	     " %s %ux%ux%u mips=%u layers=%u\n",
+	     kind, info.data.address, info.data.size, linear_size,
+	     vk::to_string(info.pixel_format).c_str(), info.extent.width, info.extent.height,
+	     info.extent.depth, info.resources.levels, info.resources.layers);
 }
 
 TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
@@ -322,6 +356,7 @@ TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
 		           : TransformColor(source, info.GetColorTransform(), true);
 	}
 	const auto linear_capacity = info.LinearSize();
+	LogLargeConversion("upload", info, linear_capacity);
 	const auto tiling  = Prepare(false, info.data.size, linear_capacity, info, 0, tiled_offset, 0);
 	auto scratch = GetScratchBuffer(linear_capacity, tiled);
 	Record(tiled, tiled_offset, info.data.size, scratch.buffer, 0, scratch.size, tiling);
@@ -341,6 +376,7 @@ void TileManager::TileImage(Image& image, std::span<const vk::BufferImageCopy> r
                             uint32_t levels) {
 	EXIT_IF(regions.empty());
 	const auto linear_capacity = image.info.LinearSize(levels);
+	LogLargeConversion("write-back", image.info, linear_capacity);
 	// Reserve stream parameters before recording the image download.
 	const auto tiling =
 	    Prepare(true, tiled_capacity, linear_capacity, image.info, levels, 0, tiled_offset);
@@ -504,7 +540,8 @@ void TileManager::ConvertD16(Result source, Result target, D16Direction directio
 				writes[index].descriptorType  = vk::DescriptorType::eStorageBuffer;
 				writes[index].pBufferInfo     = &infos[index];
 			}
-			command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0,
+			SetHelperDescriptors(m_scheduler, command, vk::PipelineBindPoint::eCompute,
+			                     m_descriptor_layout, m_pipeline_layout,
 			                             static_cast<uint32_t>(writes.size()), writes.data());
 			Conversion push {};
 			push.src_base    = source_binding.base;
@@ -515,6 +552,7 @@ void TileManager::ConvertD16(Result source, Result target, D16Direction directio
 			push.target_pitch = static_cast<uint32_t>(layout.target_row_stride);
 			command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
 			                      sizeof(push), &push);
+			m_scheduler.MarkGpuWork("host-d16", static_cast<uint64_t>(direction), layer, groups_x, rows);
 			command.dispatch(static_cast<uint32_t>(groups_x), rows, 1);
 			row += rows;
 		}
@@ -575,8 +613,9 @@ void TileManager::TransformColor(Result input, Result output, ColorTransform tra
 	    vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
 	    vk::PipelineStageFlagBits::eComputeShader, {}, 0, nullptr, 2, barriers, 0, nullptr);
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_color_transform);
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0,
-	                             static_cast<uint32_t>(writes.size()), writes.data());
+	SetHelperDescriptors(m_scheduler, command, vk::PipelineBindPoint::eCompute,
+	                     m_descriptor_layout, m_pipeline_layout,
+	                     static_cast<uint32_t>(writes.size()), writes.data());
 	Conversion push {};
 	push.src_base        = input_binding.base;
 	push.dst_base        = output_binding.base;
@@ -585,6 +624,7 @@ void TileManager::TransformColor(Result input, Result output, ColorTransform tra
 	push.to_host         = to_host;
 	command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
 	                      &push);
+	m_scheduler.MarkGpuWork("host-color", static_cast<uint64_t>(transform), pixels);
 	command.dispatch((pixels + 63u) / 64u, 1, 1);
 	barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite;
 	barriers[1].dstAccessMask = vk::AccessFlagBits::eTransferRead;
@@ -642,13 +682,15 @@ vk::Buffer TileManager::CheckColorClear(Result metadata, uint64_t stride, uint32
 	                        vk::PipelineStageFlagBits::eComputeShader, {}, 1, &barrier, 0, nullptr,
 	                        0, nullptr);
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_color_clear);
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0,
-	                             static_cast<uint32_t>(writes.size()), writes.data());
+	SetHelperDescriptors(m_scheduler, command, vk::PipelineBindPoint::eCompute,
+	                     m_descriptor_layout, m_pipeline_layout,
+	                     static_cast<uint32_t>(writes.size()), writes.data());
 	const Check push {source.base,
 	                  static_cast<uint32_t>((metadata.size - stride * (slices - 1)) / 4),
 	                  static_cast<uint32_t>(stride / 4), keys, expand};
 	command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
 	                      &push);
+	m_scheduler.MarkGpuWork("host-clear-check", slices);
 	command.dispatch(slices, 1, 1);
 	barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
 	barrier.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;

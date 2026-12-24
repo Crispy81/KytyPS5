@@ -7,6 +7,7 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/helperPass.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/upscaler/dlss.h"
@@ -18,6 +19,7 @@
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
 #include "graphics/presentation/window/windowInternal.h"
+#include "graphics/shader/shader.h"
 #include "kernel/memory.h"
 #include "libs/controller.h"
 #include "loader/systemContent.h"
@@ -25,6 +27,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <algorithm>
+#include <cstdlib>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -410,7 +413,45 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	       image_atomic_int64, conditional_rendering, barycentric, compute_derivatives,
 	       acceleration_structure, ray_query, cooperative_matrix, float8] = supported;
 	graphics.memory_budget_ext_enabled = add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+	// Device-loss diagnostics, where the driver offers them.
+	vk::PhysicalDeviceFaultFeaturesEXT fault_features {};
+	if (HasExtension(available_extensions, VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
+		vk::PhysicalDeviceFeatures2 fault_query {.pNext = &fault_features};
+		physical_device.getFeatures2(&fault_query);
+	}
+	graphics.device_fault_enabled =
+	    fault_features.deviceFault == VK_TRUE && add(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+	// KYTY_ZERO_COPY=1: guest buffers import the guest's own memory.
+	// KYTY_BDA_FALLBACK=1: BDA pages without a buffer read imported guest memory.
+	const auto env_on = [](const char* name) {
+		const char* text = std::getenv(name);
+		return text != nullptr && *text != '\0' && *text != '0';
+	};
+	graphics.buffer_marker_enabled =
+	    env_on("KYTY_GPU_MARKERS") && add(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+	if (std::getenv("KYTY_DUMP_ISA") != nullptr) add(VK_AMD_SHADER_INFO_EXTENSION_NAME);
+	// KYTY_BDA_READS: pages left out of the uploads read it too.
+	if (env_on("KYTY_ZERO_COPY") || env_on("KYTY_BDA_FALLBACK") || env_on("KYTY_BDA_READS")) {
+		graphics.external_memory_host_enabled = add(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+	}
+	if ((env_on("KYTY_PREPARE_SHADERS") || env_on("KYTY_PIPELINE_HALVES")) &&
+	    HasExtension(available_extensions, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+	    HasExtension(available_extensions, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
+		vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT library {};
+		vk::PhysicalDeviceFeatures2                          query {.pNext = &library};
+		physical_device.getFeatures2(&query);
+		graphics.pipeline_library_enabled = library.graphicsPipelineLibrary == VK_TRUE &&
+		                                    add(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+		                                    add(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+		vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT properties {};
+		vk::PhysicalDeviceProperties2 properties_query {.pNext = &properties};
+		physical_device.getProperties2(&properties_query);
+		graphics.pipeline_library_fast_linking =
+		    properties.graphicsPipelineLibraryFastLinking == VK_TRUE;
+	}
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
+	// Pixel shaders that export stencil (DB_SHADER_CONTROL stencil value export).
+	ShaderSetStencilExportSupported(add(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME));
 	const bool extended_dynamic_state = add(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
 	if (!add(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME)) {
 		supported.unlink<vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR>();
@@ -511,6 +552,11 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	EXIT_NOT_IMPLEMENTED(!(properties11.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eVote));
 	graphics.physical_device_properties = properties2.properties;
 	graphics.max_push_descriptors       = push_descriptor.maxPushDescriptors;
+	// No room for pushed descriptors: guest pipelines get ordinary set layouts.
+	if (BoundTablesEnabled()) {
+		graphics.max_push_descriptors = 0;
+		LOGF("Descriptor tables: bound sets only\n");
+	}
 	graphics.mesh_shader_properties     = mesh_properties;
 	LOGF("Select device: %s\n", graphics.physical_device_properties.deviceName.data());
 
@@ -614,6 +660,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	auto features13                = WindowContext::RequiredVulkan13Features();
 	features13.robustImageAccess   = supported13.robustImageAccess;
 	features13.subgroupSizeControl = graphics.compute_subgroup_size_control_enabled;
+	features13.pipelineCreationCacheControl = supported13.pipelineCreationCacheControl;
+	graphics.pipeline_cache_control_enabled =
+	    supported13.pipelineCreationCacheControl == VK_TRUE;
 	if (fsr) {
 		device_features.shaderInt16            = supported2.features.shaderInt16;
 		features12.shaderFloat16               = supported12.shaderFloat16;
@@ -656,7 +705,13 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    // The renderer only uses the Vulkan 1.3 core dynamic states, but RADV (Mesa 26.3) creates
 	    // its PS epilog cache only when this EXT feature is enabled and crashes in vkCmdDraw when
 	    // a depth- or stencil-writing fragment shader needs an epilog.
-	    vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT {.extendedDynamicState = VK_TRUE}};
+	    vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT {.extendedDynamicState = VK_TRUE},
+	    vk::PhysicalDeviceFaultFeaturesEXT {.deviceFault = VK_TRUE},
+	    vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT {.graphicsPipelineLibrary = VK_TRUE}};
+	if (!graphics.pipeline_library_enabled) {
+		create.unlink<vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>();
+	}
+	if (!graphics.device_fault_enabled) create.unlink<vk::PhysicalDeviceFaultFeaturesEXT>();
 	if (!workgroup_layout.workgroupMemoryExplicitLayout) {
 		create.unlink<vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR>();
 	}

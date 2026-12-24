@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "common/logging/log.h"
 
+#include <string>
 #include <string_view>
 
 namespace Common {
@@ -11,6 +12,10 @@ namespace Common {
 [[noreturn]] void DbgExitHandler(char const* file, int line, std::string_view text);
 [[noreturn]] void DbgExitIfHandler(char const* expr, char const* file, int line);
 [[noreturn]] void DbgNotImplementedHandler(char const* expr, char const* file, int line);
+
+// Calls function(context). A fatal error it raises on this thread returns false with the error's text
+// instead of ending the process. Nothing is unwound: what the call held stays held, locks included.
+bool RunRecoverable(void (*function)(void*), void* context, std::string& message);
 
 } // namespace Common
 

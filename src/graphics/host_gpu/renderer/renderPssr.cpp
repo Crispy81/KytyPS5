@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+#include "graphics/host_gpu/renderer/helperPass.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/upscaler/fsr.h"
@@ -41,6 +42,14 @@ RenderExecutor::~RenderExecutor() {
 	device.destroyPipeline(m_pssr_pipeline, nullptr);
 	device.destroyPipelineLayout(m_pssr_pipeline_layout, nullptr);
 	device.destroyDescriptorSetLayout(m_pssr_descriptor_layout, nullptr);
+	device.destroyPipeline(m_htile_pipeline, nullptr);
+	device.destroyPipelineLayout(m_htile_pipeline_layout, nullptr);
+	device.destroyDescriptorSetLayout(m_htile_descriptor_layout, nullptr);
+	for (const auto& entry: m_tile_clear_pipelines) {
+		device.destroyPipeline(entry.second, nullptr);
+	}
+	device.destroyPipelineLayout(m_tile_clear_pipeline_layout, nullptr);
+	device.destroyDescriptorSetLayout(m_tile_clear_descriptor_layout, nullptr);
 }
 
 bool RenderExecutor::Upscale(vk::CommandBuffer command, const Pssr::Request& request,
@@ -88,7 +97,7 @@ bool RenderExecutor::Upscale(vk::CommandBuffer command, const Pssr::Request& req
 }
 
 void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request) {
-	m_context.GetCommandScheduler().PopPendingOperations();
+	m_context.GetCommandScheduler().BeginGuestWork();
 	Common::LockGuard lock(m_context.GetMutex());
 	ShaderTextureResource input_descriptor {}, output_descriptor {};
 	std::copy_n(request.input, 8, input_descriptor.fields);
@@ -258,7 +267,7 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 		    vk::DescriptorSetLayoutBinding {1, vk::DescriptorType::eStorageImage, 1,
 		                                    vk::ShaderStageFlagBits::eCompute}};
 		vk::DescriptorSetLayoutCreateInfo descriptor_info {};
-		descriptor_info.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+		descriptor_info.flags = HelperSetFlags();
 		descriptor_info.bindingCount = bindings.size();
 		descriptor_info.pBindings = bindings.data();
 		RequireVulkanSuccess(graphics.device.createDescriptorSetLayout(
@@ -289,9 +298,9 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 		                                 : vk::DescriptorType::eStorageImage;
 		writes[i].pImageInfo = &images[i];
 	}
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pssr_pipeline_layout,
-	                             0, writes.size(), writes.data());
-	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_pssr_pipeline);
+	BindHelperPass(m_context.GetCommandScheduler(), command, vk::PipelineBindPoint::eCompute,
+	               m_pssr_pipeline, m_pssr_descriptor_layout, m_pssr_pipeline_layout,
+	               static_cast<uint32_t>(writes.size()), writes.data());
 	command.pushConstants(m_pssr_pipeline_layout, vk::ShaderStageFlagBits::eCompute,
 	                      0, sizeof(parameters), &parameters);
 	command.dispatch((parameters.output_size[0] + 7) / 8,

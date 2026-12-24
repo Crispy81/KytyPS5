@@ -3,6 +3,8 @@
 #include "common/logging/log.h"
 #include "common/parallelFor.h"
 #include "common/stringUtils.h"
+#include "graphics/host_gpu/renderer/computePipeline.h"
+#include "graphics/host_gpu/renderer/pipelineParts.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
@@ -41,9 +43,14 @@ struct Frame {
 	uint64_t checksum        = 0; // XXH3 of the compressed bytes.
 };
 
-// Changes with every build, so records never meet code that encodes them differently. Zero when
-// the executable cannot be found.
+// Changes whenever the code that encodes records changes, so records never meet code that
+// encodes them differently. Builds made with CMake take a hash of that code
+// (KYTY_SHADER_STORE_KEY), which keeps the store across unrelated builds; otherwise it is the
+// executable's time, zero when the executable cannot be found.
 uint64_t BuildStamp() {
+#ifdef KYTY_SHADER_STORE_KEY
+	return KYTY_SHADER_STORE_KEY;
+#else
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	std::array<wchar_t, 32768> name {};
 	GetModuleFileNameW(nullptr, name.data(), static_cast<DWORD>(name.size()));
@@ -59,6 +66,7 @@ uint64_t BuildStamp() {
 	std::error_code error;
 	const auto      time = std::filesystem::last_write_time(path, error).time_since_epoch().count();
 	return error ? 0 : static_cast<uint64_t>(time);
+#endif
 }
 
 // What every record depends on besides its own fields; empty when the build is unknown.
@@ -67,11 +75,23 @@ std::vector<uint8_t> StoreHeader(const GraphicContext& graphics) {
 	if (stamp == 0) {
 		return {};
 	}
-	Writer header;
-	IoAll(header, stamp, SpirvProfile(graphics),
+	// Bump when pipelineCache.cpp changes what it passes to the recompiler; that file is not part
+	// of the build stamp, so pipeline-creation edits keep the store.
+	constexpr uint32_t CompileInputsVersion = 1;
+	Writer             header;
+	IoAll(header, stamp, CompileInputsVersion, SpirvProfile(graphics),
 	      graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize);
 	return std::move(header.bytes);
 }
+
+} // namespace
+
+uint64_t ShaderBuildKey(const GraphicContext& graphics) {
+	const auto header = StoreHeader(graphics);
+	return header.empty() ? 0 : XXH3_64bits(header.data(), header.size());
+}
+
+namespace {
 
 // Record fields, shared by writing and reading.
 template <class S, class Key> void IoKey(S& io, Key& key) {
@@ -80,8 +100,10 @@ template <class S, class Key> void IoKey(S& io, Key& key) {
 }
 
 template <class S, class Module> void IoModule(S& io, Module& stage) {
-	// The handle comes from the SPIR-V; stored programs have no function code.
-	auto& [id, handle, info, specialization, function_code, rect_parameters, mesh_task] = stage;
+	// The handle comes from the SPIR-V, which has a field of its own in the record; stored programs
+	// have no function code.
+	auto& [id, handle, info, specialization, function_code, rect_parameters, mesh_task, spirv] =
+	    stage;
 	IoAll(io, id, info, specialization, rect_parameters, mesh_task);
 }
 
@@ -181,7 +203,15 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 	for (const auto* module: modules | std::views::values) {
 		if (module != nullptr && module->info.stage == ShaderType::Compute) {
 			jobs.emplace_back([this, module, &pipeline = m_compute_pipelines[module->id]] {
-				CreatePipelineInternal(m_graphics, pipeline, *module, m_driver_cache);
+				CreateComputeLayouts(m_graphics, pipeline, *module);
+				if (m_prepared != nullptr) {
+					pipeline.pipeline = m_prepared->Compute(pipeline.pipeline_layout, *module);
+				}
+				if (!pipeline.pipeline) {
+					pipeline.pipeline = CreateComputePipeline(m_graphics, pipeline.pipeline_layout,
+					                                          ComputePipelineSource(*module),
+					                                          m_driver_cache);
+				}
 			});
 		}
 	}
@@ -243,6 +273,7 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 				return false;
 			}
 			module.module = CompileSPV(spirv, m_graphics.device);
+			module.spirv  = KeepSpirv(spirv);
 			program->second.modules.push_back(std::move(module));
 			break;
 		}
@@ -326,7 +357,16 @@ bool PipelineCache::CreateGraphicsPipeline(Pipeline& pipeline, const GraphicsPip
 		}
 		stages[i] = found->second;
 	}
-	CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+	const int level = m_prepared != nullptr ? PreparedPipelines::Level(m_graphics) : 0;
+	if (level < 2 ||
+	    !m_prepared->Join(pipeline, key, stages, PreparedPipelines::Compile::Always)) {
+		CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+	} else if (level == 3) {
+		Pair pair {.joined = pipeline};
+		CreatePipelineInternal(m_graphics, pair.whole, key, stages, m_driver_cache);
+		std::scoped_lock lock(m_pairs_mutex);
+		m_pairs.emplace(&pipeline, pair);
+	}
 	return true;
 }
 

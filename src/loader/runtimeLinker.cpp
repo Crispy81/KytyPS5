@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/faultProfile.h"
 #include "common/file.h"
 #include "common/fpEnv.h"
 #include "common/hostException.h"
@@ -14,6 +15,7 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "kernel/fileSystem.h"
@@ -25,6 +27,7 @@
 #include "loader/symbolDatabase.h"
 #include "loader/x64InstructionEmulator.h"
 
+#include <chrono>
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -32,8 +35,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
+#include <fmt/printf.h>
 #include <magic_enum.hpp>
 #include <memory>
+#include <string>
 #include <vector>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -622,8 +627,92 @@ static bool IsReadableRange(uint64_t addr, uint64_t size) {
 	return true;
 }
 
+// The instruction and up to six return addresses from the guest's frame pointers.
+static Libs::LibKernel::Memory::HistoryCallers
+GuestCallers(const Common::HostException::ExceptionInfo& info) {
+	Libs::LibKernel::Memory::HistoryCallers callers {};
+	callers[0]  = info.exception_address;
+	auto frame = info.rbp;
+	for (size_t i = 1; i < callers.size(); i++) {
+		if ((frame & 7u) != 0 || frame < info.rsp || frame - info.rsp > 0x100000u ||
+		    !IsReadableRange(frame, 16)) {
+			break;
+		}
+		const auto* slots = reinterpret_cast<const uint64_t*>(frame);
+		callers[i]        = slots[1];
+		if (slots[0] <= frame) {
+			break;
+		}
+		frame = slots[0];
+	}
+	return callers;
+}
+
+// Host modules at the faulting instruction and at the return addresses left on the stack, as
+// module+offset, so a crash inside a driver or system DLL names it. Stale slots may appear too.
+static std::string HostModuleTrace(const Common::HostException::ExceptionInfo& info) {
+	std::string text;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	const auto add = [&](const char* label, uint64_t address) {
+		HMODULE module = nullptr;
+		if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+		                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		                       reinterpret_cast<LPCSTR>(address), &module) == 0) {
+			return false;
+		}
+		char path[MAX_PATH] {};
+		GetModuleFileNameA(module, path, MAX_PATH - 1);
+		const char* slash = std::strrchr(path, '\\');
+		text += fmt::sprintf("%s %s+0x%x\n", label, slash != nullptr ? slash + 1 : path,
+		                     address - reinterpret_cast<uint64_t>(module));
+		return true;
+	};
+	add("host pc:", info.exception_address);
+	int found = 0;
+	for (uint64_t slot = info.rsp & ~uint64_t {7}; slot < info.rsp + 0x2000 && found < 40;
+	     slot += sizeof(uint64_t)) {
+		if (!IsReadableRange(slot, sizeof(uint64_t))) {
+			break;
+		}
+		found += add("host stack:", *reinterpret_cast<const uint64_t*>(slot)) ? 1 : 0;
+	}
+#else
+	(void)info;
+#endif
+	return text;
+}
+
+namespace {
+// KYTY_PERF_LOG: SRT walker loads that fault (games without the walker hook, e.g. TLOU1), every 5 s.
+void NoteWalkerFault() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_PERF_LOG");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	if (!enabled) return;
+	thread_local uint64_t faults = 0;
+	thread_local auto     last   = std::chrono::steady_clock::now();
+	faults++;
+	if ((faults & 1023u) != 0u) return;
+	const auto now     = std::chrono::steady_clock::now();
+	const auto seconds = std::chrono::duration<double>(now - last).count();
+	if (seconds < 5.0) return;
+	LOGF("WalkerFaults: %.0f/s\n", static_cast<double>(faults) / seconds);
+	faults = 0;
+	last   = now;
+}
+} // namespace
+
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
+
+	if (info->type == Common::HostException::ExceptionType::SingleStep) {
+		if (Libs::LibKernel::Memory::PageHistoryEnabled() &&
+		    Libs::LibKernel::Memory::NoteGuestBlockWrite(info->native_context, GuestCallers(*info))) {
+			return true;
+		}
+		return Libs::LibKernel::Memory::HandleGpuStep(info->native_context);
+	}
 
 	if (info->type == Common::HostException::ExceptionType::IllegalInstruction &&
 	    Loader::X64InstructionEmulator::TryEmulate(info->native_context)) {
@@ -632,6 +721,12 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 	}
 
 	if (info->type == Common::HostException::ExceptionType::AccessViolation) {
+		if (Common::FaultProfile::Enabled() &&
+		    Common::FaultProfile::HandleProbe(info->access_violation_vaddr)) {
+			return true;
+		}
+		Common::FaultProfile::Scope profile(info->access_violation_vaddr, info->exception_address);
+		const Common::FaultProfile::InstructionScope instruction(info->exception_address);
 		using CoreAccess = Common::HostException::AccessViolationType;
 		using GpuAccess  = Libs::Graphics::PageFaultAccess;
 		GpuAccess access;
@@ -641,12 +736,21 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			case CoreAccess::Execute: access = GpuAccess::Execute; break;
 			case CoreAccess::Unknown: return false;
 		}
+		{
+			using FaultKind       = Common::FaultProfile::Kind;
+			const bool gpu_thread = Libs::Graphics::GuestGpu::IsGpuThread();
+			profile.SetKind(access == GpuAccess::Write
+			                    ? (gpu_thread ? FaultKind::GpuThreadWrite : FaultKind::GameWrite)
+			                    : (gpu_thread ? FaultKind::GpuThreadRead : FaultKind::GameRead));
+		}
 		if (const auto length = Libs::Graphics::ShaderRecompiler::IR::SrtWalkerLoadLength(
 		        info->exception_address)) {
 			// The backing serves an SRT walker load, so false sharing with GPU-written bytes
 			// needs no readback. Otherwise the load retries once its fault is handled, or
 			// reads zero.
 			uint32_t value = 0;
+			NoteWalkerFault();
+			profile.SetKind(Common::FaultProfile::Kind::WalkerLoad);
 			if (!Libs::LibKernel::Memory::TryReadBufferBacking(info->r10, &value, sizeof(value)) &&
 			    Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
@@ -655,7 +759,13 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length, value);
 			return true;
 		}
-		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
+		if (Libs::LibKernel::Memory::PageHistoryCovers(info->access_violation_vaddr, 1)) {
+			Libs::LibKernel::Memory::NoteGuestFault(access == GpuAccess::Write,
+			                                        info->access_violation_vaddr,
+			                                        GuestCallers(*info), info->native_context);
+		}
+		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr,
+		                                            info->native_context)) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
 			return true;
 		}
@@ -669,9 +779,10 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 				std::snprintf(thread_name, sizeof(thread_name), "(unnamed guest thread)");
 			}
 		}
-		std::printf("--- Guest fault context ---\n");
-		std::printf("thread: %s\n", thread_name);
-		std::printf("rax=%016" PRIx64 " rbx=%016" PRIx64 " rcx=%016" PRIx64 " rdx=%016" PRIx64 "\n"
+		std::string text;
+		text += fmt::sprintf("--- Guest fault context ---\n");
+		text += fmt::sprintf("thread: %s\n", thread_name);
+		text += fmt::sprintf("rax=%016" PRIx64 " rbx=%016" PRIx64 " rcx=%016" PRIx64 " rdx=%016" PRIx64 "\n"
 		            "rsi=%016" PRIx64 " rdi=%016" PRIx64 " rbp=%016" PRIx64 " rsp=%016" PRIx64 "\n"
 		            "r8 =%016" PRIx64 " r9 =%016" PRIx64 " r10=%016" PRIx64 " r11=%016" PRIx64 "\n"
 		            "r12=%016" PRIx64 " r13=%016" PRIx64 " r14=%016" PRIx64 " r15=%016" PRIx64 "\n",
@@ -680,20 +791,24 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		            info->r14, info->r15);
 		if (IsReadableRange(info->exception_address - 48, 96)) {
 			const auto* code = reinterpret_cast<const uint8_t*>(info->exception_address - 48);
-			std::printf("code (pc-48 .. pc+48, fault at byte 48):");
+			text += fmt::sprintf("code (pc-48 .. pc+48, fault at byte 48):");
 			for (int i = 0; i < 96; i++) {
-				std::printf("%s%02x", (i % 16 == 0) ? "\n " : " ", code[i]);
+				text += fmt::sprintf("%s%02x", (i % 16 == 0) ? "\n " : " ", static_cast<unsigned>(code[i]));
 			}
-			std::printf("\n");
+			text += fmt::sprintf("\n");
 		}
 		if (IsReadableRange(info->rsp, 32 * sizeof(uint64_t))) {
 			const auto* stack = reinterpret_cast<const uint64_t*>(info->rsp);
-			std::printf("stack:");
+			text += fmt::sprintf("stack:");
 			for (int i = 0; i < 32; i++) {
-				std::printf("%s %016" PRIx64, (i % 4 == 0) ? "\n " : "", stack[i]);
+				text += fmt::sprintf("%s %016" PRIx64, (i % 4 == 0) ? "\n " : "", stack[i]);
 			}
-			std::printf("\n");
+			text += fmt::sprintf("\n");
 		}
+		text += HostModuleTrace(*info);
+		// The log file too: a game started from the launcher has no console to read.
+		LOGF("%s", text.c_str());
+		std::fputs(text.c_str(), stdout);
 		std::fflush(stdout);
 	}
 	EXIT("Unhandled host exception: type=%u code=%u pc=0x%016" PRIx64
@@ -999,6 +1114,40 @@ uint8_t* RuntimeLinker::TlsGetAddr(Program* program) {
 		dtv[index] = AllocateTlsBlock(program->tls, program->tls.image_size);
 	}
 	return dtv[index].ptr;
+}
+
+// KYTY_UNPIN_FLASH_JOBS=1: Naughty Dog's KickAdvanceFlashMovieJobs(bool) lets any job worker run its
+// jobs (mask 0x1fff), or only worker 6 (mask 0x40) when the argument is true. FlashKickAdvance later
+// waits for those jobs while holding the movie list's spin lock. When worker 6 has meanwhile started
+// a job that spins on that lock, neither can go on and the game freezes for good (ull_21). Writing
+// the general mask in both cases lets an idle worker finish the jobs.
+static void UnpinFlashJobs(uint64_t address, uint64_t size) {
+	const char* text = std::getenv("KYTY_UNPIN_FLASH_JOBS");
+	if (text == nullptr || text[0] != '1') {
+		return;
+	}
+	constexpr uint8_t code[] = {
+	    0x41, 0xbe, 0xff, 0x1f, 0x00, 0x00, // mov     r14d, 0x1fff
+	    0xbf, 0x20, 0x1c, 0x00, 0x00,       // mov     edi, 0x1c20
+	    0xba, 0x80, 0x00, 0x00, 0x00,       // mov     edx, 0x80
+	    0x8d, 0x48, 0x03,                   // lea     ecx, [rax + 3]
+	    0x84, 0xc0,                         // test    al, al
+	    0xb8, 0x40, 0x00, 0x00, 0x00,       // mov     eax, 0x40
+	    0x4c, 0x0f, 0x45, 0xf0,             // cmovne  r14, rax
+	};
+	constexpr size_t mask_offset = 22;
+	auto*            begin       = reinterpret_cast<uint8_t*>(address);
+	auto*            end         = begin + size;
+	auto* const      found       = std::search(begin, end, std::begin(code), std::end(code));
+	// Anything but exactly one match is not the code this was written for.
+	if (found == end ||
+	    std::search(found + 1, end, std::begin(code), std::end(code)) != end) {
+		LOGF("Flash jobs: pinning code not found, left unchanged\n");
+		return;
+	}
+	const uint32_t any_worker = 0x1fff;
+	std::memcpy(found + mask_offset, &any_worker, sizeof(any_worker));
+	Log::WriteToConsoleAndLog("Flash jobs: any worker may run them now\n");
 }
 
 void RuntimeLinker::PatchGuestCode(uint64_t address, uint64_t size) {
@@ -1679,6 +1828,7 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 
 			if (Common::VirtualMemory::IsExecute(mode)) {
 				PatchGuestCode(segment_addr, segment_memory_size);
+				UnpinFlashJobs(segment_addr, segment_file_size);
 				executable_segments.emplace_back(segment_addr, segment_file_size);
 			}
 

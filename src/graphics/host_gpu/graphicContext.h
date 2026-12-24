@@ -6,6 +6,8 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/vulkanCommon.h" // IWYU pragma: export
 
+#include <string>
+#include <unordered_map>
 #include <map>
 #include <mutex>
 #include <span>
@@ -19,6 +21,21 @@ struct VulkanImage;
 
 inline constexpr uint32_t VULKAN_TARGET_API_VERSION = VK_API_VERSION_1_3;
 
+// KYTY_KEEP_FREED=<sum>, to find what is freed while the GPU still reads it: nothing of these
+// kinds is ever destroyed or used again, so memory runs out after some minutes.
+enum class Freed : uint32_t { Buffers = 1, Images = 2, DescriptorPools = 4, CommandBuffers = 8 };
+bool KeepsFreed(Freed kind);
+
+// KYTY_LATE_GC: device memory in use and the levels the caches start to free at (pressure) and free
+// hard at (critical), from the driver's current budget.
+struct GcLevels {
+	uint64_t budget   = 0;
+	uint64_t used     = 0; // Without pooled images.
+	uint64_t slack    = 0; // Free space inside the allocator's blocks, part of used.
+	uint64_t pressure = 0;
+	uint64_t critical = 0;
+};
+
 struct GraphicContext {
 	vk::Instance                       instance                              = nullptr;
 	vk::DebugUtilsMessengerEXT         debug_messenger                       = nullptr;
@@ -27,7 +44,19 @@ struct GraphicContext {
 	vk::PhysicalDeviceMemoryProperties physical_device_memory_properties     = {};
 	vk::Device                         device                                = nullptr;
 	VmaAllocator                       allocator                             = nullptr;
+	// KYTY_IMAGE_POOL: the creation key of each live image that may be pooled when deleted.
+	std::unordered_map<VmaAllocation, std::string> m_pool_keys;
 	bool                               memory_budget_ext_enabled             = false;
+	// VK_EXT_device_fault: on device loss, the driver reports why (fault addresses, vendor info).
+	bool                               device_fault_enabled                  = false;
+	// VK_AMD_buffer_marker, only for KYTY_GPU_MARKERS.
+	bool                               buffer_marker_enabled                 = false;
+	// VK_EXT_graphics_pipeline_library, only for KYTY_PREPARE_SHADERS and KYTY_PIPELINE_HALVES.
+	bool                               pipeline_library_enabled              = false;
+	// Its parts join without compiling.
+	bool                               pipeline_library_fast_linking         = false;
+	bool                               pipeline_cache_control_enabled        = false;
+	bool                               external_memory_host_enabled          = false;
 	bool                               compute_subgroup_size_control_enabled = false;
 	bool                               shader_image_int64_atomics_enabled    = false;
 	bool                               attachment_feedback_loop_enabled      = false;
@@ -119,7 +148,26 @@ struct GraphicContext {
 		bool     device_local = false;
 	};
 	[[nodiscard]] uint32_t GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS> heaps) const;
-	[[nodiscard]] bool     CreateImage(const vk::ImageCreateInfo& info, VulkanImage& image);
+	// `reusable`: the caller overwrites every texel before reading any (KYTY_IMAGE_POOL may then hand
+	// it an image that still holds another image's contents). `clears_recycled`: the caller clears
+	// the image when it comes back with `recycled` set (KYTY_TARGET_POOL).
+	[[nodiscard]] bool     CreateImage(const vk::ImageCreateInfo& info, VulkanImage& image,
+	                                   bool reusable = false, bool clears_recycled = false);
+	// Device memory of deleted images kept for reuse.
+	[[nodiscard]] uint64_t GetPooledImageBytes() const;
+	// Frees them; false when there were none.
+	bool                   FreePooledImages() const;
+	// KYTY_REQUIRE_VRAM on a discrete GPU: images and device-local buffers use system memory only
+	// when video memory stays full after the pooled images are freed.
+	[[nodiscard]] bool     RequiresVideoMemory() const;
+	[[nodiscard]] bool     IsInSystemMemory(VmaAllocation allocation) const;
+	// Counts a new device-local buffer when it got system memory.
+	void                   NoteDeviceBuffer(VmaAllocation allocation, uint64_t size) const;
+	// KYTY_LIVE_BUDGET: the caches set their collection levels from the driver's current budget,
+	// keeping room for the largest single allocation seen (TLOU Part II: 0.4-5 GB requests).
+	static void            NoteLargeRequest(uint64_t bytes);
+	[[nodiscard]] static uint64_t LargestRequest();
+	[[nodiscard]] GcLevels GetGcLevels() const;
 	void                   DeleteImage(VulkanImage& image);
 
 	uint32_t screen_width  = 0;
@@ -151,6 +199,7 @@ struct VulkanImage {
 	uint32_t                      layers      = 1;
 	uint32_t                      mip_levels  = 1;
 	uint32_t                      samples     = 1;
+	bool                          recycled    = false; // Holds a deleted image's texels.
 	vk::ImageUsageFlags           usage       = {};
 	vk::ImageCreateFlags          flags       = {};
 	vk::Image                     image       = nullptr;

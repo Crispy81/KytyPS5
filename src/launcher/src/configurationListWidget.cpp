@@ -1147,15 +1147,25 @@ void ConfigurationListWidget::remove_save_data() {
 	}
 }
 
+// A PS5 package (.pkg/.fpkg) is converted to a .zar beside it; folders are compressed.
+static bool IsPackage(const QString& base) {
+	return GameContent::IsArchive(base) &&
+	       (base.endsWith(QStringLiteral(".pkg"), Qt::CaseInsensitive) ||
+	        base.endsWith(QStringLiteral(".fpkg"), Qt::CaseInsensitive));
+}
+
 void ConfigurationListWidget::compress_game() {
 	auto* item = static_cast<ConfigurationItem*>(m_ui->cfgs_list->currentItem());
 	if (item == nullptr) {
 		return;
 	}
 
-	const auto base    = item->GetInfo().basedir;
-	const auto archive = base + QStringLiteral(".zar");
-	const auto title   = tr("Compress to ZAR");
+	const auto base       = item->GetInfo().basedir;
+	const bool is_package = IsPackage(base);
+	const auto archive    = is_package ? QFileInfo(base).absolutePath() + QLatin1Char('/') +
+	                                      QFileInfo(base).completeBaseName() + QStringLiteral(".zar")
+	                                   : base + QStringLiteral(".zar");
+	const auto title      = is_package ? tr("Convert to ZAR") : tr("Compress to ZAR");
 	if (QFileInfo::exists(archive)) {
 		QMessageBox::warning(this, title,
 		                     tr("%1 already exists.").arg(QDir::toNativeSeparators(archive)));
@@ -1173,7 +1183,7 @@ void ConfigurationListWidget::compress_game() {
 	connect(watcher, &QFutureWatcher<bool>::progressValueChanged, progress,
 	        &QProgressDialog::setValue);
 	connect(watcher, &QFutureWatcher<bool>::finished, this,
-	        [this, progress, watcher, canceled, base, archive, title] {
+	        [this, progress, watcher, canceled, base, archive, title, is_package] {
 		        // finished can arrive inside the modal dialog's setValue event processing.
 		        progress->deleteLater();
 		        watcher->deleteLater();
@@ -1183,6 +1193,22 @@ void ConfigurationListWidget::compress_game() {
 				            this, title,
 				            tr("Could not compress %1.").arg(QDir::toNativeSeparators(base)));
 			        }
+			        return;
+		        }
+		        if (is_package) {
+			        if (QMessageBox::Yes ==
+			                QMessageBox::question(
+			                    this, title,
+			                    tr("Created %1.\n\nDelete the original package %2?")
+			                        .arg(QDir::toNativeSeparators(archive),
+			                             QDir::toNativeSeparators(base)),
+			                    QMessageBox::Yes | QMessageBox::No, QMessageBox::No) &&
+			            !QFile::remove(base)) {
+				        QMessageBox::warning(
+				            this, title,
+				            tr("Could not remove %1.").arg(QDir::toNativeSeparators(base)));
+			        }
+			        ScanGameDirectory();
 			        return;
 		        }
 		        if (QMessageBox::Yes ==
@@ -1367,7 +1393,10 @@ void ConfigurationListWidget::ShowContextMenu(QTreeWidgetItem* witem) {
 		const auto& base = item->GetInfo().basedir;
 		action_open_folder->setDisabled(!QDir(base).exists() && !GameContent::IsArchive(base));
 		action_view_trophies->setDisabled(!has_trophy_data);
-		action_compress->setDisabled(item->IsRunning() || !QDir(base).exists());
+		action_compress->setDisabled(item->IsRunning() || (!QDir(base).exists() && !IsPackage(base)));
+		if (IsPackage(base)) {
+			action_compress->setText(tr("Convert to ZAR..."));
+		}
 		action_remove_save_data->setDisabled(item->IsRunning() || save_data_dirs.isEmpty());
 		action_edit->setDisabled(item->IsRunning());
 		action_delete->setDisabled(item->IsRunning() || !item->GetInfo().custom_settings);

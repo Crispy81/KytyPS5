@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <atomic>
+#include <source_location>
 
 namespace Libs::Graphics {
 
@@ -29,7 +30,8 @@ public:
 	[[nodiscard]] vk::Semaphore Handle() const noexcept { return m_semaphore; }
 
 	void Refresh();
-	void Wait(uint64_t tick);
+	// KYTY_HOST_PROFILE: blocking waits are summed by caller and thread (GpuWaitBy lines).
+	void Wait(uint64_t tick, std::source_location where = std::source_location::current());
 
 private:
 	GraphicContext&       m_graphics;

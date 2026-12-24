@@ -26,6 +26,11 @@ public:
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
 	void               MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size);
 	void               UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size);
+	// Zero copy: the GPU writes the guest's own bytes. While a write is pending its pages are
+	// GPU-modified (no CPU access); once it completes they become CPU-modified, which leaves them
+	// open, as nothing needs uploading.
+	void               MarkRegionGpuWritten(uint64_t vaddr, uint64_t size);
+	void               ReleaseGpuWritten(uint64_t vaddr, uint64_t size);
 	// Removes protection from a range and flushes GPU-owned data when required.
 	template <typename Flush>
 	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush) noexcept {
@@ -40,6 +45,24 @@ public:
 					return true;
 				}
 				manager->ChangeState<DirtySource::Cpu, true>(offset, bytes);
+				return false;
+			}();
+			if (should_flush) {
+				on_flush();
+			}
+		});
+	}
+	// InvalidateRegion for a CPU write fault in one page; see RegionManager::OpenForWrite.
+	template <typename Queue, typename Flush>
+	void InvalidatePage(uint64_t vaddr, bool repeat, uint64_t sequential, OpenedPages& opened,
+	                    Queue&& queue, Flush&& on_flush) noexcept {
+		Iterate<false>(vaddr, 1, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			const bool should_flush = [&] {
+				std::scoped_lock lock(manager->lock);
+				if (manager->IsModified<DirtySource::Gpu>(offset, bytes)) {
+					return true;
+				}
+				manager->OpenForWrite(offset, repeat, sequential, opened, queue);
 				return false;
 			}();
 			if (should_flush) {

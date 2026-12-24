@@ -18,6 +18,11 @@ namespace Libs::Graphics {
 
 struct ShaderStageRuntime;
 
+// KYTY_INSPECT_SHADERS, KYTY_INSPECT_ALWAYS: whether this shader's work is logged now.
+[[nodiscard]] bool InspectingShader(uint64_t hash);
+// KYTY_SKIP_WORK=<hex hash>[,...]: draws and dispatches using these shaders are dropped.
+[[nodiscard]] bool SkippingWork(uint64_t hash);
+
 struct TextureBinding {
 	ImageId                    image_id;
 	vk::ImageView              image_view = nullptr;
@@ -52,6 +57,15 @@ struct PreparedBindings {
 	vk::DescriptorBufferInfo              shader_data_buffer;
 	vk::DescriptorBufferInfo              shared_memory;
 	std::vector<uint32_t>                 shader_data;
+	// KYTY_BIND_REUSE: the constants last uploaded for this stage and where they went.
+	struct Upload {
+		std::vector<uint32_t>    data;
+		vk::DescriptorBufferInfo buffer;
+		uint64_t                 tick     = 0;
+		uint64_t                 position = 0;
+	};
+	Upload srt_upload;
+	Upload data_upload;
 };
 
 [[nodiscard]] vk::DescriptorType

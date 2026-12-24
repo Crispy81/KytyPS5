@@ -7,7 +7,9 @@
 #include "common/hostException.h"
 #include "common/logging/log.h"
 #include "common/singleton.h"
+#include "common/sleepStats.h"
 #include "common/stringUtils.h"
+#include "common/threadUsage.h"
 #include "common/threads.h"
 #include "common/timer.h"
 #include "kernel/memory.h"
@@ -21,6 +23,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <deque>
@@ -171,8 +174,16 @@ static uint64_t KernelHostTscFrequency() {
 static constexpr uint64_t GUEST_TSC_FREQUENCY = 1600000000;
 
 uint64_t KernelGuestTscMultiplier() {
-	static const uint64_t multiplier =
-	    ((GUEST_TSC_FREQUENCY << 32u) + KernelHostTscFrequency() / 2) / KernelHostTscFrequency();
+	static const uint64_t multiplier = [] {
+		const auto exact = ((GUEST_TSC_FREQUENCY << 32u) + KernelHostTscFrequency() / 2) /
+		                   KernelHostTscFrequency();
+		const auto scale = Config::GuestTimeScale();
+		if (scale == 1.0) {
+			return exact;
+		}
+		LOGF("Guest time scale: %g\n", scale);
+		return static_cast<uint64_t>(static_cast<double>(exact) * scale);
+	}();
 	return multiplier;
 }
 
@@ -399,6 +410,7 @@ struct PthreadPrivate {
 	uintptr_t             guest_host_rsp;
 	uintptr_t             guest_host_rbp;
 	uint64_t              cond_sequence = 0;
+	std::optional<int>    host_priority; // last one set on the host thread, under native_mutex
 	std::condition_variable cond_cv;
 	std::atomic<uint64_t> pending_signal_mask {0};
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -510,11 +522,61 @@ static void SchedulerBackoffOnce() {
 }
 
 // A guest signal queued as a special user APC runs only when the sleep returns.
-static void SleepNanoInSlices(uint64_t nanoseconds) {
+static void SleepSlices(uint64_t nanoseconds, uint64_t start) {
 	constexpr uint64_t slice_nanos = static_cast<uint64_t>(SIGNAL_APC_POLL_MICROS) * 1000ull;
-	const auto         start       = Common::SteadyNs();
 	for (uint64_t slept = 0; slept < nanoseconds; slept = Common::SteadyNs() - start) {
 		Common::Thread::SleepNano(std::min(nanoseconds - slept, slice_nanos));
+	}
+}
+
+// KYTY_SLEEP_YIELD: what a zero-length sleep does, which games poll with while they wait for
+// another thread. 0 (default): return at once. 1: give the core to another ready thread. 2: that,
+// and a thread that keeps polling for a while without a longer gap rests briefly each time.
+static uint32_t SleepYieldMode() {
+	static const uint32_t mode = [] {
+		const char* text = std::getenv("KYTY_SLEEP_YIELD");
+		return text == nullptr ? 0u : static_cast<uint32_t>(std::strtoul(text, nullptr, 10));
+	}();
+	return mode;
+}
+
+static void SleepZero(uint64_t now) {
+	// A poll loop that found nothing for this long is waiting for something slow.
+	constexpr uint64_t poll_nanos = 200'000;
+	constexpr uint64_t gap_nanos  = 20'000;
+	constexpr uint64_t rest_nanos = 50'000;
+	const auto         mode       = SleepYieldMode();
+	if (mode == 0) {
+		return;
+	}
+	if (mode >= 2) {
+		thread_local uint64_t poll_start = 0;
+		thread_local uint64_t last       = 0;
+		if (now - last > gap_nanos) {
+			poll_start = now;
+		}
+		if (now - poll_start > poll_nanos) {
+			Common::SleepStats::g_rests.fetch_add(1, std::memory_order_relaxed);
+			Common::Thread::SleepNano(rest_nanos);
+			last = Common::SteadyNs();
+			return;
+		}
+		SchedulerBackoffOnce();
+		last = Common::SteadyNs();
+		return;
+	}
+	SchedulerBackoffOnce();
+}
+
+static void SleepNanoInSlices(uint64_t nanoseconds, uint64_t caller) {
+	const auto start = Common::SteadyNs();
+	if (nanoseconds == 0) {
+		SleepZero(start);
+	} else {
+		SleepSlices(nanoseconds, start);
+	}
+	if (Common::HostProfile::Enabled()) {
+		Common::SleepStats::Add(nanoseconds, Common::SteadyNs() - start, caller);
 	}
 }
 
@@ -3174,6 +3236,7 @@ static void* RunThread(void* arg) {
 	os_thread_id = GetHostThreadId();
 #endif
 	thread->host_thread_id = os_thread_id;
+	Common::ThreadUsage::NameCurrentThread(thread->name.c_str());
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 	// A thread created inside a guest signal handler starts with the dispatch signal blocked.
 	Common::HostException::SetGuestSignalDispatchBlocked(false);
@@ -3259,6 +3322,7 @@ int KYTY_SYSV_ABI PthreadCreate(Pthread* thread, const PthreadAttr* attr,
 		created_thread->pending_signal_mask.store(0, std::memory_order_relaxed);
 		created_thread->detached        = created_thread->attr->detached;
 		created_thread->unique_id       = -1;
+		created_thread->host_priority.reset();
 		created_thread->state           = PthreadState::Running;
 
 		result =
@@ -3474,9 +3538,9 @@ int KYTY_SYSV_ABI PthreadGetprio(Pthread thread, int* prio) {
 	return OK;
 }
 
+// Games call this thousands of times a second, so it logs nothing and leaves the host thread
+// alone when its priority would not change.
 int KYTY_SYSV_ABI PthreadSetprio(Pthread thread, int prio) {
-	PRINT_NAME();
-
 	if (thread == nullptr) {
 		return KERNEL_ERROR_ESRCH;
 	}
@@ -3486,31 +3550,31 @@ int KYTY_SYSV_ABI PthreadSetprio(Pthread thread, int prio) {
 		return KERNEL_ERROR_ESRCH;
 	}
 
-	sched_param param {};
-	int         pol = 0;
-
-	int result = pthread_getschedparam(thread->p, &pol, &param);
-
-	if (result != 0) {
-		return KERNEL_ERROR_EINVAL;
+	int host_priority = 0;
+	if (prio <= 478) {
+		host_priority = +2;
+	} else if (prio >= 733) {
+		host_priority = -2;
 	}
+
+	if (thread->host_priority != host_priority) {
+		sched_param param {};
+		int         pol = 0;
+
+		if (pthread_getschedparam(thread->p, &pol, &param) != 0) {
+			return KERNEL_ERROR_EINVAL;
+		}
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	if (prio <= 478) {
-		param.sched_priority = +2;
-	} else if (prio >= 733) {
-		param.sched_priority = -2;
-	} else {
-		param.sched_priority = 0;
-	}
-
-	if (pthread_setschedparam(thread->p, pol, &param) != 0) {
-		return KERNEL_ERROR_EINVAL;
-	}
+		param.sched_priority = host_priority;
+		if (pthread_setschedparam(thread->p, pol, &param) != 0) {
+			return KERNEL_ERROR_EINVAL;
+		}
 #endif
+		thread->host_priority = host_priority;
+	}
 
 	thread->attr->guest_priority = prio;
-	LOGF("\t PthreadSetprio: %d, %d\n", thread->unique_id, prio);
 	return OK;
 }
 
@@ -3611,6 +3675,9 @@ int KYTY_SYSV_ABI PthreadRename(Pthread thread, const char* name) {
 }
 
 void KYTY_SYSV_ABI PthreadYield() {
+	if (Common::HostProfile::Enabled()) {
+		Common::SleepStats::g_yields.fetch_add(1, std::memory_order_relaxed);
+	}
 	SchedulerBackoffOnce();
 }
 
@@ -3834,12 +3901,14 @@ void KYTY_SYSV_ABI KernelSetThreadDtors(thread_dtors_func_t dtors) {
 }
 
 int KYTY_SYSV_ABI KernelUsleep(KernelUseconds microseconds) {
-	SleepNanoInSlices(uint64_t {microseconds} * 1000u);
+	SleepNanoInSlices(uint64_t {microseconds} * 1000u,
+	                  reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 	return OK;
 }
 
 unsigned int KYTY_SYSV_ABI KernelSleep(unsigned int seconds) {
-	SleepNanoInSlices(seconds * NANOS_PER_SEC);
+	SleepNanoInSlices(seconds * NANOS_PER_SEC,
+	                  reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 	return OK;
 }
 
@@ -3860,7 +3929,7 @@ int KYTY_SYSV_ABI KernelNanosleep(const KernelTimespec* rqtp, KernelTimespec* rm
 	uint64_t nanos =
 	    static_cast<uint64_t>(rqtp->tv_sec) * 1000000000ull + static_cast<uint64_t>(rqtp->tv_nsec);
 
-	SleepNanoInSlices(nanos);
+	SleepNanoInSlices(nanos, reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 
 	if (rmtp != nullptr) {
 		rmtp->tv_sec  = 0;

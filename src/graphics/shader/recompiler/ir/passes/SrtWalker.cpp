@@ -1,13 +1,16 @@
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
 #include "common/abi.h"
+#include "common/common.h"
 #include "common/assert.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
+#include <cstddef>
 #include <xbyak/xbyak.h>
 
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -74,6 +77,41 @@ bool IsDescriptorHandle(ValueOpcode opcode) {
 bool IsRuntimeSelect(ValueOpcode op) {
 	return op == ValueOpcode::SelectU1 || op == ValueOpcode::SelectU32 ||
 	       op == ValueOpcode::SelectF32;
+}
+
+static bool DependsOnWqm(Value value, uint32_t depth) {
+	const auto* inst = value.Resolve().TryInstruction();
+	if (inst == nullptr) return false;
+	if (inst->GetOpcode() == ValueOpcode::WqmU64) return true;
+	if (depth == 0) return false;
+	for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
+		if (DependsOnWqm(inst->Arg(arg), depth - 1)) return true;
+	}
+	return false;
+}
+
+// Whether a select on condition reads its true operand under the EXEC mask mask. That holds for
+// the mask itself. With KYTY_WQM_LANE_SELECTS=1 it also holds for a mask that S_WQM widened from
+// condition (condition OR a WQM lane bit): the lanes WQM adds are helpers of the live lanes in
+// their quads, and a V_READFIRSTLANE of a value computed under condition means the live lanes'
+// value. The Last of Us Part II builds a sampler's minimum LOD that way (2026-12-17).
+static bool SelectsActiveLanes(Value condition, Value mask) {
+	condition = condition.Resolve();
+	mask      = mask.Resolve();
+	if (condition == mask) return true;
+	static const bool wqm_selects = [] {
+		const char* text = std::getenv("KYTY_WQM_LANE_SELECTS");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	if (!wqm_selects) return false;
+	const auto* widened = mask.TryInstruction();
+	if (widened == nullptr || widened->GetOpcode() != ValueOpcode::LogicalOr || widened->NumArgs() != 2)
+		return false;
+	for (size_t side = 0; side < 2; ++side) {
+		if (widened->Arg(side).Resolve() == condition && DependsOnWqm(widened->Arg(1 - side), 8))
+			return true;
+	}
+	return false;
 }
 
 bool IsRuntimeUniformOp(ValueOpcode op) {
@@ -164,8 +202,11 @@ uint32_t OutputOffset(const ResourcePlan& plan) {
 	return (ActiveOffset(plan) + static_cast<uint32_t>(active) + 7u) & ~7u;
 }
 
+thread_local SrtWalkContext* t_walk_context = nullptr;
+
 const uint8_t* Scratch(const ResourcePlan& plan) {
-	return reinterpret_cast<const uint8_t*>(plan.srt_scratch.data());
+	const auto& scratch = t_walk_context != nullptr ? t_walk_context->scratch : plan.srt_scratch;
+	return reinterpret_cast<const uint8_t*>(scratch.data());
 }
 
 thread_local const Xbyak::CodeGenerator* t_running_walker = nullptr;
@@ -249,7 +290,7 @@ private:
 		}
 		if (!require_uniform) return finish(ValidateArguments(*inst, false));
 		if (!m_active_mask.IsEmpty() && IsRuntimeSelect(op) && inst->NumArgs() == 3 &&
-		    inst->Arg(0).Resolve() == m_active_mask) {
+		    SelectsActiveLanes(inst->Arg(0), m_active_mask)) {
 			// Empty EXEC reads lane zero, so ignored operands still require integer types.
 			if (m_type != RuntimeValueType::Any && !Validate(inst->Arg(2), false)) {
 				return finish(false);
@@ -288,7 +329,14 @@ private:
 			}
 			const auto invariant = ResolveInvariantPhi(m_program, value);
 			if (invariant.IsEmpty()) {
-				return finish(false);
+				// A merge of a uniform branch reads as a select on its condition.
+				Value condition, on_true, on_false;
+				if (!ResolveBranchPhi(value, condition, on_true, on_false)) return finish(false);
+				const auto active_mask = m_active_mask;
+				m_active_mask          = {};
+				const bool uniform     = Validate(condition);
+				m_active_mask          = active_mask;
+				return finish(uniform && Validate(on_true) && Validate(on_false));
 			}
 			return finish(Validate(invariant));
 		}
@@ -374,6 +422,14 @@ private:
 // referenced is tested first and its call runs out of line. Operands that are unknown, constant or
 // plain user data are folded at emission. Registers: rdi user data, rsi flat buffer, rdx scratch
 // plus m_bias, r8 capture cursor.
+SrtWalkerLoadHook g_load_hook = nullptr;
+SrtWalkerLoadHookResolver g_load_hook_resolver = nullptr;
+SrtWalkerLoadHook LoadHook() {
+	if (g_load_hook != nullptr) return g_load_hook;
+	return g_load_hook_resolver != nullptr ? g_load_hook_resolver() : nullptr;
+}
+SrtWalkerFastMemoProvider g_fast_memo_provider = nullptr;
+
 class WalkerCompiler {
 public:
 	WalkerCompiler(ResourcePlan& plan, Xbyak::CodeGenerator& code): m_plan(plan), m_code(code) {}
@@ -534,7 +590,7 @@ WalkerCompiler::Ref WalkerCompiler::Evaluate(Value value, uint32_t context) {
 	const auto* inst = value.TryInstruction();
 	if (inst == nullptr) return {};
 	const auto op = inst->GetOpcode();
-	if (context != 0 && IsRuntimeSelect(op) && inst->NumArgs() == 3 && inst->Arg(0).Resolve() == mask) {
+	if (context != 0 && IsRuntimeSelect(op) && inst->NumArgs() == 3 && SelectsActiveLanes(inst->Arg(0), mask)) {
 		return {Evaluate(inst->Arg(1), context).operand, true};
 	}
 	switch (op) {
@@ -732,6 +788,8 @@ void WalkerCompiler::Layout() {
 		slot = offset;
 		offset += 8u;
 	}
+	m_plan.srt_fast_memo = offset;
+	offset += 8u;
 	// Captured addresses come last; EmitRead counts them.
 	m_plan.srt_captures = offset;
 }
@@ -1023,8 +1081,85 @@ void WalkerCompiler::EmitRead(const Node& node) {
 			c.cmp(c.r11, c.rcx);
 			c.ja(zero, Near);
 		}
-		// Every guest load is mov eax, [r10] (41 8b 02), which the fault handler completes.
-		c.mov(c.eax, c.dword[c.r10]);
+		Xbyak::Label loaded;
+		if (g_fast_memo_provider != nullptr) {
+			// Fast memo hit: eax = [entry.host + page offset]; rax, rcx and r11 come back unchanged
+			// on a miss except rax, which the slow path sets.
+			Xbyak::Label miss, slow;
+			static_assert(sizeof(SrtWalkerFastMemo::Entry) == 32 && offsetof(SrtWalkerFastMemo, entries) == 32);
+			c.mov(c.rax, c.qword[At(m_plan.srt_fast_memo)]);
+			c.test(c.rax, c.rax);
+			c.jz(slow, Near);
+			c.push(c.rcx);
+			c.push(c.r11);
+			c.mov(c.r11, c.r10);
+			c.shr(c.r11, 12);
+			c.mov(c.ecx, c.r11d);
+			c.and_(c.ecx, SrtWalkerFastMemo::Entries - 1u);
+			c.shl(c.ecx, 5);
+			c.lea(c.rcx, c.ptr[c.rax + c.rcx + 32]);
+			c.cmp(c.qword[c.rcx], c.r11);
+			c.jne(miss, Near);
+			c.mov(c.r11, c.qword[c.rax]);
+			c.mov(c.r11, c.qword[c.r11]);
+			c.cmp(c.qword[c.rcx + 8], c.r11);
+			c.jne(miss, Near);
+			c.mov(c.r11, c.qword[c.rax + 8]);
+			c.mov(c.r11, c.qword[c.r11]);
+			c.cmp(c.qword[c.rcx + 16], c.r11);
+			c.jne(miss, Near);
+			c.mov(c.rcx, c.qword[c.rcx + 24]);
+			c.test(c.rcx, c.rcx);
+			c.jz(miss, Near);
+			c.inc(c.qword[c.rax + 16]);
+			c.mov(c.r11, c.r10);
+			c.and_(c.r11d, 0xfffu);
+			c.mov(c.eax, c.dword[c.rcx + c.r11]);
+			c.pop(c.r11);
+			c.pop(c.rcx);
+			c.jmp(loaded, Near);
+			c.L(miss);
+			c.pop(c.r11);
+			c.pop(c.rcx);
+			c.L(slow);
+		}
+		if (const auto hook = LoadHook(); hook != nullptr) {
+			// eax = hook(r10), every register the walker may hold preserved, the stack aligned.
+			c.push(c.rcx);
+			c.push(c.rdx);
+			c.push(c.rsi);
+			c.push(c.rdi);
+			c.push(c.r8);
+			c.push(c.r9);
+			c.push(c.r10);
+			c.push(c.r11);
+			c.mov(c.rax, c.rsp);
+			c.and_(c.rsp, -16);
+			c.push(c.rax);
+			c.push(c.rax);
+			c.sub(c.rsp, 32); // Windows shadow space; harmless elsewhere.
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+			c.mov(c.rcx, c.r10);
+#else
+			c.mov(c.rdi, c.r10);
+#endif
+			c.mov(c.rax, reinterpret_cast<uint64_t>(hook));
+			c.call(c.rax);
+			c.add(c.rsp, 40);
+			c.pop(c.rsp);
+			c.pop(c.r11);
+			c.pop(c.r10);
+			c.pop(c.r9);
+			c.pop(c.r8);
+			c.pop(c.rdi);
+			c.pop(c.rsi);
+			c.pop(c.rdx);
+			c.pop(c.rcx);
+		} else {
+			// Every guest load is mov eax, [r10] (41 8b 02), which the fault handler completes.
+			c.mov(c.eax, c.dword[c.r10]);
+		}
+		c.L(loaded);
 		++m_captures;
 		c.mov(c.qword[c.r8], c.r10);
 		c.add(c.r8, 8);
@@ -1462,14 +1597,24 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 	if (plan.srt_code == nullptr || runtime.user_data.size() < plan.srt_user_data) return false;
 	flat.assign(plan.srt_reads.size(), 0u);
 	using Walker = const uint64_t* KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*, uint64_t*, uint64_t);
+	auto* const context = t_walk_context;
+	if (context != nullptr) {
+		// A walk leaves no state another needs, but unknown outputs must not show an older job's.
+		context->scratch.assign(plan.srt_scratch.size(), 0u);
+	}
+	auto& scratch = context != nullptr ? context->scratch : plan.srt_scratch;
+	scratch[plan.srt_fast_memo / 8u] =
+	    context == nullptr && g_fast_memo_provider != nullptr
+	        ? reinterpret_cast<uint64_t>(g_fast_memo_provider())
+	        : 0u;
 	t_running_walker = plan.srt_code.get();
 	const auto* end = plan.srt_code->getCode<Walker>()(runtime.user_data.data(), flat.data(),
-	                                                     plan.srt_scratch.data(), runtime.shader_base);
+	                                                     scratch.data(), runtime.shader_base);
 	t_running_walker = nullptr;
-	if (end == nullptr) return false;
+	if (end == nullptr || (context != nullptr && context->failed)) return false;
 	if (reads != nullptr) {
 		// Resizing first lets the copy vectorize; emplace_back reloads the vector's end per read.
-		const std::span captured {plan.srt_scratch.data() + plan.srt_captures / 8u, end};
+		const std::span captured {static_cast<const uint64_t*>(scratch.data()) + plan.srt_captures / 8u, end};
 		const auto      first = reads->size();
 		reads->resize(first + captured.size());
 		std::ranges::transform(captured, reads->data() + first, [](uint64_t address) {
@@ -1520,6 +1665,30 @@ bool ValidateRuntimeValue(const ResourcePlan& program, Value value, RuntimeValue
 
 bool ValidateWaveUniformValue(const ResourcePlan& program, Value value) {
 	return RuntimeValidator(program, RuntimeValueType::Any, true).Run(value);
+}
+
+void SetSrtWalkerLoadHook(SrtWalkerLoadHook hook) {
+	g_load_hook = hook;
+}
+
+SrtWalkerLoadHook GetSrtWalkerLoadHook() {
+	return LoadHook();
+}
+
+SrtWalkContext* CurrentSrtWalkContext() {
+	return t_walk_context;
+}
+
+void SetCurrentSrtWalkContext(SrtWalkContext* context) {
+	t_walk_context = context;
+}
+
+void SetSrtWalkerLoadHookResolver(SrtWalkerLoadHookResolver resolver) {
+	g_load_hook_resolver = resolver;
+}
+
+void SetSrtWalkerFastMemoProvider(SrtWalkerFastMemoProvider provider) {
+	g_fast_memo_provider = provider;
 }
 
 uint32_t SrtWalkerLoadLength(uint64_t rip) {

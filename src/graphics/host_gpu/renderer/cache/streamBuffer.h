@@ -29,6 +29,37 @@ enum class MemoryUsage : uint8_t {
 	Stream,
 };
 
+// KYTY_BAR_READBACK=1 (experimental): guest buffers live in CPU-mappable VRAM where the device
+// offers it (resizable BAR), so a readback of GPU-written bytes waits only for the work that wrote
+// them and reads the mapping, rather than draining the queue behind a copy.
+[[nodiscard]] bool BarReadbackEnabled();
+// KYTY_DIRECT_READ: the GPU thread's own reads of GPU-written guest memory come from mapped video
+// memory, waiting only for the work that last wrote those bytes, not for a copy at the end of the
+// queue. 0 (default): off. 1: on. 2: off, but each read it would make is compared with the copied
+// bytes. Without mappable video memory (resizable BAR) the copy stays.
+[[nodiscard]] int  DirectReadLevel();
+// KYTY_BDA_READS: 0 uploads every page the game wrote before a shader that reads raw addresses; 1
+// leaves out the pages such shaders have not read for a while (needs VK_EXT_external_memory_host);
+// 2 uploads all and measures how many are read.
+[[nodiscard]] int  BdaReadsLevel();
+// Guest buffers go to mapped video memory where the device has it, and submissions make their
+// writes visible there.
+[[nodiscard]] bool MappedGuestBuffers();
+// KYTY_HOT_SYSMEM=1 (with KYTY_BAR_READBACK): guest buffers read back often move to CPU-cached
+// system memory, where the CPU reads them fast.
+[[nodiscard]] bool HotSysmemEnabled();
+// KYTY_ZERO_COPY=1 (needs VK_EXT_external_memory_host): guest buffers import guest memory.
+[[nodiscard]] bool ZeroCopyRequested();
+// KYTY_BDA_FALLBACK=1 (needs VK_EXT_external_memory_host): BDA pages that no buffer backs read the
+// guest's bytes through imported backing-store memory instead of zeros.
+[[nodiscard]] bool BdaFallbackRequested();
+
+// Whether a guest buffer of `size` bytes fits in video memory now, past the budget if need be.
+// Near the limit it makes one to find out: only the driver knows.
+[[nodiscard]] bool GuestBufferFits(GraphicContext& graphics, uint64_t size);
+// KYTY_BDA_FALLBACK: the device address of the guest bytes at host alias `alias`, or zero.
+[[nodiscard]] vk::DeviceAddress BackingDeviceAddress(GraphicContext& graphics, uint64_t alias);
+
 inline constexpr vk::BufferUsageFlags ReadFlags =
     vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eUniformBuffer |
     vk::BufferUsageFlagBits::eIndexBuffer | vk::BufferUsageFlagBits::eVertexBuffer |
@@ -39,8 +70,13 @@ inline constexpr vk::BufferUsageFlags AllFlags =
 
 class Buffer {
 public:
+	// host_cached: a guest buffer the CPU reads back often lives in CPU-cached system memory.
+	// zero_copy_alias: the host alias of the guest bytes; the buffer imports that memory, so the
+	// GPU reads and writes the guest's bytes in place (KYTY_ZERO_COPY). Falls back to a copy when
+	// the import fails.
 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
-	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size);
+	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size,
+	       bool host_cached = false, uint64_t zero_copy_alias = 0);
 	~Buffer();
 	KYTY_CLASS_NO_COPY(Buffer);
 
@@ -48,6 +84,8 @@ public:
 	[[nodiscard]] uint64_t           Size() const noexcept { return m_size; }
 	[[nodiscard]] std::span<uint8_t> Mapped() const noexcept { return m_mapped; }
 	[[nodiscard]] bool               IsCoherent() const noexcept { return m_coherent; }
+	[[nodiscard]] bool               IsHostCached() const noexcept { return m_host_cached; }
+	[[nodiscard]] bool               IsZeroCopy() const noexcept { return m_import_memory != nullptr; }
 	[[nodiscard]] MemoryUsage        Usage() const noexcept { return m_usage; }
 	[[nodiscard]] uint64_t           CpuAddress() const noexcept { return m_cpu_address; }
 	[[nodiscard]] vk::DeviceAddress  BufferDeviceAddress() const noexcept {
@@ -68,11 +106,26 @@ public:
 	void CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t source_offset,
 	              uint64_t destination_offset, uint64_t size);
 	void Fill(uint64_t offset, uint64_t size, uint32_t value);
+	// Gives the memory back at once. The caller knows that no GPU work uses the buffer.
+	void ReleaseMemory();
 
 	// BufferCache state lives directly on the resource.
 	bool   is_deleted   = false;
+	// Shaders read it through the BDA page table, where the LRU never sees the use.
+	bool   bda_pinned   = false;
+	// Garbage-collection tick of its last refresh from guest memory (KYTY_BDA_PIN=2).
+	uint64_t bda_refresh_tick = 0;
 	int    stream_score = 0;
 	size_t lru_id       = 0;
+	// The last tick whose commands may write the buffer; write_pending until that work records.
+	uint64_t gpu_write_tick = 0;
+	bool     write_pending  = false;
+	// KYTY_DIRECT_READ: when its contents were last copied from other buffers.
+	uint64_t join_tick = 0;
+	// The guest draw or dispatch that last obtained it (CommandScheduler::GuestWork).
+	uint64_t guest_work = 0;
+	// Readbacks since the last garbage collection (KYTY_HOT_SYSMEM).
+	uint32_t readbacks = 0;
 
 protected:
 	[[nodiscard]] GraphicContext&   Graphics() const noexcept { return *m_graphics; }
@@ -90,6 +143,11 @@ private:
 	vk::DeviceAddress             m_device_address = 0;
 	vk::Buffer                    m_buffer     = nullptr;
 	VmaAllocation                 m_allocation = nullptr;
+	bool                          m_host_cached = false;
+	vk::DeviceMemory              m_import_memory = nullptr; // Imported guest memory (zero copy).
+	bool                          m_import_owned  = false;   // Its own import, not a shared chunk.
+
+	bool ImportGuestMemory(const vk::BufferCreateInfo& buffer_info, uint64_t alias);
 	uint64_t                      m_size;
 	bool                          m_coherent = false;
 	std::span<uint8_t>            m_mapped;

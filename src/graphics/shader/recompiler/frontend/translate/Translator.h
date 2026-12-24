@@ -37,6 +37,8 @@ public:
 	      float_mode(float_mode) {}
 
 	void TranslateInstruction(const Decoder::Instruction& inst);
+	// Diagnostics: every VGPR write also emits a write-probe run (see Spirv::NanWriteMarker).
+	void EnableNanWriteProbe();
 	void TranslateEmbeddedFetch(const Decoder::Instruction& inst, uint32_t attribute,
 	                            uint32_t component_count, const ShaderBufferResource& resource);
 	void AddBranchCondition(const CFG::Graph& graph, const CFG::BasicBlock& source,
@@ -47,6 +49,7 @@ private:
 	Decoder::Operand OffsetOperand(const Decoder::Operand& operand, uint32_t offset);
 	Decoder::Operand ScalarDestinationOperand(const Decoder::Operand& operand, uint32_t offset);
 	Decoder::Operand PlainOperand(const Decoder::Operand& operand);
+	IR::U32                WaveWord(const IR::Value& ballot);
 	std::array<IR::U32, 2> BallotMask(IR::U1 value);
 	std::array<IR::U32, 2> ExecMask();
 	std::array<IR::U32, 2> MaskPixelExec(const std::array<IR::U32, 2>& words);
@@ -56,6 +59,7 @@ private:
 	IR::U32                ApplyBitSourceModifiers(const Decoder::Operand& operand, IR::U32 value);
 	IR::Value              ReadOperand(const Decoder::Operand& operand, IR::Type type);
 	IR::U1                 ThreadBit(const std::array<IR::U32, 2>& mask);
+	IR::U1 ExecThreadBit(const std::array<IR::U32, 2>& mask);
 	void                   WriteRawU32(const Decoder::Operand& operand, IR::U32 value);
 	IR::F32                ApplyF32ResultModifiers(const Decoder::Operand& operand, IR::F32 value);
 	void                   WriteOperand(const Decoder::Operand& operand, IR::Value value);
@@ -273,6 +277,8 @@ private:
 	void EmitInterpolation(const Decoder::Instruction& inst);
 	void EmitMemory(const Decoder::Instruction& inst);
 	static void FailMissingTranslation(const Decoder::Instruction& inst);
+	void        CaptureProbeSources(const Decoder::Instruction& inst);
+	void        EmitNanWriteProbe(IR::U32 value);
 
 	IR::Program&      program;
 	IR::IREmitter     ir;
@@ -282,6 +288,8 @@ private:
 	uint32_t          current_vector_limit = 1;
 	const LaneSpills& lane_spills;
 	uint8_t           float_mode;
+	bool              nan_write_probe = false;
+	std::array<IR::U32, 3> probe_sources {};
 };
 
 } // namespace Libs::Graphics::ShaderRecompiler::Frontend

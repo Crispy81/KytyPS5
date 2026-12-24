@@ -83,6 +83,10 @@ void StoreDispatcherPhiEdge(ValueEmitContext& ctx, const DispatcherFunctionState
 }
 
 void EmitReturn(ValueEmitContext& ctx) {
+	// A traced compute shader reports its NaN origins as it ends; image stores count as exports.
+	if (ctx.state.nan_trace && ctx.state.program.stage == ShaderType::Compute) {
+		EmitNanTraceReport(ctx.state);
+	}
 	EmitKillIfPixelValidMaskInactive(ctx.state);
 	if (ctx.state.object_primitive_id_variable != 0) {
 		auto& state = ctx.state;
@@ -231,7 +235,22 @@ void Invoke(Return (*emit)(Context&, Args...), ValueEmitContext& ctx, const IR::
 	}(std::index_sequence_for<Args...> {});
 }
 
+void EmitDirectInstructionBody(ValueEmitContext& ctx, const IR::Inst& inst);
+
 void EmitDirectInstruction(ValueEmitContext& ctx, const IR::Inst& inst) {
+	EmitDirectInstructionBody(ctx, inst);
+	if (ctx.state.nan_trace) {
+		EmitNanTrace(ctx, inst);
+	}
+	if (ctx.state.nan_write_probe && inst.GetOpcode() == IR::ValueOpcode::ReferenceU32) {
+		EmitNanWriteProbe(ctx, inst);
+	}
+	if (ctx.state.pixel_probe) {
+		EmitPixelProbe(ctx, inst);
+	}
+}
+
+void EmitDirectInstructionBody(ValueEmitContext& ctx, const IR::Inst& inst) {
 	using Op = IR::ValueOpcode;
 	const auto op = inst.GetOpcode();
 	if (ctx.half != 0 &&
@@ -291,12 +310,75 @@ void EmitDispatcherInstruction(ValueEmitContext& ctx, const DispatcherFunctionSt
 	}
 }
 
+// The blocks every invocation runs exactly once: from the entry, over each selection or loop to
+// its merge block. An early return would let an invocation skip the rest, so only the entry
+// counts then.
+std::vector<const IR::Block*> FindUniformBlocks(const IR::Program& program) {
+	std::vector<const IR::Block*> result {program.blocks.front()};
+	if (program.blocks.front()->terminator.loop_header) {
+		return {};
+	}
+	const auto returns = std::ranges::count_if(program.blocks, [](const IR::Block* block) {
+		const auto& term = block->terminator;
+		return !(term.kind == CFG::TerminatorKind::Branch && term.true_block != nullptr) &&
+		       !(term.kind == CFG::TerminatorKind::ConditionalBranch &&
+		         term.true_block != nullptr && term.false_block != nullptr &&
+		         !block->condition.IsEmpty());
+	});
+	if (program.dispatcher_fallback || returns != 1) {
+		return result;
+	}
+	const auto* block = program.blocks.front();
+	for (size_t step = 0; step < program.blocks.size(); step++) {
+		const auto& term = block->terminator;
+		const bool  jump = term.kind == CFG::TerminatorKind::Branch && !term.loop_header;
+		block            = jump ? term.true_block : term.merge_block;
+		if (block == nullptr) {
+			break;
+		}
+		if (!block->terminator.loop_header) {
+			result.push_back(block);
+		}
+	}
+	return result;
+}
+
 template <typename EmitInstruction>
 void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& emit_instruction) {
 	ctx.state.current_block = block;
 	EmitLabel(ctx.state, block->Definition());
 	bool emitted_non_phi = false;
+	// A guest wave runs in lockstep, so its shaders write groupshared memory and read the other
+	// lanes' values without S_BARRIER. Where every invocation passes, wait for the writes. In
+	// divergent code only their order can be kept; what earlier blocks did is not tracked, so a
+	// block's first access is fenced.
+	const bool fence_shared = ctx.state.profile.shared_memory_fences &&
+	                          ctx.state.program.stage == ShaderType::Compute &&
+	                          ctx.state.program.info.uses_lds;
+	const bool uniform = fence_shared &&
+	                     std::ranges::find(ctx.state.uniform_blocks, block) !=
+	                         ctx.state.uniform_blocks.end();
+	bool pending_write = false;
+	auto last_shared   = IR::SharedAccess::ReadWrite;
 	for (const auto& inst: *block) {
+		if (fence_shared) {
+			const auto access = IR::SharedAccessOf(inst.GetOpcode());
+			if (inst.GetOpcode() == IR::ValueOpcode::Barrier) {
+				pending_write = false;
+			} else if (uniform && access != IR::SharedAccess::None) {
+				if (pending_write && access != IR::SharedAccess::Write) {
+					EmitBarrier(ctx.state);
+					pending_write = false;
+				}
+				pending_write = pending_write || access != IR::SharedAccess::Read;
+			} else if (access != IR::SharedAccess::None) {
+				if (access != last_shared || (access != IR::SharedAccess::Read &&
+				                              access != IR::SharedAccess::Write)) {
+					EmitSharedMemoryFence(ctx.state);
+				}
+				last_shared = access;
+			}
+		}
 		if (inst.GetOpcode() == IR::ValueOpcode::Phi) {
 			if (emitted_non_phi) {
 				ctx.Fail(inst, "appears after a non-Phi instruction");
@@ -315,6 +397,12 @@ void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& 
 			}
 		}
 		ctx.state.lane_half = 0;
+	}
+	if (pending_write) {
+		EmitBarrier(ctx.state);
+	}
+	if (ctx.state.pixel_probe) {
+		EmitPixelProbeFlush(ctx.state, block->terminator.loop_header);
 	}
 }
 
@@ -502,6 +590,18 @@ uint32_t ValueEmitContext::FirstLane(uint32_t ballot) {
 		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), bits, ballot, word);
 		return std::pair {bits, EmitGlsl<GLSLstd450FindILsb, IR::Type::U32>(state, bits)};
 	};
+	if (state.program.wave_size == 32u && other_half == nullptr) {
+		// In a 64-lane host subgroup, lanes 32-63 are a second wave32 whose lanes are the
+		// ballot's second word; return a host lane in the caller's own wave.
+		const auto base  = EmitBinaryU32(state, spv::OpBitwiseAnd,
+		                                 EmitSubgroupLocalInvocationId(state), ConstantU32(state, 32));
+		const auto upper = Binary(state, spv::OpINotEqual, TypeBool(state), base,
+		                          ConstantU32(state, 0));
+		const auto word  = Select(state, TypeU32(state), upper, first(1).first, first(0).first);
+		const auto lane  = EmitGlsl<GLSLstd450SMax, IR::Type::U32>(
+		    state, EmitGlsl<GLSLstd450FindILsb, IR::Type::U32>(state, word), ConstantU32(state, 0));
+		return EmitBinaryU32(state, spv::OpBitwiseOr, lane, base);
+	}
 	const auto [low, low_first] = first(0);
 	if (state.program.wave_size == 32u) {
 		return EmitGlsl<GLSLstd450SMax, IR::Type::U32>(state, low_first, ConstantU32(state, 0));
@@ -679,6 +779,7 @@ void EmitProgram(EmitterState& state) {
 	DefineIndirectBufferLoads(ctx);
 	DefineBvhIntersect(state);
 	DefineTrinityFunctions(state);
+	DefineNanWriteProbe(state);
 	if (program.info.uses_swizzle) {
 		ctx.scratch_u32_variable = state.builder.AllocateId();
 		if (state.lane_count == 2) {
@@ -728,6 +829,11 @@ void EmitProgram(EmitterState& state) {
 			                          lane.scratch_u32_variable, spv::StorageClassFunction);
 		}
 	}
+	// The mesh entry point starts the trace before it calls this function.
+	if ((state.nan_trace || state.pixel_probe) &&
+	    (state.program.stage == ShaderType::Pixel || state.program.stage == ShaderType::Compute)) {
+		EmitNanTraceBegin(state);
+	}
 	if (state.gds_variable != 0) {
 		state.gds_length = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpArrayLength, TypeU32(state), state.gds_length,
@@ -749,6 +855,9 @@ void EmitProgram(EmitterState& state) {
 		                                     ConstantU32(state, LdsDwordCount(state)));
 	}
 	EmitMemoryBindings(state);
+	if (state.profile.shared_memory_fences && !program.blocks.empty()) {
+		state.uniform_blocks = FindUniformBlocks(program);
+	}
 	if (program.blocks.empty()) {
 		EmitReturn(ctx);
 	} else if (state.program.dispatcher_fallback) {

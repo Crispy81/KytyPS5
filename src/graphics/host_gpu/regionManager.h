@@ -5,6 +5,8 @@
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <utility>
@@ -46,6 +48,10 @@ public:
 		}
 		m_owner.store(thread, std::memory_order_relaxed);
 	}
+	// True when the calling thread holds the lock.
+	[[nodiscard]] bool HeldByCurrentThread() const noexcept {
+		return m_owner.load(std::memory_order_relaxed) == CurrentThread();
+	}
 	void unlock() noexcept {
 		EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) != CurrentThread());
 		m_owner.store(0, std::memory_order_relaxed);
@@ -74,6 +80,13 @@ private:
 };
 
 static_assert(std::atomic_uint32_t::is_always_lock_free);
+
+// Pages opened together with the one a write faulted on.
+struct OpenedPages {
+	uint32_t repeated   = 0; // Were written together with it before.
+	uint32_t sequential = 0; // Follow it in a run of ascending writes.
+	uint32_t early      = 0; // Faulting pages an earlier batch had opened too soon.
+};
 
 class RegionManager final {
 public:
@@ -133,6 +146,64 @@ public:
 		}
 	}
 
+	// Opens a page for a CPU write, and with it pages likely to be written next: pages of its
+	// 64-page block that faulted before, and the `sequential` pages after it. An opened page counts
+	// as CPU-written, so a wrong guess costs an upload and never a missed write. `queue` gets the
+	// span before any page opens, so no thread can write a page whose upload is not queued yet.
+	// Under the lock; the page is not GPU-dirty.
+	template <typename Queue>
+	void OpenForWrite(uint64_t offset, bool repeat, uint64_t sequential, OpenedPages& result,
+	                  Queue&& queue) {
+		constexpr size_t  BlockPages = 64;
+		constexpr uint8_t MaxLevel   = 8;
+		const auto        page       = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
+		const auto        closed     = [this](size_t index) {
+            return !m_cpu_dirty.Get(index) && !m_gpu_dirty.Get(index);
+		};
+		RegionBits opened;
+		if (repeat && closed(page)) {
+			// A page may be opened for its neighbours' faults as often as its level says before it
+			// has to fault itself again. Faulting earlier means it was opened too soon.
+			auto& level  = m_repeat_level[page];
+			auto& credit = m_repeat_credit[page];
+			if (credit == 0) {
+				level = level == 0 ? uint8_t {1} : std::min<uint8_t>(level * 2, MaxLevel);
+			} else if (credit < level) {
+				level /= 2;
+				result.early++;
+			}
+			credit           = level;
+			const auto first = page - page % BlockPages;
+			for (auto index = first; index < first + BlockPages; index++) {
+				if (index != page && m_repeat_credit[index] != 0 && closed(index)) {
+					m_repeat_credit[index]--;
+					opened.Set(index);
+					result.repeated++;
+				}
+			}
+		}
+		if (closed(page)) {
+			opened.Set(page);
+		}
+		const auto end = std::min<uint64_t>(page + 1 + sequential, TRACKER_REGION_PAGES);
+		for (auto index = page + 1; index < end; index++) {
+			if (closed(index) && !opened.Get(index)) {
+				opened.Set(index);
+				result.sequential++;
+			}
+		}
+		if (opened.None()) {
+			return;
+		}
+		for (const auto [first, last]: opened) {
+			m_cpu_dirty.SetRange(first, last);
+		}
+		const auto first = opened.FirstRange().first;
+		const auto last  = opened.LastRange().second;
+		queue(m_cpu_addr + first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE);
+		UpdateProtection<false, false>(opened);
+	}
+
 	TrackingSpinLock lock;
 
 private:
@@ -171,6 +242,9 @@ private:
 	uint64_t     m_cpu_addr = 0;
 	RegionBits   m_cpu_dirty;
 	RegionBits   m_gpu_dirty;
+
+	std::array<uint8_t, TRACKER_REGION_PAGES> m_repeat_level {};
+	std::array<uint8_t, TRACKER_REGION_PAGES> m_repeat_credit {};
 };
 
 } // namespace Libs::Graphics

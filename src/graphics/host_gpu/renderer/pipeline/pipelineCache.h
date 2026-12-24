@@ -8,6 +8,7 @@
 #include "common/uniqueFunction.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/pipeline/srtAhead.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -16,8 +17,10 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <cstddef>
 #include <filesystem>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -32,6 +35,7 @@ namespace Libs::Graphics {
 struct GraphicContext;
 struct ShaderParams;
 class CommandBuffer;
+class PreparedPipelines;
 
 namespace ShaderRecompiler {
 struct CompileOptions;
@@ -124,6 +128,8 @@ struct ShaderModule {
 	std::vector<RectListParameter>               rect_parameters;
 	// Indirect mesh draw: a task shader reads the records and launches the groups.
 	bool                                         mesh_task = false;
+	// Kept for pipeline halves only, which use the code with other descriptor sets.
+	std::shared_ptr<const std::vector<uint32_t>> spirv;
 };
 
 // A draw's depth target and its first color_count color targets.
@@ -196,10 +202,17 @@ public:
 		vk::ShaderStageFlags    push_stages;
 		bool                    uses_push_descriptors = false;
 		bool                    uses_image_heap       = false;
+		// Joined from parts (pipelineParts.h): the vertex and pixel shader have a descriptor set
+		// each, and PreparedPipelines owns the layouts.
+		bool                                   joined = false;
+		std::array<vk::DescriptorSetLayout, 2> part_sets {};
 	};
 
 	// Reads the shaders and registers bound in `command` into the state's shader stages.
 	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state);
+	// While set, graphics shaders and pipelines compile on the calling thread instead of
+	// dropping the draw until a worker finishes.
+	void SetSyncCompile(bool sync) { m_sync_compile = sync; }
 	// Null skips the dispatch.
 	const ShaderModule* GetComputeProgram(const HW::ComputeShaderInfo& regs,
 	                                      ShaderComputeInputInfo&      input_info);
@@ -207,6 +220,7 @@ public:
 	Pipeline& GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
 	                              const DrawTargets& targets);
 	Pipeline& GetComputePipeline(const ShaderComputeInputInfo& input_info);
+	[[nodiscard]] bool HasComputePipeline(const ShaderComputeInputInfo& input_info) const;
 
 private:
 	friend struct PipelineCacheTestAccess;
@@ -216,8 +230,21 @@ private:
 		ShaderRecompiler::IR::ResourcePlan           resource_plan;
 		ShaderRecompiler::IR::ResourceSnapshot       resources;
 		ShaderRecompiler::IR::ResourceSpecialization specialization;
-		std::vector<ShaderModule>                    modules;
+		// A draw points at its modules while later stages are looked up, which adds modules workers
+		// finished; a deque never moves them (a vector left a dangling pixel module, ull_30).
+		std::deque<ShaderModule>                     modules;
 		bool                                         skip_dispatch = false;
+		// The last resource materialization failed: the work is skipped, not compiled.
+		bool                                         materialize_failed = false;
+		// KYTY_SRT_MEMO: inputs of the last successful materialization. When the user data, shader
+		// base and the words the table walk reads are unchanged, its result is reused.
+		int8_t                                       memo_eligible = -1; // -1 unknown, 0 yes, >0 why not
+		bool                                         memo_valid    = false;
+		uint64_t                                     memo_base     = 0;
+		std::vector<uint32_t>                        memo_user_data;
+		std::vector<uint32_t>                        memo_workgroups;
+		std::vector<uint32_t>                        memo_flat; // Scratch for the checking walk.
+		std::unique_ptr<SrtAhead::ProgramInfo>       ahead;     // KYTY_SRT_AHEAD, once published.
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
 		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime);
@@ -256,7 +283,29 @@ private:
 	std::filesystem::path         m_driver_cache_path;
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
 	bool                          m_driver_cache_dirty = false;
+	bool                          m_sync_compile       = false;
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
+	// KYTY_ASYNC_PIPELINES (default on): graphics pipelines a worker is still creating, by their map entry
+	// (whose handles stay null, so draws skip, until the worker finishes).
+	struct PendingPipeline;
+	std::unordered_map<const Pipeline*, std::shared_ptr<PendingPipeline>>      m_pending_pipelines;
+	void AdoptPendingPipeline(Pipeline& pipeline, bool wait);
+	// Has a worker build the whole pipeline that a joined one stands in for.
+	static void SubmitWhole(GraphicContext& graphics, vk::PipelineCache cache,
+	                        const std::shared_ptr<PendingPipeline>& pending,
+	                        const GraphicsPipelineKey& key);
+	void                               UsePrepared();
+	std::unique_ptr<PreparedPipelines> m_prepared;
+	// Joined pipelines whose whole one took over; earlier commands may still use them.
+	std::vector<vk::Pipeline>          m_replaced;
+	// KYTY_PIPELINE_HALVES=3: both kinds of a pipeline, which take turns.
+	struct Pair {
+		Pipeline joined;
+		Pipeline whole;
+	};
+	std::unordered_map<const Pipeline*, Pair> m_pairs;
+	std::mutex                                m_pairs_mutex; // While warming up.
+	void DestroyPipeline(const Pipeline& pipeline) const;
 	std::unordered_map<uint64_t, Pipeline>                                     m_compute_pipelines;
 	std::unordered_map<uint64_t, ShaderTessellationInputInfo>                  m_tess_layouts;
 	// Records everything first created if a shader store is open, and writes the driver cache.
@@ -265,10 +314,26 @@ private:
 	template <typename InputInfo>
 	const ShaderModule* GetProgram(const ShaderParams& params, InputInfo& input_info,
 	                               ShaderRecompiler::IR::PushData::Window& push_data);
+	// KYTY_PERF_LOG: when a shader gets another version, log how it differs from the closest one.
+	void          ReportShaderVersion(const ProgramKey& key, const ShaderModule& module) const;
 	ShaderModule& CompileModule(Program& program, const ProgramKey& key,
 	                            ShaderRecompiler::CompileOptions       options,
 	                            ShaderRecompiler::TranslateResult      translated,
 	                            ShaderRecompiler::IR::PushData::Window push_data);
+	// KYTY_ASYNC_SHADERS (default on): graphics modules compile on workers; until one is ready, the draws
+	// that need it are dropped. Null while it compiles.
+	struct PendingModule;
+	std::unordered_map<uint64_t, std::shared_ptr<PendingModule>> m_pending_modules;
+	std::mutex                                                   m_finished_mutex;
+	std::vector<std::shared_ptr<PendingModule>>                  m_finished_modules;
+	std::atomic<uint32_t>                                        m_finished_count {0};
+	template <typename InputInfo>
+	ShaderModule* CompileModuleAsync(Program& program, const ProgramKey& key,
+	                                 ShaderRecompiler::CompileOptions       options,
+	                                 ShaderRecompiler::TranslateResult      translated,
+	                                 ShaderRecompiler::IR::PushData::Window push_data,
+	                                 const InputInfo&                       input_info);
+	void AdoptFinishedModules();
 	void InitializeDriverCache();
 	// Marks the driver cache changed and, once per interval, has the store thread write it.
 	void CheckpointDriverCache();
@@ -291,6 +356,8 @@ private:
 // The shader store of the running title; empty unless --shader-cache is on in a Release build
 // without debug dumps, which change the SPIR-V.
 std::filesystem::path ShaderStorePath();
+// Changes when the same shader could give other SPIR-V: with the build, the card or the driver.
+uint64_t ShaderBuildKey(const GraphicContext& graphics);
 // Host capabilities that change the emitted SPIR-V.
 ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics);
 

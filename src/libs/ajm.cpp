@@ -14,8 +14,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -352,6 +354,17 @@ static void AjmWriteCodecInfo(AjmDecoder* decoder, void* result, size_t result_s
 	                        result_size - AJM_SIDEBAND_RESULT_SIZE, decode_result);
 }
 
+// KYTY_AJM_STREAM_FIRST=1: put the stream block directly after the result, ahead of the format
+// block. Wwise reads the consumed byte count there; with the format first it saw the channel count
+// instead, never noticed the end of a streamed buffer and dropped out until it resynchronised.
+static bool AjmStreamSidebandFirst() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_AJM_STREAM_FIRST");
+		return text != nullptr && *text == '1';
+	}();
+	return enabled;
+}
+
 static void AjmWriteSideband(uint64_t flags, void* sideband_output, size_t sideband_output_size,
                              AjmDecoder* decoder, const AjmGaplessState* gapless,
                              const AjmDecodeResult& decode_result) {
@@ -362,6 +375,24 @@ static void AjmWriteSideband(uint64_t flags, void* sideband_output, size_t sideb
 	AjmWriteResult(sideband_output, sideband_output_size, decode_result);
 
 	size_t offset = AJM_SIDEBAND_RESULT_SIZE;
+
+	const auto write_stream = [&] {
+		if ((flags & AJM_FLAG_SIDEBAND_STREAM) == 0 ||
+		    offset + AJM_SIDEBAND_STREAM_SIZE > sideband_output_size) {
+			return;
+		}
+		auto* stream =
+		    reinterpret_cast<AjmSidebandStream*>(static_cast<uint8_t*>(sideband_output) + offset);
+		stream->size_consumed         = AjmClampInt32(decode_result.input_consumed);
+		stream->size_produced         = AjmClampInt32(decode_result.output_written);
+		stream->total_decoded_samples = decode_result.total_decoded_samples;
+		offset += AJM_SIDEBAND_STREAM_SIZE;
+	};
+
+	const bool stream_first = AjmStreamSidebandFirst();
+	if (stream_first) {
+		write_stream();
+	}
 
 	if ((flags & AJM_FLAG_RUN_GET_CODEC_INFO) != 0 && decoder != nullptr) {
 		const auto codec_info_size = decoder->CodecInfoSize();
@@ -398,14 +429,8 @@ static void AjmWriteSideband(uint64_t flags, void* sideband_output, size_t sideb
 		offset += AJM_SIDEBAND_FORMAT_SIZE;
 	}
 
-	if ((flags & AJM_FLAG_SIDEBAND_STREAM) != 0 &&
-	    offset + AJM_SIDEBAND_STREAM_SIZE <= sideband_output_size) {
-		auto* stream =
-		    reinterpret_cast<AjmSidebandStream*>(static_cast<uint8_t*>(sideband_output) + offset);
-		stream->size_consumed         = AjmClampInt32(decode_result.input_consumed);
-		stream->size_produced         = AjmClampInt32(decode_result.output_written);
-		stream->total_decoded_samples = decode_result.total_decoded_samples;
-		offset += AJM_SIDEBAND_STREAM_SIZE;
+	if (!stream_first) {
+		write_stream();
 	}
 
 	if ((flags & AJM_FLAG_RUN_MULTIPLE_FRAMES) != 0 &&
@@ -448,6 +473,26 @@ static AjmDecodeResult AjmDecodeInstance(uint32_t instance, const void* input, s
 	    (state->flags & AJM_INSTANCE_FLAG_RESAMPLE) != 0) {
 		return state->resampler.Decode(*state->decoder, state->flags, input, input_size, output,
 		                               output_size, multiple_frames, &state->gapless);
+	}
+
+	// KYTY_AJM_GAPLESS_RESTART=1: a stream that has played all its gapless samples starts over
+	// from the stored gapless settings (and a fresh codec) when more input arrives, the way the
+	// hardware moves on to the length a set-gapless job queued with reset=0. Without it the
+	// instance stays at its end and every later decode makes nothing, so music and ambient
+	// streams fall silent until the game recreates them (TLOU Part II, tlou2_audio1).
+	static const bool restart_at_end = [] {
+		const char* text = std::getenv("KYTY_AJM_GAPLESS_RESTART");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	if (restart_at_end && state->gapless.IsEnd() && input != nullptr && input_size != 0) {
+		static std::atomic_uint32_t logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+			LOGF("AjmGapless: instance 0x%08" PRIx32 " restarts after its end: total=%" PRIu32
+			     " skip=%" PRIu16 "\n",
+			     instance, state->gapless.init.total_samples, state->gapless.init.skip_samples);
+		}
+		state->gapless.Reset();
+		state->decoder->Reset();
 	}
 	return state->decoder->Decode(input, input_size, output, output_size, multiple_frames,
 	                              &state->gapless);
@@ -1052,6 +1097,11 @@ int KYTY_SYSV_ABI AjmBatchJobControl(AjmBatchInfo* info, uint32_t instance, uint
 	return AjmAppendJob(info, AJM_JOB_CONTROL_SIZE, "control");
 }
 
+static void AjmLogRunSplit(uint32_t instance, uint64_t flags, const AjmBuffer* input_buffers,
+                           size_t input_buffers_num, const AjmBuffer* output_buffers,
+                           size_t output_buffers_num, size_t sideband_size,
+                           const AjmDecodeResult& result);
+
 int KYTY_SYSV_ABI AjmBatchJobRun(AjmBatchInfo* info, uint32_t instance, uint64_t flags,
                                  const void* data_input, size_t data_input_size, void* data_output,
                                  size_t data_output_size, void* sideband_output,
@@ -1066,6 +1116,11 @@ int KYTY_SYSV_ABI AjmBatchJobRun(AjmBatchInfo* info, uint32_t instance, uint64_t
 	AjmGaplessState* gapless = nullptr;
 	(void)AjmGetInstanceFormat(instance, nullptr, &decoder, &gapless);
 	AjmWriteSideband(flags, sideband_output, sideband_output_size, decoder, gapless, decode_result);
+	{
+		const AjmBuffer input {const_cast<void*>(data_input), data_input_size};
+		const AjmBuffer output {data_output, data_output_size};
+		AjmLogRunSplit(instance, flags, &input, 1, &output, 1, sideband_output_size, decode_result);
+	}
 
 	LOGF("\t instance = 0x%08" PRIx32 ", flags = 0x%016" PRIx64 ", input = 0x%016" PRIx64
 	     ", input_size = 0x%016" PRIx64 ", output = 0x%016" PRIx64 ", output_size = 0x%016" PRIx64
@@ -1074,6 +1129,89 @@ int KYTY_SYSV_ABI AjmBatchJobRun(AjmBatchInfo* info, uint32_t instance, uint64_t
 	     static_cast<uint64_t>(data_input_size), reinterpret_cast<uint64_t>(data_output),
 	     static_cast<uint64_t>(data_output_size));
 	return AjmAppendJob(info, AJM_JOB_RUN_SIZE, "run");
+}
+
+// KYTY_AJM_LOG=1: one line per split decode of a multichannel stream, with each buffer's address,
+// size and first bytes and what the decoder returned (first 30000), and a summary per instance
+// every second for the whole run.
+static void AjmLogRunSplit(uint32_t instance, uint64_t flags, const AjmBuffer* input_buffers,
+                           size_t input_buffers_num, const AjmBuffer* output_buffers,
+                           size_t output_buffers_num, size_t sideband_size,
+                           const AjmDecodeResult& result) {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_AJM_LOG");
+		return text != nullptr && *text == '1';
+	}();
+	static std::atomic_uint32_t lines {0};
+	if (!enabled || result.format.channel_num < 2) {
+		return;
+	}
+	static const auto start = std::chrono::steady_clock::now();
+	const auto        ms    = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - start).count();
+	{
+		// One line per multichannel instance every second, for the whole run: decodes, bytes in and
+		// out, decodes that made nothing or failed, the flags seen. A music stream that stops being
+		// decoded, or decodes to nothing, shows here at the moment it drops out.
+		struct Window {
+			uint32_t decodes = 0, empty = 0, failed = 0, channels = 0;
+			uint64_t used = 0, made = 0, flags = 0, total = 0;
+			size_t   sideband = 0;
+		};
+		static std::mutex                             mutex;
+		static std::unordered_map<uint32_t, Window>   windows;
+		static double                                 window_start = 0.0;
+		std::scoped_lock                              lock(mutex);
+		auto&                                         w = windows[instance];
+		w.decodes++;
+		w.used += result.input_consumed;
+		w.made += result.output_written;
+		w.empty += result.output_written == 0 ? 1u : 0u;
+		w.failed += result.result != 0 ? 1u : 0u;
+		w.flags |= flags;
+		w.total    = result.total_decoded_samples;
+		w.channels = result.format.channel_num;
+		w.sideband = sideband_size;
+		if (ms - window_start >= 1000.0) {
+			for (const auto& [id, win]: windows) {
+				LOGF("AjmSummary: t=%.1f inst=0x%" PRIx32 " ch=%u decodes=%u used=%" PRIu64
+				     " made=%" PRIu64 " empty=%u failed=%u flags=0x%" PRIx64 " sb=%zu total=%" PRIu64
+				     "\n",
+				     ms / 1000.0, id, win.channels, win.decodes, win.used, win.made, win.empty,
+				     win.failed, win.flags, win.sideband, win.total);
+			}
+			windows.clear();
+			window_start = ms;
+		}
+	}
+	if (lines.fetch_add(1, std::memory_order_relaxed) >= 30000) {
+		return;
+	}
+	char text[512] {};
+	int  used = 0;
+	for (size_t i = 0; i < std::min<size_t>(input_buffers_num, 4) && input_buffers != nullptr; i++) {
+		uint8_t head[8] {};
+		if (input_buffers[i].address != nullptr) {
+			std::memcpy(head, input_buffers[i].address,
+			            std::min(sizeof(head), input_buffers[i].size));
+		}
+		used += std::snprintf(text + used, sizeof(text) - static_cast<size_t>(used),
+		                      " in=0x%" PRIx64 "+%zu:%02x%02x%02x%02x%02x%02x%02x%02x",
+		                      reinterpret_cast<uint64_t>(input_buffers[i].address),
+		                      input_buffers[i].size, head[0], head[1], head[2], head[3], head[4],
+		                      head[5], head[6], head[7]);
+	}
+	for (size_t i = 0; i < std::min<size_t>(output_buffers_num, 4) && output_buffers != nullptr;
+	     i++) {
+		used += std::snprintf(text + used, sizeof(text) - static_cast<size_t>(used), " out=0x%" PRIx64 "+%zu",
+		                      reinterpret_cast<uint64_t>(output_buffers[i].address),
+		                      output_buffers[i].size);
+	}
+	LOGF("AjmLog: ms=%.1f inst=0x%" PRIx32 " flags=0x%" PRIx64 " n=%zu/%zu%s sb=%zu -> res=0x%" PRIx32
+	     " int=0x%" PRIx32 " used=%zu made=%zu frames=%" PRIu32 " total=%" PRIu64 "\n",
+	     ms, instance, flags, input_buffers_num, output_buffers_num, text, sideband_size,
+	     static_cast<uint32_t>(result.result), static_cast<uint32_t>(result.internal_result),
+	     result.input_consumed, result.output_written, result.frames, result.total_decoded_samples);
 }
 
 int KYTY_SYSV_ABI AjmBatchJobRunSplit(AjmBatchInfo* info, uint32_t instance, uint64_t flags,
@@ -1090,6 +1228,8 @@ int KYTY_SYSV_ABI AjmBatchJobRunSplit(AjmBatchInfo* info, uint32_t instance, uin
 	AjmGaplessState* gapless = nullptr;
 	(void)AjmGetInstanceFormat(instance, nullptr, &decoder, &gapless);
 	AjmWriteSideband(flags, sideband_output, sideband_output_size, decoder, gapless, decode_result);
+	AjmLogRunSplit(instance, flags, input_buffers, input_buffers_num, output_buffers,
+	               output_buffers_num, sideband_output_size, decode_result);
 
 	return AjmAppendJob(info, 16 * (input_buffers_num + output_buffers_num) + 32, "run-split");
 }

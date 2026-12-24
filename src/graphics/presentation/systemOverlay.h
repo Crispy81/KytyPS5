@@ -28,6 +28,9 @@ void                     InitializeSystemOverlayInput(SDL_Window* window);
 void                     ShutdownSystemOverlayInput();
 bool                     ProcessSystemOverlayInput(const SDL_Event& event);
 SystemOverlayVisualState GetSystemOverlayVisualState() noexcept;
+// How far the shaders are prepared before the game starts; a total of 0 while they are looked for.
+void                     SetShaderProgress(uint64_t done, uint64_t total);
+void                     HideShaderProgress();
 void                     NotifyTrophyUnlocked(std::string_view name, int32_t grade,
                                               std::span<const std::byte> icon_png);
 

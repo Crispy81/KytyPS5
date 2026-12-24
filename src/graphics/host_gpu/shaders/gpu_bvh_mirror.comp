@@ -132,7 +132,11 @@ uint64_t Host(uint64_t address) {
 		g_present = false;
 		return 0ul;
 	}
-	return entry + (address & ((1ul << params.page_bits) - 1ul));
+	// Bit 0 tags an entry whose reads are reported; the address is good.
+	if ((entry & 1ul) != 0ul) {
+		atomicOr(faults[uint(page >> 5)], 1u << uint(page & 31ul));
+	}
+	return (entry & ~1ul) + (address & ((1ul << params.page_bits) - 1ul));
 }
 
 uint Read(uint64_t host, uint offset) {

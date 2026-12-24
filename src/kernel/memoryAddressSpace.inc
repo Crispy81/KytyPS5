@@ -113,6 +113,11 @@ public:
 	}
 
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_size; }
+	// Moves after every change of the page-to-backing table.
+	[[nodiscard]] uint64_t MapGeneration() const {
+		return m_map_generation.load(std::memory_order_acquire);
+	}
+	[[nodiscard]] const std::atomic<uint64_t>& MapGenerationCounter() const { return m_map_generation; }
 
 	void ZeroRange(uint64_t backing_offset, uint64_t size) {
 		std::memset(m_backing_base + backing_offset, 0, size);
@@ -133,6 +138,35 @@ public:
 		    [](uint64_t, uint64_t) {});
 	}
 
+	// Walks two backed spans of the same size together, as (destination, source, bytes) in the alias.
+	template <typename Func>
+	void ForEachAliasPair(uint64_t dst, uint64_t src, uint64_t size, Func&& func) const {
+		ForEachRun(
+		    src, size,
+		    [&](uint64_t src_offset, uint64_t src_start, uint64_t src_bytes) {
+			    const auto dst_begin = dst + (src_start - src);
+			    ForEachRun(
+			        dst_begin, src_bytes,
+			        [&](uint64_t dst_offset, uint64_t dst_start, uint64_t bytes) {
+				        func(m_backing_base + dst_offset,
+				             m_backing_base + src_offset + (dst_start - dst_begin), bytes);
+			        },
+			        [](uint64_t, uint64_t) {});
+		    },
+		    [](uint64_t, uint64_t) {});
+	}
+
+	// Callers hold the state lock and checked that the span is backed.
+	void FillBacking(uint64_t vaddr, uint32_t value, uint64_t size) {
+		ForEachRun(
+		    vaddr, size,
+		    [&](uint64_t offset, uint64_t, uint64_t bytes) {
+			    auto* words = reinterpret_cast<uint32_t*>(m_backing_base + offset);
+			    std::fill(words, words + bytes / sizeof(uint32_t), value);
+		    },
+		    [](uint64_t, uint64_t) {});
+	}
+
 	// Needs no lock: page entries are atomic and buckets live as long as the store.
 	[[nodiscard]] bool IsBacked(uint64_t vaddr, uint64_t size) const {
 		if (size == 0 || UINT64_MAX - vaddr < size) {
@@ -144,6 +178,26 @@ public:
 			}
 		}
 		return true;
+	}
+
+	// The writable alias of a span whose pages are all backed by one contiguous backing run, or
+	// zero. The GPU can import such a span and read and write the guest's bytes in place.
+	[[nodiscard]] uint64_t ContiguousAlias(uint64_t vaddr, uint64_t size) const {
+		if (size == 0 || UINT64_MAX - vaddr < size) {
+			return 0;
+		}
+		uint64_t alias = 0;
+		uint32_t runs  = 0;
+		bool     gap   = false;
+		ForEachRun(
+		    vaddr, size,
+		    [&](uint64_t offset, uint64_t, uint64_t) {
+			    if (runs++ == 0) {
+				    alias = reinterpret_cast<uint64_t>(m_backing_base) + offset;
+			    }
+		    },
+		    [&](uint64_t, uint64_t) { gap = true; });
+		return runs == 1 && !gap ? alias : 0;
 	}
 
 	// Needs no lock either, as the alias stays mapped. A read racing an unmap copies the backing's
@@ -271,6 +325,7 @@ private:
 			}
 			entries[page % BucketPages].store(entry, std::memory_order_relaxed);
 		}
+		m_map_generation.fetch_add(1, std::memory_order_acq_rel);
 	}
 
 	void ClearPages(uint64_t vaddr, uint64_t size) {
@@ -278,6 +333,7 @@ private:
 			m_pages[page / BucketPages].load(std::memory_order_relaxed)[page % BucketPages].store(
 			    0, std::memory_order_relaxed);
 		}
+		m_map_generation.fetch_add(1, std::memory_order_acq_rel);
 	}
 
 	static void SetFailure(FailureReason* out, FailureReason reason) {
@@ -439,6 +495,7 @@ private:
 #endif
 
 	uint8_t*                                                     m_backing_base = nullptr;
+	std::atomic<uint64_t>                                        m_map_generation {1};
 	uint64_t                                                     m_size         = 0;
 	std::array<std::atomic<std::atomic<uint32_t>*>, BucketCount> m_pages {};
 };
@@ -498,6 +555,10 @@ public:
 
 	[[nodiscard]] uint64_t GetGranularity() const { return m_granularity; }
 	[[nodiscard]] uint64_t GetBackingBase() const { return m_backing->GetBackingBase(); }
+	[[nodiscard]] uint64_t MapGeneration() const { return m_backing->MapGeneration(); }
+	[[nodiscard]] const std::atomic<uint64_t>& MapGenerationCounter() const {
+		return m_backing->MapGenerationCounter();
+	}
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_backing->GetBackingSize(); }
 
 	void ZeroBacking(uint64_t backing_offset, uint64_t size) {
@@ -539,8 +600,102 @@ public:
 		return m_backing->TryReadBacking(vaddr, data, size);
 	}
 
+	// Copies between two spans that are backed throughout and do not overlap.
+	bool TryCopyBacking(uint64_t dst, uint64_t src, uint64_t size) {
+		std::shared_lock state(g_memory_state_mutex);
+		if (!m_backing->IsBacked(dst, size) || !m_backing->IsBacked(src, size) ||
+		    (dst < src + size && src < dst + size)) {
+			return false;
+		}
+		// Two addresses can share a physical page.
+		m_backing->ForEachAliasPair(dst, src, size,
+		                            [](uint8_t* to, const uint8_t* from, uint64_t bytes) {
+			                            std::memmove(to, from, bytes);
+		                            });
+		return true;
+	}
+
+	bool TryFillBacking(uint64_t vaddr, uint32_t value, uint64_t size) {
+		std::shared_lock state(g_memory_state_mutex);
+		if (((vaddr | size) & 3u) != 0 || !m_backing->IsBacked(vaddr, size)) {
+			return false;
+		}
+		m_backing->FillBacking(vaddr, value, size);
+		return true;
+	}
+
+	// The bytes of the 4 KiB blocks that are the same in both spans; zero when one is not backed.
+	[[nodiscard]] uint64_t EqualBackingBytes(uint64_t first, uint64_t second, uint64_t size) {
+		std::shared_lock state(g_memory_state_mutex);
+		if (!m_backing->IsBacked(first, size) || !m_backing->IsBacked(second, size)) {
+			return 0;
+		}
+		uint64_t equal = 0;
+		m_backing->ForEachAliasPair(
+		    first, second, size, [&](const uint8_t* a, const uint8_t* b, uint64_t bytes) {
+			    for (uint64_t at = 0; at < bytes; at += 4096u) {
+				    const auto part = std::min<uint64_t>(4096u, bytes - at);
+				    if (std::memcmp(a + at, b + at, part) == 0) {
+					    equal += part;
+				    }
+			    }
+		    });
+		return equal;
+	}
+
+	bool FindBackingDifferences(uint64_t first, uint64_t second, uint64_t size,
+	                            std::vector<BackingPart>& parts) {
+		constexpr uint64_t Block = 65536;
+		parts.clear();
+		std::shared_lock state(g_memory_state_mutex);
+		if (!m_backing->IsBacked(first, size) || !m_backing->IsBacked(second, size) ||
+		    (first < second + size && second < first + size)) {
+			return false;
+		}
+		// Whole 4 KiB at a time without a branch per word, so the compiler can use vectors.
+		const auto same = [](const uint8_t* a, const uint8_t* b, uint64_t bytes) {
+			for (; bytes >= 4096u; bytes -= 4096u, a += 4096u, b += 4096u) {
+				uint64_t difference = 0;
+				for (uint64_t i = 0; i < 4096u; i += sizeof(uint64_t)) {
+					uint64_t x = 0, y = 0;
+					std::memcpy(&x, a + i, sizeof(x));
+					std::memcpy(&y, b + i, sizeof(y));
+					difference |= x ^ y;
+				}
+				if (difference != 0) {
+					return false;
+				}
+			}
+			return bytes == 0 || std::memcmp(a, b, bytes) == 0;
+		};
+		uint64_t offset = 0; // The pairs come in order and leave no gaps.
+		m_backing->ForEachAliasPair(
+		    first, second, size, [&](const uint8_t* a, const uint8_t* b, uint64_t bytes) {
+			    while (bytes != 0) {
+				    const auto part = std::min(Block - ((first + offset) & (Block - 1u)), bytes);
+				    if (!same(a, b, part)) {
+					    if (!parts.empty() &&
+					        offset - (parts.back().first + parts.back().second) <= Block) {
+						    parts.back().second = offset + part - parts.back().first;
+					    } else {
+						    parts.emplace_back(offset, part);
+					    }
+				    }
+				    a += part;
+				    b += part;
+				    offset += part;
+				    bytes -= part;
+			    }
+		    });
+		return true;
+	}
+
 	[[nodiscard]] bool IsBacked(uint64_t vaddr, uint64_t size) const {
 		return m_backing->IsBacked(vaddr, size);
+	}
+
+	[[nodiscard]] uint64_t ContiguousAlias(uint64_t vaddr, uint64_t size) const {
+		return m_backing->ContiguousAlias(vaddr, size);
 	}
 
 	template <bool copy_private>

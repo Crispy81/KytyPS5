@@ -11,6 +11,9 @@ void Translator::FailMissingTranslation(const Decoder::Instruction& inst) {
 void Translator::TranslateInstruction(const Decoder::Instruction& inst) {
 	current_opcode = inst.opcode;
 	current_pc     = inst.pc;
+	if (nan_write_probe) {
+		CaptureProbeSources(inst);
+	}
 
 	switch (inst.opcode) {
 		case Decoder::Opcode::UNKNOWN:

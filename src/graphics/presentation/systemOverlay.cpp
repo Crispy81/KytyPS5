@@ -9,6 +9,7 @@
 #include "gpu_blit_shaders/gpu_imgui_hdr_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/presentation/ddsImage.h"
+#include "graphics/presentation/cheatsOverlay.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/splashAnimation.h"
 #include "graphics/presentation/window/hostInput.h"
@@ -251,6 +252,10 @@ std::array<std::filesystem::path, 2> g_splash_paths;
 std::atomic<bool>                    g_splash_active {false};
 std::atomic<Clock::duration::rep>    g_splash_hidden_at {0};
 bool                                 g_splash_logo_first = false;
+std::atomic<bool>                    g_shader_progress {false};
+std::atomic<uint64_t>                g_shader_done {0};
+std::atomic<uint64_t>                g_shader_total {0};
+std::atomic<uint64_t>                g_shader_revision {0};
 
 std::vector<std::string_view> WrapTrophyTitle(std::string_view text, float font_size, float width) {
 	std::vector<std::string_view> lines;
@@ -628,7 +633,11 @@ PFN_vkVoidFunction LoadVulkanFunction(const char* name, void* user_data) {
 }
 
 void CheckVulkanResult(VkResult result) {
-	EXIT_IF(result != VK_SUCCESS);
+	// ImGui reports positive codes (such as VK_SUBOPTIMAL_KHR) too; only errors are fatal.
+	if (result < 0) {
+		EXIT("system overlay: Vulkan call failed with VkResult %d (-4 is device lost)\n",
+		     static_cast<int>(result));
+	}
 }
 
 } // namespace
@@ -703,6 +712,18 @@ void ShutdownSystemOverlayInput() {
 	g_input_window = nullptr;
 }
 
+void SetShaderProgress(uint64_t done, uint64_t total) {
+	const bool changed = g_shader_done.exchange(done) != done;
+	if (g_shader_total.exchange(total) == total && !changed && g_shader_progress) return;
+	g_shader_progress = true;
+	g_shader_revision++;
+}
+
+void HideShaderProgress() {
+	g_shader_progress = false;
+	g_shader_revision++;
+}
+
 SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
 	const auto core   = CoreIme::GetVisualState();
 	const auto dialog = DialogIme::GetVisualState();
@@ -711,10 +732,10 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
 	const bool splash        = g_splash_active.load(std::memory_order_acquire);
 	const auto cursor        = GetHostInputTouchPadVisualState();
 	return {core.active || dialog.active || system.active || trophy_active || splash ||
-	            cursor.enabled,
+	            cursor.enabled || CheatsPanelVisible() || g_shader_progress,
 	        core.revision + dialog.revision + system.revision + (trophy_active ? 1u : 0u) +
 	            (splash ? 2u : 0u) + static_cast<decltype(core.revision)>(cursor.revision) +
-	            PerformanceOverlayRevision()};
+	            PerformanceOverlayRevision() + CheatsPanelRevision() + g_shader_revision};
 }
 
 bool ProcessSystemOverlayInput(const SDL_Event& event) {
@@ -911,6 +932,7 @@ struct SystemOverlay::Impl {
 		io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
 		io.BackendPlatformName = "Kyty system overlay input";
 		AddSystemFontFallbacks(io);
+		LoadCheatsPanelFonts(io);
 		ImGui::StyleColorsDark();
 		auto& style          = ImGui::GetStyle();
 		style.WindowRounding = 10.0f;
@@ -1831,13 +1853,60 @@ struct SystemOverlay::Impl {
 		draw->PopClipRect();
 	}
 
+	// The count, and under it a bar with its percentage.
+	static void DrawShaderProgress(vk::Extent2D frame_extent) {
+		if (!g_shader_progress) return;
+		const auto  total    = g_shader_total.load();
+		const auto  done     = std::min(g_shader_done.load(), total);
+		const auto  width    = static_cast<float>(frame_extent.width);
+		const auto  height   = static_cast<float>(frame_extent.height);
+		const float scale    = std::max(0.5f, height / 1080.0f);
+		const float size     = 30.0f * scale;
+		const float fraction = total != 0 ? static_cast<float>(done) / static_cast<float>(total) : 0.0f;
+		const auto  text     = total != 0 ? fmt::format("Compiling shaders: {} of {}", done, total)
+		                                  : std::string("Looking for the game's shaders...");
+		// Rounded down: 100% only when all are done.
+		const auto  percent = fmt::format("{}%", total != 0 ? done * 100u / total : 0u);
+		auto*       font    = ImGui::GetFont();
+		const auto  measure = [&](const std::string& value) {
+			return font->CalcTextSizeA(size, std::numeric_limits<float>::max(), 0.0f, value.c_str()).x;
+		};
+		const float bar_width  = std::min(700.0f * scale, width * 0.6f);
+		const float bar_height = 22.0f * scale;
+		const float margin     = 28.0f * scale;
+		const float number     = measure("100%") + 18.0f * scale;
+		const float left       = (width - bar_width - number) * 0.5f;
+		const float top        = height * 0.8f;
+		const float bar_top    = top + size + 16.0f * scale;
+		const float bar_right  = left + bar_width;
+		const float bottom     = bar_top + bar_height;
+		auto*       draw       = ImGui::GetForegroundDrawList();
+		draw->AddRectFilled({left - margin, top - margin},
+		                    {bar_right + number + margin, bottom + margin},
+		                    IM_COL32(12, 14, 20, 215), 14.0f * scale);
+		draw->AddText(font, size, {(width - measure(text)) * 0.5f, top}, IM_COL32(240, 242, 248, 255),
+		              text.c_str());
+		const float round = bar_height * 0.5f;
+		draw->AddRectFilled({left, bar_top}, {bar_right, bottom}, IM_COL32(62, 66, 80, 255), round);
+		if (fraction > 0.0f) {
+			draw->PushClipRect({left, bar_top}, {left + bar_width * fraction, bottom}, true);
+			draw->AddRectFilled({left, bar_top}, {bar_right, bottom}, IM_COL32(64, 146, 255, 255),
+			                    round);
+			draw->PopClipRect();
+		}
+		draw->AddText(font, size,
+		              {bar_right + 18.0f * scale, bar_top + (bar_height - size) * 0.5f},
+		              IM_COL32(240, 242, 248, 255), percent.c_str());
+	}
+
 	bool PrepareFrame(vk::Extent2D frame_extent, vk::Format format, uint32_t image_count) {
 		OverlaySnapshot snapshot;
 		const bool      has_overlay = GetOverlaySnapshot(&snapshot);
 		const auto now = Clock::now();
 		if (!has_overlay && !g_trophy_notification_active.load(std::memory_order_acquire) &&
 		    !g_splash_active.load(std::memory_order_acquire) &&
-		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled()) {
+		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled() &&
+		    !CheatsPanelVisible() && !g_shader_progress) {
 			return false;
 		}
 		const auto prepared_session = snapshot.session;
@@ -1868,7 +1937,9 @@ struct SystemOverlay::Impl {
 		ImGui_ImplVulkan_NewFrame();
 		ImGui::NewFrame();
 		DrawSplash(frame_extent);
+		DrawShaderProgress(frame_extent);
 		const float performance_bottom = DrawPerformanceOverlay(graphics, frame_extent);
+		DrawCheatsPanel(frame_extent);
 		GetOverlaySnapshot(&snapshot);
 		if (has_overlay && snapshot.session == prepared_session) {
 			if (snapshot.session.kind == OverlayKind::Dialog) {

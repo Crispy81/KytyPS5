@@ -29,6 +29,12 @@ namespace Libs::Graphics::ShaderRecompiler::IR {
 // Finite descriptor domains also bound the arithmetic used to prove their indices.
 constexpr uint32_t MaxIndirectDescriptorProbes = 65536u;
 
+// Rows an image table at a raw address gets when nothing in the shader bounds its key (a texture
+// index read from vertex data); its slots become an image heap. 0 (the default) keeps such a
+// shader failing resource tracking. Set per title by the pipeline cache.
+void     SetUnboundedImageTableRows(uint32_t rows);
+uint32_t UnboundedImageTableRows();
+
 enum class ResourceKind {
 	None,
 	ScalarBuffer,
@@ -263,6 +269,7 @@ enum class StageOutputKind {
 	ObjectPrimitiveId,
 	Depth,
 	SampleMask,
+	StencilRef,
 	PointSize,
 	ClipDistance,
 	CullDistance,
@@ -537,7 +544,7 @@ struct Bindings {
 
 struct ShaderInfo {
 	static constexpr uint32_t MaxBufferRoots  = 64;
-	static constexpr uint32_t MaxImages       = 64;
+	static constexpr uint32_t MaxImages       = 128; // TLOU Part II has a pixel shader with over 64.
 	static constexpr uint32_t MaxSamplers     = 32;
 
 	std::vector<BufferResource>      buffers;
@@ -737,6 +744,7 @@ struct ResourcePlan {
 	std::unique_ptr<Xbyak::CodeGenerator> srt_code;
 	uint32_t                              srt_user_data = 0; // User-data DWORDs the walker reads.
 	uint32_t                              srt_captures  = 0; // Scratch offset of loaded addresses.
+	uint32_t                              srt_fast_memo = 0; // Scratch offset of the fast-memo pointer.
 	// GPU-thread scratch for walker results and material keys.
 	mutable std::vector<uint64_t>           srt_scratch;
 	mutable std::vector<uint32_t>           material_keys;
@@ -779,6 +787,11 @@ bool  EquivalentSelectorDomain(const ResourcePlan& program,
                                const DescriptorSource::IndirectDescriptor& left,
                                const DescriptorSource::IndirectDescriptor& right);
 Value ResolveInvariantPhi(const ResourcePlan& program, Value value);
+// A two-way Phi that merges an if-then or if-else on one block's condition reads as
+// Select(condition, on_true, on_false). Off unless SetBranchPhiDescriptors(true).
+bool ResolveBranchPhi(Value value, Value& condition, Value& on_true, Value& on_false);
+void SetBranchPhiDescriptors(bool enabled);
+bool BranchPhiDescriptors();
 Value ResolveActiveU32(Value value, Value active);
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

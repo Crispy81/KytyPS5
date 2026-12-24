@@ -24,7 +24,8 @@ enum class BranchCondition {
 };
 
 struct ConditionExpression {
-	enum class Op { Constant, Variable, Native, Not, Or };
+	// Selector: whether the scalar register with code lhs holds rhs.
+	enum class Op { Constant, Variable, Native, Selector, Not, Or };
 	Op       op;
 	uint32_t lhs;
 	uint32_t rhs = UINT32_MAX;
@@ -102,6 +103,7 @@ struct Graph {
 	uint32_t                                entry_block   = UINT32_MAX;
 	bool                                    irreducible   = false;
 	bool                                    unsupported   = false;
+	bool                                    only_tables   = false; // Irreducible for jump tables alone.
 	FailureKind                             failure_kind  = FailureKind::None;
 	uint32_t                                failure_block = UINT32_MAX;
 	std::string                             unsupported_reason;
@@ -121,7 +123,7 @@ bool MayWriteScalarRegister(const Decoder::Instruction& inst, uint32_t code, uin
 std::optional<uint32_t> FindScalarDefinition(const Decoder::Program& program, const Graph& graph,
                                              uint32_t before, uint32_t code, uint32_t wave_size,
                                              std::vector<uint32_t>& crossed_calls);
-// Returns structured control flow or failure diagnostics without changing the native graph.
+// Jump tables become a branch per target. Returns structured control flow or failure diagnostics without changing the native graph.
 // On failure, failure_block is an original block ID or UINT32_MAX.
 Graph       Structurize(const Graph& graph);
 std::string BranchConditionToString(BranchCondition condition);

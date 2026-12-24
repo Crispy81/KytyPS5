@@ -7,13 +7,34 @@
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
 
+#include <array>
+#include <source_location>
+#include <memory>
+#include <string_view>
+#include <tuple>
+#include <map>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <queue>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::Graphics {
+
+class Buffer;
+class DescriptorHeap;
+
+// KYTY_FRAME_DIFF: called at every frame boundary on the GPU thread.
+void FrameDiffBoundary();
+// KYTY_FRAME_DIFF: true inside the logging window; the number FrameDiff lines give the frame now
+// being recorded.
+[[nodiscard]] bool     FrameDiffActive();
+[[nodiscard]] uint64_t FrameDiffFrame();
+
+// GPU thread: the submission being processed came from a guest compute queue (KYTY_GPU_PROFILE).
+inline bool g_guest_compute_queue = false;
 
 class CommandScheduler {
 public:
@@ -29,13 +50,34 @@ public:
 	CommandBuffer& BeginCommand();
 	uint64_t       Submit(SubmitInfo submit = {});
 	// CPU-side breadcrumbs, tagged with the command buffer's submission tick.
+	// Charges the GPU time from here to the next mark to `kind` (KYTY_GPU_PROFILE=1).
+	void ProfileMark(const char* kind, uint64_t shader = 0, uint64_t secondary = 0,
+	                 uint64_t groups = 0);
 	void TraceGpuWork(const char* kind, uint64_t shader, uint64_t secondary,
 	                  uint64_t a, uint64_t b, uint64_t c);
+	// Records work for the device-loss dump. The emulator's own passes call it directly, guest
+	// draws and dispatches through TraceGpuWork. KYTY_GPU_MARKERS=1: the GPU also notes which
+	// record it reached and which it finished (VK_AMD_buffer_marker), and the dump prints both.
+	void MarkGpuWork(const char* kind, uint64_t shader, uint64_t secondary = 0, uint64_t a = 0,
+	                 uint64_t b = 0, uint64_t c = 0);
+	// Describes the pipeline of the work marked next, for the same dump; needs KYTY_GPU_MARKERS=1.
+	void NoteGpuPipeline(vk::Pipeline pipeline, bool joined, bool pushed);
+	// KYTY_INDIRECT_ARGS_TRACE=1: copies the group counts of the last traced indirect dispatch
+	// into host memory on the GPU, so a device-loss dump can print what the GPU launched.
+	void TraceIndirectArgs(vk::CommandBuffer command, vk::Buffer source, uint64_t offset);
+	[[nodiscard]] static bool IndirectArgsTraceEnabled();
 	// Deferred callbacks can observe an externally owned drain, but cannot initiate shutdown:
 	// the priority runner cannot join itself.
 	void                      Shutdown();
-	void                      Wait(uint64_t tick);
+	void                      Wait(uint64_t             tick,
+	                               std::source_location where = std::source_location::current());
 	void                      PopPendingOperations();
+	// A guest draw or dispatch starts: nothing prepared for earlier ones is held any more.
+	void BeginGuestWork() {
+		m_guest_work++;
+		PopPendingOperations();
+	}
+	[[nodiscard]] uint64_t    GuestWork() const noexcept { return m_guest_work; }
 	void                      DrainPriorityOperations();
 	void                      WaitPriorityOperations(uint64_t tick);
 	// Guest-memory completions use the priority queue; normal callbacks maintain GPU resources.
@@ -50,6 +92,8 @@ public:
 	[[nodiscard]] uint64_t         CurrentTick() const noexcept { return m_master.CurrentTick(); }
 	[[nodiscard]] bool             IsFree(uint64_t tick);
 	[[nodiscard]] MasterSemaphore& GetMasterSemaphore() noexcept { return m_master; }
+	// A descriptor set for work in the current command buffer (helperPass.h, KYTY_BOUND_TABLES).
+	[[nodiscard]] vk::DescriptorSet CommitHelperSet(vk::DescriptorSetLayout layout);
 	[[nodiscard]] DynamicState&    GetDynamicState() noexcept { return m_dynamic_state; }
 	[[nodiscard]] RenderContext&   Context() const noexcept { return m_context; }
 	[[nodiscard]] GraphicContext&  Graphics() const noexcept { return m_graphics; }
@@ -83,9 +127,16 @@ private:
 		uint64_t                     tick = 0;
 	};
 
+	struct GpuTracePipeline {
+		uint64_t handle    = 0; // 0: not noted.
+		uint64_t first_use = 0; // The first record that used it.
+		bool     joined    = false;
+		bool     pushed    = false;
+	};
 	struct GpuTraceEntry {
 		uint64_t tick, shader, secondary, a, b, c;
 		const char* kind;
+		GpuTracePipeline pipeline;
 	};
 	static constexpr size_t GpuTraceCapacity = 32768;
 	void DumpGpuWork(uint64_t failed_tick, uint64_t completed_tick) const;
@@ -95,10 +146,12 @@ private:
 	void QueueOperation(Common::UniqueFunction<void>&& operation, bool priority);
 	void RunOperation(Common::UniqueFunction<void>&& operation);
 
+	uint64_t                     m_guest_work = 1;
 	MasterSemaphore              m_master;
 	RenderContext&               m_context;
 	GraphicContext&              m_graphics;
 	CommandPool                  m_command_pool;
+	std::unique_ptr<DescriptorHeap> m_helper_sets; // Made at first use; its sets live by m_master.
 	CommandBuffer                m_command;
 	DynamicState                 m_dynamic_state;
 	std::queue<PendingOperation> m_pending_operations;
@@ -107,6 +160,55 @@ private:
 	std::condition_variable      m_operation_available;
 	std::vector<GpuTraceEntry>    m_gpu_trace = std::vector<GpuTraceEntry>(GpuTraceCapacity);
 	uint64_t                     m_gpu_trace_count = 0;
+	GpuTracePipeline             m_gpu_trace_pipeline; // For the next record.
+	std::unordered_map<uint64_t, uint64_t> m_gpu_trace_first_use; // By pipeline handle.
+	std::unique_ptr<Buffer>      m_indirect_args_ring;
+	std::unique_ptr<Buffer>      m_gpu_markers; // Records reached, records finished.
+	// GPU busy time from per-command-buffer timestamps, logged every five seconds.
+	static constexpr uint32_t    GpuTimeSlots = 1024;
+	void                         GpuTimeBegin();
+	void                         GpuTimeEnd(uint64_t tick);
+	void                         GpuTimeCollect();
+	// KYTY_GPU_PROFILE=1: a bottom-of-pipe timestamp at each mark charges the GPU time since the
+	// previous mark to the previous mark's label.
+	struct ProfileLabel {
+		const char* kind      = nullptr;
+		uint64_t    shader    = 0;
+		uint64_t    secondary = 0;
+		uint64_t    groups    = 0; // Of a direct dispatch.
+		bool        compute_queue = false;
+	};
+	struct ProfileBlock {
+		uint64_t                  tick = 0;
+		uint32_t                  used = 0;
+		std::vector<ProfileLabel> labels;
+	};
+	static constexpr uint32_t ProfileBlocks      = 64;
+	static constexpr uint32_t ProfileBlockQueries = 4096;
+	void                      ProfileBegin();
+	void                      ProfileEnd();
+	void                      ProfileSubmitted(uint64_t tick);
+	void                      ProfileCollect(uint64_t known);
+	vk::QueryPool             m_profile_pool    = nullptr;
+	int32_t                   m_profile_current = -1;
+	uint32_t                  m_profile_next    = 0;
+	std::vector<ProfileBlock> m_profile_blocks;
+	struct ProfileTotal {
+		uint64_t ns            = 0;
+		uint64_t count         = 0;
+		uint64_t groups        = 0;
+		uint64_t max_groups    = 0;
+		uint64_t compute_queue = 0; // Marks made for guest compute queues.
+	};
+	std::map<std::tuple<std::string_view, uint64_t, uint64_t>, ProfileTotal> m_profile_totals;
+	std::chrono::steady_clock::time_point m_profile_start = std::chrono::steady_clock::now();
+	vk::QueryPool                m_gpu_time_pool = nullptr;
+	uint32_t                     m_gpu_time_slot = 0;
+	std::vector<uint64_t>        m_gpu_time_ticks = std::vector<uint64_t>(GpuTimeSlots, 0);
+	std::array<bool, GpuTimeSlots> m_gpu_time_joined {}; // HalvesCompare::Joined at the start.
+	uint64_t                     m_gpu_time_busy_ns = 0;
+	uint64_t                     m_gpu_time_buffers = 0;
+	std::chrono::steady_clock::time_point m_gpu_time_start = std::chrono::steady_clock::now();
 	std::jthread                 m_priority_thread;
 	uint64_t                     m_priority_active_tick = 0; // 0 while none runs
 	OperationState               m_operation_state      = OperationState::Open;

@@ -37,6 +37,8 @@ struct ImageMetadataInfo {
 	bool                stencil_compressed   = false;
 	bool                clear_register_valid = false;
 	bool                dcc_alpha_msb        = true;
+
+	bool operator==(const ImageMetadataInfo&) const = default;
 };
 
 struct ImageSubresources {
@@ -161,6 +163,10 @@ struct ImageInfo {
 		       GetColorTransform() == other.GetColorTransform();
 	}
 	[[nodiscard]] ImageSubresource SubresourceOf(const ImageInfo& container) const noexcept;
+	// The texture that starts at level `skip` of this tiled single-layer one, at the same address:
+	// the smallest levels come first in guest memory. False when its levels would not lie exactly
+	// where this texture's do, as when skip is past the first level of the shared tail block.
+	[[nodiscard]] bool WithoutLevels(uint32_t skip, ImageInfo& out) const;
 };
 
 struct ImageViewInfo {

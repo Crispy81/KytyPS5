@@ -1,6 +1,7 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
 #include "common/assert.h"
+#include "common/hostProfile.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
@@ -8,12 +9,18 @@
 #include "graphics/shader/shaderBindings.h"
 
 #include <algorithm>
+#include <atomic>
+#include <string>
+#include <unordered_map>
+#include <mutex>
 #include <array>
 #include <bit>
 #include <cstdio>
+#include <cstdlib>
 #include <fmt/format.h>
 #include <functional>
 #include <numeric>
+#include <optional>
 #include <unordered_set>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -29,11 +36,37 @@ uint64_t BufferBindingSize(const BufferResource& resource, const ShaderBufferRes
 namespace {
 
 constexpr uint64_t AddressMask            = 0x0000ffffffffffffull;
+// Entries all rows of a counted selector list may hold together. Uncharted: Legacy of Thieves
+// lists up to 16 lights for each of 160x90 tiles; only the distinct keys are kept.
+constexpr uint64_t MaxCountedRowEntries   = uint64_t {1} << 22u;
+
+std::atomic<void (*)(std::string_view)> g_specialization_failure_sink {nullptr};
 
 bool SpecializationFail(std::string_view message) {
+	if (CurrentSrtWalkContext() != nullptr) return false;
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
 	             static_cast<int>(message.size()), message.data());
+	if (const auto sink = g_specialization_failure_sink.load(std::memory_order_relaxed)) {
+		sink(message);
+	}
 	return false;
+}
+
+// A recovered problem: logged (capped per message by the sink) but not printed on every call.
+void SpecializationNote(std::string_view message) {
+	if (CurrentSrtWalkContext() != nullptr) return;
+	if (const auto sink = g_specialization_failure_sink.load(std::memory_order_relaxed)) {
+		sink(message);
+	}
+}
+
+// KYTY_NULL_MISMATCHED_IMAGES=1 (a title default for Uncharted: Legacy of Thieves): an indirect
+// image table entry of another type than the one the shader samples is bound as null instead of
+// skipping the draw. So is the entry of key -1 ("no texture" in The Last of Us Part II), whose
+// address lies past the 4 GiB a table can span.
+bool NullMismatchedIndirectImages() {
+	const char* text = std::getenv("KYTY_NULL_MISMATCHED_IMAGES");
+	return text != nullptr && *text != '\0' && *text != '0';
 }
 
 Decoder::ImageDimension DescriptorDimension(const DescriptorValue&  descriptor,
@@ -390,15 +423,19 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 		    counts.GetSize() / 4u > MaxIndirectDescriptorProbes) return false;
 		std::vector<uint32_t> lengths(counts.GetSize() / 4u);
 		if (!ReadScalarTable(counts.Base48(), counts.GetSize(), 0u, runtime, lengths)) return false;
-		uint32_t total = 0;
+		uint64_t total = 0;
 		for (size_t row = 0; row < lengths.size(); ++row) {
 			const auto length = lengths[row];
-			if (length > MaxIndirectDescriptorProbes - total ||
-			    (length != 0u && uint64_t {row} * rows.stride + uint64_t {length} * 4u >
-			                         UINT32_MAX + 1ull)) return false;
 			total += length;
+			if (length > MaxIndirectDescriptorProbes || total > MaxCountedRowEntries ||
+			    (length != 0u && uint64_t {row} * rows.stride + uint64_t {length} * 4u >
+			                         UINT32_MAX + 1ull))
+				return SpecializationFail(fmt::format(
+				    "counted selector rows: row={} of {} length={} total={} stride={}", row,
+				    lengths.size(), length, total, rows.stride));
 		}
-		keys.reserve(total);
+		// Rows repeat the same few keys, and the total can pass the limit on distinct ones.
+		std::vector<bool> seen(MaxIndirectDescriptorProbes);
 		std::vector<uint32_t> batch;
 		for (size_t row = 0; row < lengths.size();) {
 			if (lengths[row] == 0u) { ++row; continue; }
@@ -420,7 +457,20 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 			for (; row < next; ++row) {
 				if (lengths[row] == 0u) continue;
 				const auto begin = batch.begin() + (uint64_t {row} * rows.stride / 4u - first);
-				keys.insert(keys.end(), begin, begin + lengths[row]);
+				for (const auto key: std::span(begin, lengths[row])) {
+					if (key < seen.size()) {
+						if (seen[key]) continue;
+						seen[key] = true;
+					}
+					keys.push_back(key);
+				}
+			}
+			if (keys.size() > MaxIndirectDescriptorProbes) {
+				std::ranges::sort(keys);
+				keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+				if (keys.size() > MaxIndirectDescriptorProbes)
+					return SpecializationFail(fmt::format(
+					    "counted selector rows: {} distinct keys in {} entries", keys.size(), total));
 			}
 		}
 	} else if (selector->bitset) {
@@ -593,10 +643,14 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	const bool byte_keys = IsBoundedDescriptorTable(program, indirect);
 	const bool buffer_selector = validate_buffer_keys != nullptr && byte_keys && selector != nullptr;
 	const bool absolute_offsets = byte_keys && !buffer_selector;
+	auto* const context = CurrentSrtWalkContext();
+	auto& material_keys = context != nullptr ? context->material_keys : program.material_keys;
 	auto* selector_keys = selector != nullptr
-	    ? &program.selector_keys[program.selector_groups[source_index]] : nullptr;
-	auto& keys = selector_keys != nullptr ? selector_keys->values : program.material_keys;
-	auto& byte_offsets = program.material_keys;
+	    ? &(context != nullptr ? context->selector_keys
+	                           : program.selector_keys)[program.selector_groups[source_index]]
+	    : nullptr;
+	auto& keys = selector_keys != nullptr ? selector_keys->values : material_keys;
+	auto& byte_offsets = material_keys;
 	const auto children_begin = descriptors.size();
 	const auto root_resource = specializations[resource_index];
 	const auto intern_candidate = [&](const DescriptorValue& candidate) {
@@ -657,6 +711,19 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			if (byte_keys) {
 				table_base += uint64_t {indirect.table_offset} + (indirect.table_immediate & ~3u);
 				table_size = (uint64_t {*indirect.table_maximum} + 1u) * indirect.table_stride;
+				// An unbounded table given UnboundedImageTableRows rows can run past its mapping
+				// (The Last of Us Part I: ~90 real rows of 4096), which failed the whole read and
+				// skipped the draw. Keep the largest readable prefix, halving the row count.
+				if (const auto rows = UnboundedImageTableRows();
+				    rows != 0u && dword_count == 8u && indirect.table_stride != 0u &&
+				    uint64_t {*indirect.table_maximum} + 1u == rows) {
+					std::array<uint32_t, 1> probe {};
+					while (table_size > indirect.table_stride &&
+					       !ReadScalarTable(table_base, table_size, table_size - 4u, runtime, probe)) {
+						table_size = std::max<uint64_t>(table_size / 2u / indirect.table_stride, 1u) *
+						             indirect.table_stride;
+					}
+				}
 			}
 		} else if (DecodeBufferDescriptor(table_value, table)) {
 			table_base = table.Base48();
@@ -761,7 +828,12 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			}
 			// Affine SMEM offsets wrap in U32 before adding the aligned immediate.
 			// Image heaps retain one bulk snapshot and their absolute byte-offset mapping.
-			auto& heap_words = program.material_keys;
+			auto& heap_words = material_keys;
+			if (context != nullptr &&
+			    (context->failed || (image_heap && table_size > SrtWalkContext::MaxTableBytes))) {
+				context->failed = true;
+				return false;
+			}
 			if (image_heap) {
 				heap_words.resize(table_size / 4u);
 				if (!ReadScalarTable(table_base, table_size, 0u, runtime, heap_words))
@@ -844,7 +916,12 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		} else {
 			if (!indirect.selector_mask.IsEmpty() && table_value.dword_count != 2u) return false;
 			if (!selector_keys->resolved) {
-				if (!ResolveSelectorKeys(program, indirect, material_value, runtime, keys)) return false;
+				if (!ResolveSelectorKeys(program, indirect, material_value, runtime, keys))
+					return failed("selector keys",
+					    fmt::format("rows={} bitset={} stride={} offset={} material={:08x},{:08x},{:08x},{:08x}",
+					        selector->rows.has_value(), selector->bitset, selector->stride, selector->offset,
+					        material_value.dwords[0], material_value.dwords[1], material_value.dwords[2],
+					        material_value.dwords[3]));
 				selector_keys->resolved = true;
 			}
 		}
@@ -881,7 +958,12 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			if (!(absolute_offsets && key == UINT32_MAX) &&
 			    !ReadScalarTable(table_base, table_size, table_offset, runtime,
 			                     std::span(candidate.dwords).first(read_dwords))) {
-				return read_failed("table descriptor read", key, 0u, table_base, table_offset, descriptor_bytes);
+				if (!std::is_same_v<Specialization, ResourceSpecialization::Image> || key != UINT32_MAX ||
+				    !NullMismatchedIndirectImages()) {
+					return read_failed("table descriptor read", key, 0u, table_base, table_offset, descriptor_bytes);
+				}
+				SpecializationNote("indirect image table key -1 bound as null");
+				candidate.dwords.fill(0u);
 			}
 		} else if (!WalkedDescriptor(program, sources[entry], candidate)) {
 			return false;
@@ -975,6 +1057,22 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			return SpecializationFail(fmt::format("image resource {} has an invalid class", i));
 		}
 		image.mip_count = ImageMipCount(base, descriptor);
+		// The same table runs past its last texture into other memory (Uncharted: Legacy of Thieves,
+		// format 52 in ull_12). Such a slot is no texture, so it must not skip the draw either.
+		if (image.indirect_root != ImageResource::NoIndirectImage && !NullImageDescriptor(descriptor) &&
+		    base.resource_class != ImageResourceClass::Storage && NullMismatchedIndirectImages()) {
+			const auto format =
+			    static_cast<Prospero::BufferFormat>((descriptor.dwords[1] >> 20u) & 0x1ffu);
+			if (DescriptorDimension(descriptor, base.dimension) == Decoder::ImageDimension::Unknown ||
+			    Prospero::SampledTextureNumericClass(Prospero::RemapTextureFormat(format)) ==
+			        Prospero::TextureNumericClass::Unsupported) {
+				SpecializationNote(
+				    fmt::format("indirect image table at pc 0x{:08x} has entries that are no textures "
+				                "(bound as null)", base.first_use_pc));
+				snapshot.images[i].dwords.fill(0u);
+				image.mip_count = ImageMipCount(base, descriptor);
+			}
+		}
 		// A null T# reads zero; it keeps the dimension and cube its instructions declare.
 		if (NullImageDescriptor(descriptor)) {
 			image.numeric_class = base.atomic ? Prospero::TextureNumericClass::Uint
@@ -1127,8 +1225,23 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		if (resource_count < 2u || exemplar == ImageResource::NoIndirectImage) {
 			return SpecializationFail("indirect image specialization has no typed candidate");
 		}
-		const auto& image_class = specialization.images[exemplar];
 		const auto& base = program.info.images[root_index];
+		// A shader that samples cubes never picks the 2D array entries of a mixed table. They are
+		// stray or unrelated T#s (Uncharted: Legacy of Thieves, ull_27 to ull_29: 1280x720 with 8065
+		// layers, 512x512 with 1581), and creating their images stopped the emulator.
+		const bool only_cubes = base.cube && base.resource_class != ImageResourceClass::Storage &&
+		                        NullMismatchedIndirectImages();
+		if (only_cubes) {
+			for (uint32_t resource = 0; resource < specialization.images.size(); resource++) {
+				if (specialization.images[resource].indirect_root == root_index &&
+				    !NullImageDescriptor(snapshot.images[resource]) &&
+				    DescriptorIsCube(snapshot.images[resource])) {
+					exemplar = resource;
+					break;
+				}
+			}
+		}
+		const auto& image_class = specialization.images[exemplar];
 		const bool storage_swizzle = base.unfiltered_access_only &&
 		    base.resource_class == ImageResourceClass::Storage;
 		const auto is_2d = [](Decoder::ImageDimension dimension) {
@@ -1180,13 +1293,36 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			    is_1d_or_2d(image_class.dimension);
 			const bool prefix_coordinates =
 			    leading_coordinates && leading(image.dimension, snapshot.images[candidate]);
-			if ((!same_coordinates && !(is_2d(image.dimension) && is_2d(image_class.dimension)) &&
+			const bool not_a_cube = only_cubes && !NullImageDescriptor(snapshot.images[candidate]) &&
+			                        !DescriptorIsCube(snapshot.images[candidate]);
+			if (not_a_cube ||
+			    (!same_coordinates && !(is_2d(image.dimension) && is_2d(image_class.dimension)) &&
 			     !unfiltered_coordinates && !prefix_coordinates) ||
 			    image.conversion_format != image_class.conversion_format ||
 			    (!storage_swizzle && image.shader_swizzle != image_class.shader_swizzle)) {
-				return SpecializationFail(
-				    fmt::format("indirect image table at pc 0x{:08x} has incompatible candidates",
-				                program.info.images[root_index].first_use_pc));
+				const auto& got  = snapshot.images[candidate].dwords;
+				const auto& want = snapshot.images[exemplar].dwords;
+				auto message = fmt::format(
+				    "indirect image table at pc 0x{:08x} has incompatible candidates: base dim={} "
+				    "exemplar {} dim={} cube={} fmt={} swz={:#x} dw1={:08x} dw3={:08x}; "
+				    "candidate {} dim={} cube={} fmt={} swz={:#x} dw1={:08x} dw3={:08x}",
+				    program.info.images[root_index].first_use_pc, static_cast<int>(base.dimension),
+				    exemplar, static_cast<int>(image_class.dimension), image_class.cube,
+				    static_cast<int>(image_class.conversion_format), image_class.shader_swizzle,
+				    want[1], want[3], candidate, static_cast<int>(image.dimension), image.cube,
+				    static_cast<int>(image.conversion_format), image.shader_swizzle, got[1], got[3]);
+				if (!NullMismatchedIndirectImages()) return SpecializationFail(message);
+				// A bindless table can mix types (Uncharted: Legacy of Thieves keeps cube probes beside
+				// 2D textures). The shader samples one type, so a candidate of another type is bound as
+				// null instead of skipping the whole draw.
+				SpecializationNote(message + " (bound as null)");
+				snapshot.images[candidate].dwords.fill(0u);
+				image.numeric_class     = image_class.numeric_class;
+				image.dimension         = image_class.dimension;
+				image.mip_count         = image_class.mip_count;
+				image.conversion_format = image_class.conversion_format;
+				image.shader_swizzle    = image_class.shader_swizzle;
+				image.cube              = image_class.cube;
 			}
 		}
 	}
@@ -1484,6 +1620,20 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 		if (const auto found = cloned.find(source); found != cloned.end()) {
 			return Value(found->second);
 		}
+		if (Value condition, on_true, on_false;
+		    source->GetOpcode() == ValueOpcode::Phi &&
+		    ResolveBranchPhi(value, condition, on_true, on_false)) {
+			// The walker evaluates a uniform branch merge as a select on the branch condition.
+			const auto select = value.GetType() == Type::U1    ? ValueOpcode::SelectU1
+			                    : value.GetType() == Type::F32 ? ValueOpcode::SelectF32
+			                                                   : ValueOpcode::SelectU32;
+			auto& target = plan.value_storage.emplace_back(select);
+			cloned.emplace(source, &target);
+			target.SetArg(0, Clone(condition));
+			target.SetArg(1, Clone(on_true));
+			target.SetArg(2, Clone(on_false));
+			return Value(&target);
+		}
 		if (source->GetOpcode() == ValueOpcode::LoadBufferU32) plan.capture_specialization_reads = true;
 		auto& target =
 		    plan.value_storage.emplace_back(source->GetOpcode(), source->Flags<uint64_t>());
@@ -1632,8 +1782,12 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
-	for (auto& keys: program.selector_keys) keys.resolved = false;
-	if (!program.resource_tracking_complete) return false;
+	auto* const context = CurrentSrtWalkContext();
+	if (context != nullptr) context->selector_keys.resize(program.selector_keys.size());
+	for (auto& keys: context != nullptr ? context->selector_keys : program.selector_keys) {
+		keys.resolved = false;
+	}
+	if (!program.resource_tracking_complete) return SpecializationFail("resource tracking incomplete");
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
 		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;
 	};
@@ -1642,9 +1796,14 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	     std::ranges::any_of(program.descriptor_sources, uses_workgroup_count));
 	auto& reads = snapshot.specialization_reads;
 	reads = program.source_reads;
-	if (!WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr)) {
-		return SpecializationFail(fmt::format("SRT refresh complete={} reads={} user_data={}",
-		    program.srt_plan_complete, program.srt_reads.size(), runtime.user_data.size()));
+	{
+		static auto* const walk_slot    = Common::HostProfile::Register("mat.walk");
+		static auto* const capture_slot = Common::HostProfile::Register("mat.walk-capturing");
+		const Common::HostProfile::Scope walk_scope(capture_reads ? capture_slot : walk_slot);
+		if (!WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr)) {
+			return SpecializationFail(fmt::format("SRT refresh complete={} reads={} user_data={}",
+			    program.srt_plan_complete, program.srt_reads.size(), runtime.user_data.size()));
+		}
 	}
 	SrtReadCapture capture {runtime, reads};
 	auto observed = capture_reads ? capture.ObservedRuntime() : runtime;
@@ -1655,7 +1814,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			    !uses_workgroup_count(program.descriptor_sources[source])) continue;
 			if ((runtime.indirect_args_address & 3u) != 0u ||
 			    !ReadTable(runtime.indirect_args_address, sizeof(workgroup_counts), 0u,
-			               observed, workgroup_counts)) return false;
+			               observed, workgroup_counts)) return SpecializationFail("indirect dispatch arguments unreadable");
 			observed.workgroup_counts = workgroup_counts;
 			break;
 		}
@@ -1680,7 +1839,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	}
 	const auto evaluate = [&](uint32_t source, DescriptorValue& value) {
 		if (source >= program.descriptor_sources.size()) {
-			return false;
+			return SpecializationFail(fmt::format("descriptor source {} out of range", source));
 		}
 		if (WalkedActive(program, source)) {
 			return WalkedDescriptor(program, source, value) ||
@@ -1696,19 +1855,26 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		    kind, resource, source, candidates));
 	};
 	bool validate_buffer_keys = false;
+	std::optional<Common::HostProfile::Scope> phase;
+	static auto* const buffers_slot  = Common::HostProfile::Register("mat.buffers");
+	static auto* const images_slot   = Common::HostProfile::Register("mat.images");
+	static auto* const samplers_slot = Common::HostProfile::Register("mat.samplers");
+	static auto* const build_slot    = Common::HostProfile::Register("mat.build");
+	phase.emplace(buffers_slot);
 	snapshot.buffers.resize(program.info.buffers.size());
 	specialization.buffers.assign(program.info.buffers.size(), {});
 	for (uint32_t i = 0; i < snapshot.buffers.size(); ++i) {
 		const auto base_index =
 		    i < program.info.buffers.size() ? i : specialization.buffers[i].indirect_root;
-		if (base_index >= program.info.buffers.size()) return false;
+		if (base_index >= program.info.buffers.size()) return SpecializationFail("buffer index out of range");
 		const auto& base = program.info.buffers[base_index];
 		if (i < program.info.buffers.size()) {
 			const auto* source = Source(program, base.source);
-			if (source == nullptr) return false;
+			if (source == nullptr) return SpecializationFail("buffer source missing");
 			if (source->indirect_descriptor.has_value()) {
 				snapshot.buffers[i] = {.dword_count = 4u};
 				if (WalkedActive(program, base.source)) {
+					KYTY_HOST_SCOPE("mat.buffers.indirect");
 					if (!MaterializeIndirectDescriptor(
 					        program, base.source, i, 4u, 4u, observed, snapshot,
 					        snapshot.buffers, specialization.buffers,
@@ -1756,6 +1922,8 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 				return SpecializationFail("buffer write overlaps its descriptor selection");
 		}
 	}
+	phase.reset();
+	phase.emplace(images_slot);
 	snapshot.images.resize(program.info.images.size());
 	specialization.images.resize(program.info.images.size());
 	for (uint32_t i = 0; i < program.info.images.size(); ++i) {
@@ -1773,7 +1941,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		};
 		const auto* source = Source(program, image.source);
 		if (source == nullptr) {
-			return false;
+			return SpecializationFail("image source missing");
 		}
 		if (source->indirect_descriptor.has_value()) {
 			snapshot.images[i] = {.dword_count = 8u};
@@ -1782,6 +1950,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			}
 			const auto& indirect = *source->indirect_descriptor;
 			const bool bounded_table = IsBoundedDescriptorTable(program, indirect);
+			KYTY_HOST_SCOPE("mat.images.indirect");
 			if (!MaterializeIndirectDescriptor(
 			        program, image.source, i, 8u, image.r128 ? 4u : 8u, observed, snapshot, snapshot.images,
 			        specialization.images, [&](DescriptorValue& value) {
@@ -1807,16 +1976,18 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			}
 		}
 	}
+	phase.reset();
+	phase.emplace(samplers_slot);
 	snapshot.samplers.resize(program.info.samplers.size());
 	specialization.samplers.assign(program.info.samplers.size(), {});
 	for (uint32_t i = 0; i < snapshot.samplers.size(); ++i) {
 		const auto base_index =
 		    i < program.info.samplers.size() ? i : specialization.samplers[i].indirect_root;
-		if (base_index >= program.info.samplers.size()) return false;
+		if (base_index >= program.info.samplers.size()) return SpecializationFail("sampler index out of range");
 		if (i < program.info.samplers.size()) {
 			auto source = program.info.samplers[i].source;
 			const auto* descriptor = Source(program, source);
-			if (descriptor == nullptr) return false;
+			if (descriptor == nullptr) return SpecializationFail("sampler descriptor missing");
 			const auto* indirect = descriptor->indirect_descriptor ? &*descriptor->indirect_descriptor : nullptr;
 			if (indirect != nullptr && indirect->sources.empty()) {
 				snapshot.samplers[i] = {.dword_count = 4u};
@@ -1844,6 +2015,8 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		}
 	}
 	snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
+	phase.reset();
+	phase.emplace(build_slot);
 	return BuildResourceSpecialization(program, snapshot, specialization);
 }
 
@@ -2191,7 +2364,7 @@ template <class S, class P> void IoPlan(S& io, P& plan) {
 	       selector_groups, control_flow, control_phis, srt_reads, source_reads, capture_specialization_reads,
 	       srt_plan_complete, resource_tracking_complete, info, uniform_fill,
 	       // Derived on load.
-	       srt_code, srt_user_data, srt_captures, srt_scratch, material_keys, selector_keys] = plan;
+	       srt_code, srt_user_data, srt_captures, srt_fast_memo, srt_scratch, material_keys, selector_keys] = plan;
 	IoValues(io, values, control_phis);
 	IoAll(io, stage, shader_hash, user_data_base, user_data_count, memory_info, descriptor_sources,
 	      selector_groups, control_flow, srt_reads, source_reads, capture_specialization_reads,
@@ -2210,6 +2383,23 @@ bool LoadResourcePlan(std::span<const uint8_t> bytes, ResourcePlan& plan) {
 	Reader reader {bytes};
 	IoPlan(reader, plan);
 	return reader.ok && reader.bytes.empty() && DerivePlanState(plan);
+}
+
+void SetSpecializationFailureSink(void (*sink)(std::string_view message)) {
+	g_specialization_failure_sink.store(sink, std::memory_order_relaxed);
+}
+
+// Rows given to image tables whose key nothing bounds (0 = off); set per title.
+namespace {
+std::atomic<uint32_t> g_unbounded_image_table_rows {0};
+} // namespace
+
+void SetUnboundedImageTableRows(uint32_t rows) {
+	g_unbounded_image_table_rows.store(rows, std::memory_order_relaxed);
+}
+
+uint32_t UnboundedImageTableRows() {
+	return g_unbounded_image_table_rows.load(std::memory_order_relaxed);
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

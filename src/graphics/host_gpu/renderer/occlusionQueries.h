@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_OCCLUSIONQUERIES_H_
 
 #include "common/common.h"
+#include "graphics/host_gpu/renderer/commandStream.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <cstdint>
@@ -38,10 +39,10 @@ public:
 	[[nodiscard]] bool Enabled() const { return m_pool != nullptr; }
 
 	// In the draw's rendering: the query that counts its samples, or -1.
-	[[nodiscard]] int32_t Begin(vk::CommandBuffer command) {
+	[[nodiscard]] int32_t Begin(const CommandStream& command) {
 		return m_open == 0 ? -1 : BeginQuery(command);
 	}
-	void End(vk::CommandBuffer command, int32_t query) const {
+	void End(const CommandStream& command, int32_t query) const {
 		if (query >= 0) {
 			command.endQuery(m_pool, static_cast<uint32_t>(query));
 		}
@@ -49,6 +50,7 @@ public:
 
 	// A PIXEL_PIPE_STAT_DUMP to address, after the draws recorded so far.
 	void Dump(uint64_t address);
+	[[nodiscard]] bool HasDumps() const { return !m_dumps.empty(); }
 	// Waits for the GPU to run the dumps and writes their counters.
 	void Publish() {
 		if (!m_dumps.empty()) {
@@ -64,7 +66,7 @@ private:
 		uint64_t uncounted;
 	};
 
-	int32_t BeginQuery(vk::CommandBuffer command);
+	int32_t BeginQuery(const CommandStream& command);
 	void    PublishDumps();
 
 	CommandScheduler&        m_scheduler;
@@ -78,6 +80,7 @@ private:
 	uint64_t                 m_read      = 0;
 	uint64_t                 m_samples   = 0;
 	uint64_t                 m_uncounted = 0;
+	uint32_t                 m_unavailable_logged = 0;
 };
 
 } // namespace Libs::Graphics

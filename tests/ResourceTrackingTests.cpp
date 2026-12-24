@@ -5036,13 +5036,26 @@ void TestCountedRowImageSelector() {
   Check(!MaterializeResources(wrap_plan, runtime, snapshot, specialization) && memory.watched_reads == 0u,
         "row address multiplication wrapped before the active prefix was validated");
 
-  struct OverflowMemory { uint32_t count_reads = 0, other_reads = 0; } overflow;
   user_data[6] = MaxIndirectDescriptorProbes / 16u + 1u;
+  // Many short rows hold more entries than the probe cap, but only two distinct keys.
+  const auto read_full = +[](void *data, uint64_t address, std::span<uint32_t> words) {
+    if (address == CountBase && words.size() == MaxIndirectDescriptorProbes / 16u + 1u) {
+      std::ranges::fill(words, 16u);
+      return true;
+    }
+    return ReadLinearTestMemory(data, address, words);
+  };
+  Check(MaterializeResources(plan,
+            {.user_data = user_data, .userdata = &memory, .read_specialization_memory = read_full},
+            snapshot, specialization) && snapshot.images.size() == 2u,
+        "repeated keys of many short rows counted against the cap on distinct keys");
+
+  struct OverflowMemory { uint32_t count_reads = 0, other_reads = 0; } overflow;
   const auto read_overflow = +[](void *data, uint64_t address, std::span<uint32_t> words) {
     auto &memory = *static_cast<OverflowMemory *>(data);
     if (address == CountBase && words.size() == MaxIndirectDescriptorProbes / 16u + 1u) {
       ++memory.count_reads;
-      std::ranges::fill(words, 16u);
+      std::ranges::fill(words, 2048u);
       return true;
     }
     ++memory.other_reads;
@@ -5051,7 +5064,7 @@ void TestCountedRowImageSelector() {
   Check(!MaterializeResources(plan,
             {.user_data = user_data, .userdata = &overflow, .read_specialization_memory = read_overflow},
             snapshot, specialization) && overflow.count_reads == 1u && overflow.other_reads == 0u,
-        "sum of active row prefixes exceeded the probe cap or read keys before validation");
+        "sum of active row prefixes exceeded the entry cap or read keys before validation");
 
   auto sparse_plan = make_plan(Variant::Valid, 1u << 16u);
   user_data[2] = 2u * (1u << 16u) + 1u;

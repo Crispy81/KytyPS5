@@ -5,6 +5,7 @@
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/helperPass.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 
@@ -22,7 +23,7 @@ BlitHelper::BlitHelper(GraphicContext& graphics, CommandScheduler& scheduler)
 	texture_binding.stageFlags      = vk::ShaderStageFlagBits::eFragment;
 
 	vk::DescriptorSetLayoutCreateInfo descriptor_info {};
-	descriptor_info.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+	descriptor_info.flags        = HelperSetFlags();
 	descriptor_info.bindingCount = 1;
 	descriptor_info.pBindings    = &texture_binding;
 	RequireVulkanSuccess(m_graphics.device.createDescriptorSetLayout(&descriptor_info, nullptr,
@@ -168,10 +169,9 @@ void BlitHelper::ReinterpretColorAsMsDepth(Image& source, Image& destination) {
 	descriptor_write.descriptorCount = 1;
 	descriptor_write.descriptorType  = vk::DescriptorType::eSampledImage;
 	descriptor_write.pImageInfo      = &descriptor_image;
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, m_pipeline_layout, 0, 1,
-	                             &descriptor_write);
-	command.bindPipeline(vk::PipelineBindPoint::eGraphics,
-	                     GetPipeline({destination_info.samples, destination_info.pixel_format}));
+	BindHelperPass(m_scheduler, command, vk::PipelineBindPoint::eGraphics,
+	               GetPipeline({destination_info.samples, destination_info.pixel_format}),
+	               m_descriptor_layout, m_pipeline_layout, 1, &descriptor_write);
 
 	const vk::Viewport viewport {0.0f,
 	                             0.0f,

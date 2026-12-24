@@ -3081,6 +3081,105 @@ void TestNonzeroDirectOffsetAliasesSharedBacking() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
+void TestCopyBackingAcrossSplitMappings() {
+	using namespace Libs::LibKernel::Memory;
+	const char*        test = "CopyBackingAcrossSplitMappings";
+	constexpr uint64_t page = 8 * SceKernelPageSize; // Two 64 KiB blocks.
+
+	int64_t phys = 0;
+	CheckOk(test,
+	        KernelAllocateDirectMemory(0, KernelGetDirectMemorySize(), 6 * page, page,
+	                                   SceKernelMtypeC, &phys),
+	        "KernelAllocateDirectMemory");
+	void* src_map = nullptr;
+	CheckOk(test,
+	        KernelMapDirectMemory(&src_map, 3 * page, SceKernelProtCpuRw, 0, phys, page),
+	        "map source");
+	void* dst_map = nullptr;
+	CheckOk(test, KernelReserveVirtualRange(&dst_map, 3 * page, 0, page), "reserve destination");
+	const auto src = reinterpret_cast<uint64_t>(src_map);
+	const auto dst = reinterpret_cast<uint64_t>(dst_map);
+	// The destination's pages lie in the backing in reverse order.
+	for (uint64_t i = 0; i < 3; i++) {
+		void* piece = reinterpret_cast<void*>(dst + i * page);
+		CheckOk(test,
+		        KernelMapDirectMemory(&piece, page, SceKernelProtCpuRw, SceKernelMapFixed,
+		                              phys + static_cast<int64_t>((5 - i) * page), page),
+		        "map destination page");
+	}
+	auto* from = reinterpret_cast<uint8_t*>(src);
+	auto* to   = reinterpret_cast<uint8_t*>(dst);
+	for (uint64_t i = 0; i < 3 * page; i++) {
+		from[i] = static_cast<uint8_t>(i * 7u + i / 256u);
+	}
+	std::memset(to, 0xee, 3 * page);
+	// The copy does not depend on the destination's protection.
+	CheckOk(test, KernelMprotect(to, 3 * page, SceKernelProtCpuRead), "protect destination");
+	Check(test, TryCopyBacking(dst + 5, src + 9, 2 * page + 100), "copy was refused");
+	Check(test,
+	      std::memcmp(to + 5, from + 9, 2 * page + 100) == 0 && to[4] == 0xee &&
+	          to[5 + 2 * page + 100] == 0xee,
+	      "copy wrote the wrong bytes");
+	Check(test,
+	      EqualBackingBytes(dst + 5, src + 9, 2 * page + 100) == 2 * page + 100 &&
+	          EqualBackingBytes(dst, src + 9, 3 * page - 9) < 3 * page - 9,
+	      "comparison is wrong");
+	{
+		constexpr uint64_t block = 65536;
+		constexpr uint64_t whole = 3 * page;
+		std::vector<BackingPart> parts;
+		const auto save = to[2 * page + 7];
+		CheckOk(test, KernelMprotect(to, whole, SceKernelProtCpuRw), "open destination");
+		std::memcpy(to, from, whole);
+		Check(test, FindBackingDifferences(dst, src, whole, parts) && parts.empty(),
+		      "equal spans have differences");
+		to[2 * page + 7] ^= 1u;
+		to[whole - 1] ^= 1u;
+		Check(test, FindBackingDifferences(dst, src, whole, parts) && !parts.empty(),
+		      "differences were missed");
+		uint64_t end = 0;
+		for (const auto& [offset, bytes]: parts) {
+			Check(test, offset >= end && bytes != 0 && offset + bytes <= whole, "part is out of order");
+			end = offset + bytes;
+			Check(test, TryCopyBacking(dst + offset, src + offset, bytes), "part copy was refused");
+		}
+		Check(test, std::memcmp(to, from, whole) == 0 && end == whole, "parts miss a difference");
+		// Far apart differences stay separate parts, in blocks of the first address.
+		to[3] ^= 1u;
+		to[whole - 1] ^= 1u;
+		Check(test, FindBackingDifferences(dst, src, whole, parts) && parts.size() == 2 &&
+		                parts[0].first == 0 && parts[0].second <= block,
+		      "far differences were joined");
+		to[3] ^= 1u;
+		to[whole - 1] ^= 1u;
+		Check(test,
+		      FindBackingDifferences(dst + 5, src + 9, 2 * page + 100, parts) && !parts.empty() &&
+		          !FindBackingDifferences(src + 16, src, page, parts) && parts.empty(),
+		      "unaligned or overlapping comparison is wrong");
+		std::memset(to, 0xee, whole);
+		std::memcpy(to + 5, from + 9, 2 * page + 100);
+		Check(test, to[2 * page + 7] == save, "test restored the wrong bytes");
+		CheckOk(test, KernelMprotect(to, whole, SceKernelProtCpuRead), "protect destination again");
+	}
+	Check(test, TryFillBacking(dst + page - 8, 0x11223344u, 16), "fill was refused");
+	const auto* words = reinterpret_cast<const uint32_t*>(dst + page - 8);
+	Check(test,
+	      std::all_of(words, words + 4, [](uint32_t word) { return word == 0x11223344u; }) &&
+	          std::memcmp(to + page + 8, from + page + 12, 64) == 0,
+	      "fill wrote the wrong bytes");
+	const auto before = to[0];
+	Check(test, !TryCopyBacking(src + 16, src, page), "overlapping copy was accepted");
+	CheckOk(test, KernelMunmap(dst + 2 * page, page), "unmap the last destination page");
+	Check(test, !TryCopyBacking(dst, src, 3 * page) && !TryFillBacking(dst, 0, 3 * page) &&
+	                to[0] == before,
+	      "a hole was accepted");
+
+	CheckOk(test, KernelMunmap(dst, 2 * page), "KernelMunmap(destination)");
+	CheckOk(test, KernelMunmap(src, 3 * page), "KernelMunmap(source)");
+	CheckOk(test, KernelReleaseDirectMemory(phys, 6 * page), "KernelReleaseDirectMemory");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 void TestDirectMapAcrossContiguousAllocations() {
 	const char* test   = "DirectMapAcrossContiguousAllocations";
 	const auto  end    = Libs::LibKernel::Memory::KernelGetDirectMemorySize();
@@ -6428,6 +6527,7 @@ int main(int argc, char** argv) {
 	RunTest(TestDirectReleaseUnmapsGpuRuns);
 	RunTest(TestDirectReleaseContracts);
 	RunTest(TestNonzeroDirectOffsetAliasesSharedBacking);
+	RunTest(TestCopyBackingAcrossSplitMappings);
 	RunTest(TestDirectMapAcrossContiguousAllocations);
 	RunTest(TestDirectPhysicalFreeRangeReuseAndCoalescing);
 	RunTest(TestDirectAlignmentStaysWithinSearchRange);

@@ -16,6 +16,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -1088,7 +1089,31 @@ struct Submission {
 	size_t                                   cursor = 0;
 	void*                                    result = nullptr;
 	uint32_t                                 id     = 0;
+	// KYTY_APR_LOG only.
+	std::chrono::steady_clock::time_point    submitted {};
+	std::chrono::steady_clock::time_point    started {};
 };
+
+// KYTY_APR_WORKERS=<1-7>: threads that run the read engine's priority queues. With one (the
+// default) a small urgent read waits for the large read in progress; with more, queues of different
+// priority run side by side. Each queue keeps its own order. Read once, at the first submission.
+static size_t AprWorkers() {
+	const char* text = std::getenv("KYTY_APR_WORKERS");
+	return text != nullptr ? std::clamp<size_t>(std::strtoul(text, nullptr, 10), 1, 7) : 1;
+}
+
+// KYTY_APR_LOG=1: once a second, per priority, how many submissions read how much, the longest wait
+// before one started, the longest time to finish, and the slowest one's file, size and offset.
+// KYTY_APR_LOG=2 adds a line for each finished read of up to 64 KB.
+static int AprLogLevel() {
+	static const int value = [] {
+		const char* text = std::getenv("KYTY_APR_LOG");
+		return text != nullptr ? std::atoi(text) : 0;
+	}();
+	return value;
+}
+
+static bool AprLogEnabled() { return AprLogLevel() > 0; }
 
 static bool IsWaitSatisfied(const CommandBufferState::WaitCommand& wait) {
 	const uint64_t value = wait.is_counter
@@ -1109,29 +1134,106 @@ static bool IsWaitSatisfied(const CommandBufferState::WaitCommand& wait) {
 
 class CommandEngine {
 public:
-	explicit CommandEngine(size_t priorities)
-	    : m_queues(priorities), m_worker([this](std::stop_token stop) { Run(stop); }) {}
+	explicit CommandEngine(size_t priorities, size_t workers = 1, bool log = false)
+	    : m_queues(priorities), m_busy(priorities, 0), m_stats(priorities), m_log(log) {
+		for (size_t i = 0; i < std::min(workers, priorities); i++) {
+			m_workers.emplace_back([this](std::stop_token stop) { Run(stop); });
+		}
+	}
 
 	~CommandEngine() {
 		std::scoped_lock lock(m_mutex);
-		m_worker.request_stop();
+		for (auto& worker: m_workers) {
+			worker.request_stop();
+		}
 		m_cv.notify_all();
 	}
 
 	void Submit(uint32_t priority, Submission submission) {
+		if (m_log) {
+			submission.submitted = std::chrono::steady_clock::now();
+		}
 		std::scoped_lock lock(m_mutex);
 		m_queues[priority].push_back(std::move(submission));
 		m_cv.notify_one();
 	}
 
 private:
+	struct Stats {
+		uint32_t count    = 0;
+		uint64_t bytes    = 0;
+		double   wait_ms  = 0.0;
+		double   total_ms = 0.0;
+		uint64_t worst_size   = 0;
+		uint64_t worst_offset = 0;
+		uint32_t worst_file   = 0;
+	};
+
+	// Called with m_mutex held, once per finished submission.
+	void Record(size_t priority, const Submission& submission) {
+		using Millis   = std::chrono::duration<double, std::milli>;
+		const auto now = std::chrono::steady_clock::now();
+		uint64_t   bytes  = 0;
+		uint64_t   offset = 0;
+		uint32_t   file   = 0;
+		for (const auto& command: submission.commands) {
+			if (const auto* read = std::get_if<CommandBufferState::ReadFileCommand>(&command.data)) {
+				if (file == 0) {
+					file   = read->file_id;
+					offset = read->file_offset;
+				}
+				bytes += read->size;
+				if (AprLogLevel() > 1 && read->size <= 65536) {
+					LOGF("AprRead: prio=%zu offset=0x%" PRIx64 " size=%" PRIu64 " to=0x%" PRIx64 "\n",
+					     priority, static_cast<uint64_t>(read->file_offset),
+					     static_cast<uint64_t>(read->size), static_cast<uint64_t>(read->destination));
+				}
+			}
+		}
+		auto&      stats = m_stats[priority];
+		const auto total = Millis(now - submission.submitted).count();
+		stats.count++;
+		stats.bytes += bytes;
+		stats.wait_ms =
+		    std::max(stats.wait_ms, Millis(submission.started - submission.submitted).count());
+		if (total > stats.total_ms) {
+			stats.total_ms     = total;
+			stats.worst_size   = bytes;
+			stats.worst_offset = offset;
+			stats.worst_file   = file;
+		}
+		if (m_last_log == std::chrono::steady_clock::time_point {}) {
+			m_last_log = now;
+		}
+		if (now - m_last_log < std::chrono::seconds(1)) {
+			return;
+		}
+		m_last_log = now;
+		for (size_t i = 0; i < m_stats.size(); i++) {
+			const auto& s = m_stats[i];
+			if (s.count == 0) {
+				continue;
+			}
+			std::filesystem::path path;
+			(void)AprShared::TryGetHostPath(s.worst_file, &path);
+			LOGF("AprLog: prio=%zu subs=%u kb=%" PRIu64 " queued=%zu max_wait_ms=%.1f "
+			     "max_total_ms=%.1f slowest=%s size=%" PRIu64 " offset=0x%" PRIx64 "\n",
+			     i, s.count, s.bytes / 1024, m_queues[i].size(), s.wait_ms, s.total_ms,
+			     Common::PathToString(path.filename()).c_str(), s.worst_size, s.worst_offset);
+			m_stats[i] = {};
+		}
+	}
+
 	void Run(std::stop_token stop) {
 		std::unique_lock lock(m_mutex);
 		while (!stop.stop_requested()) {
 			std::deque<Submission>* ready   = nullptr;
+			size_t                  index   = 0;
 			bool                    pending = false;
-			for (auto& queue: m_queues) {
-				if (queue.empty()) {
+			for (size_t i = 0; i < m_queues.size(); i++) {
+				auto& queue = m_queues[i];
+				// A busy queue belongs to another worker until its command is done.
+				if (queue.empty() || m_busy[i] != 0) {
 					continue;
 				}
 				pending          = true;
@@ -1144,19 +1246,32 @@ private:
 					}
 				}
 				ready = &queue;
+				index = i;
 				break;
 			}
 			if (ready == nullptr) {
 				if (pending) {
 					// CPU and GPU fence writes do not notify the submission queue.
+					m_workers_idle++;
 					m_cv.wait_for(lock, std::chrono::microseconds(100));
+					m_workers_idle--;
 				} else {
+					m_workers_idle++;
 					m_cv.wait(lock);
+					m_workers_idle--;
 				}
 				continue;
 			}
 
 			auto& submission = ready->front();
+			m_busy[index]    = 1;
+			if (m_log && submission.cursor == 0) {
+				submission.started = std::chrono::steady_clock::now();
+			}
+			// Another queue may be ready too, or hold a wait that needs polling.
+			if (m_workers_idle != 0) {
+				m_cv.notify_one();
+			}
 			lock.unlock();
 			int      result       = OK;
 			uint32_t error_offset = 0;
@@ -1173,7 +1288,11 @@ private:
 				AprShared::SetSubmissionComplete(submission.id);
 			}
 			lock.lock();
+			m_busy[index] = 0;
 			if (complete) {
+				if (m_log) {
+					Record(index, submission);
+				}
 				ready->pop_front();
 			}
 		}
@@ -1182,7 +1301,12 @@ private:
 	std::mutex                          m_mutex;
 	std::condition_variable             m_cv;
 	std::vector<std::deque<Submission>> m_queues;
-	std::jthread                        m_worker;
+	std::vector<uint8_t>                m_busy;
+	std::vector<Stats>                  m_stats;
+	std::chrono::steady_clock::time_point m_last_log {};
+	size_t                              m_workers_idle = 0;
+	bool                                m_log          = false;
+	std::vector<std::jthread>           m_workers;
 };
 
 static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t bytes,
@@ -1216,7 +1340,7 @@ static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t b
 	if (out_submission_id != nullptr) {
 		AprShared::WriteGuest(reinterpret_cast<uint64_t>(out_submission_id), id);
 	}
-	static CommandEngine apr_engine(7);
+	static CommandEngine apr_engine(7, AprWorkers(), AprLogEnabled());
 	static CommandEngine amm_engine(3);
 	(amm ? amm_engine : apr_engine)
 	    .Submit(priority, {std::move(state.commands), 0, result, id});
@@ -1275,6 +1399,9 @@ static int ReadHostFileToGuest(const std::filesystem::path& host_path, uint64_t 
 		file.Close();
 		return OK;
 	}
+	// The GPU caches may hold copies of the destination, and a pending image write-back would
+	// overwrite the file data.
+	LibKernel::Memory::InvalidateMemory(destination, readable);
 
 	static thread_local std::vector<uint8_t> buffer;
 	const auto buffer_size = static_cast<size_t>(std::min<uint64_t>(APR_HOST_READ_CHUNK_SIZE, readable));

@@ -10,6 +10,7 @@
 #include "libs/errno.h"
 #include "libs/libs.h"
 
+#include <atomic>
 #include <algorithm>
 #include <list>
 #include <unordered_map>
@@ -420,7 +421,11 @@ int KYTY_SYSV_ABI KernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, in
 		return KERNEL_ERROR_EBADF;
 	}
 	if (*out == 0) {
-		LOGF("\tEqueue wait timedout: %s\n", owner->GetName().c_str());
+		// Polling loops time out thousands of times a second.
+		static std::atomic<uint32_t> logged {0};
+		if (logged.load(std::memory_order_relaxed) < 4096 && logged++ < 4096) {
+			LOGF("\tEqueue wait timedout: %s\n", owner->GetName().c_str());
+		}
 		return KERNEL_ERROR_ETIMEDOUT;
 	}
 

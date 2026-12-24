@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DYNAMICSTATE_H_
 
 #include "common/assert.h"
+#include "graphics/host_gpu/renderer/commandStream.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <algorithm>
@@ -94,11 +95,73 @@ struct DynamicState {
 	float                line_width {};
 	vk::ImageAspectFlags feedback_loop_aspects {};
 
+	/// The guest graphics pipeline bound in the current command buffer, or null when unknown.
+	vk::Pipeline bound_pipeline = nullptr;
+
+	/// The vertex and index buffers bound in the current command buffer; vertex_count is -1 and
+	/// index_buffer null when unknown.
+	static constexpr uint32_t          MaxVertexBuffers = 32;
+	std::array<vk::Buffer, MaxVertexBuffers>     vertex_buffers {};
+	std::array<vk::DeviceSize, MaxVertexBuffers> vertex_offsets {};
+	std::array<vk::DeviceSize, MaxVertexBuffers> vertex_sizes {};
+	int32_t                                      vertex_count = -1;
+	vk::Buffer                                   index_buffer = nullptr;
+	vk::DeviceSize                               index_offset = 0;
+	vk::IndexType                                index_type   = vk::IndexType::eUint16;
+
 	/// Commits the dynamic state to the provided command buffer.
-	void Commit(const GraphicContext& graphics, vk::CommandBuffer cmdbuf);
+	void Commit(const GraphicContext& graphics, const CommandStream& cmdbuf);
 
 	/// Invalidates all dynamic state to be flushed into the next command buffer.
-	void Invalidate() { std::memset(&dirty_state, 0xFF, sizeof(dirty_state)); }
+	void Invalidate() {
+		std::memset(&dirty_state, 0xFF, sizeof(dirty_state));
+		bound_pipeline = nullptr;
+		vertex_count   = -1;
+		index_buffer   = nullptr;
+	}
+
+	/// Whether these vertex buffers still have to be bound; they count as bound from here on.
+	[[nodiscard]] bool TakeVertexBuffers(std::span<const vk::Buffer>     buffers,
+	                                     std::span<const vk::DeviceSize> offsets,
+	                                     std::span<const vk::DeviceSize> sizes) {
+		if (buffers.size() > MaxVertexBuffers) {
+			vertex_count = -1;
+			return true;
+		}
+		const auto count = buffers.size();
+		if (vertex_count == static_cast<int32_t>(count) &&
+		    std::ranges::equal(std::span(vertex_buffers).first(count), buffers) &&
+		    std::ranges::equal(std::span(vertex_offsets).first(count), offsets) &&
+		    std::ranges::equal(std::span(vertex_sizes).first(count), sizes)) {
+			return false;
+		}
+		std::ranges::copy(buffers, vertex_buffers.begin());
+		std::ranges::copy(offsets, vertex_offsets.begin());
+		std::ranges::copy(sizes, vertex_sizes.begin());
+		vertex_count = static_cast<int32_t>(count);
+		return true;
+	}
+
+	/// The same for the index buffer.
+	[[nodiscard]] bool TakeIndexBuffer(const vk::Buffer buffer, const vk::DeviceSize offset,
+	                                   const vk::IndexType type) {
+		if (index_buffer == buffer && index_offset == offset && index_type == type) {
+			return false;
+		}
+		index_buffer = buffer;
+		index_offset = offset;
+		index_type   = type;
+		return true;
+	}
+
+	/// Whether the pipeline still has to be bound; it counts as bound from here on.
+	[[nodiscard]] bool TakePipelineBind(const vk::Pipeline pipeline) {
+		if (bound_pipeline == pipeline) {
+			return false;
+		}
+		bound_pipeline = pipeline;
+		return true;
+	}
 
 	void SetViewports(std::span<const vk::Viewport> viewports_) {
 		EXIT_IF(viewports_.size() > viewports.size());
