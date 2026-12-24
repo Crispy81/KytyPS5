@@ -194,6 +194,31 @@ void ImageInfo::UpdateSize() {
 	}
 }
 
+bool ImageInfo::WithoutLevels(uint32_t skip, ImageInfo& out) const {
+	// A lone level has a compact layout of its own.
+	if (!IsTiled() || IsVolume() || IsDepth() || samples != 1 || resources.layers != 1 ||
+	    skip > first_tail_level || skip + 2 > resources.levels) {
+		return false;
+	}
+	out                  = *this;
+	out.extent.width     = std::max(extent.width >> skip, 1u);
+	out.extent.height    = std::max(extent.height >> skip, 1u);
+	out.resources.levels = resources.levels - skip;
+	out.pitch            = 0;
+	out.data.size        = 0;
+	out.mip_layout       = {};
+	out.UpdateSize();
+	if (out.first_tail_level + skip != first_tail_level || out.data.size > data.size) {
+		return false;
+	}
+	for (uint32_t level = 0; level < out.resources.levels; ++level) {
+		if (out.mip_layout[level] != mip_layout[level + skip]) {
+			return false;
+		}
+	}
+	return true;
+}
+
 ImageLinearLayout ImageInfo::LinearLayout() const {
 	ImageLinearLayout layout {};
 	// Guest-linear and depth-plane slices hold every level at its guest offset and pitch.

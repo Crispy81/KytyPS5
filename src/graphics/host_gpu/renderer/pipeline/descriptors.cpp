@@ -512,6 +512,69 @@ static bool ResolveTextureMipView(ImageInfo& info, uint32_t physical_levels, boo
 	return false;
 }
 
+// KYTY_RESIDENT_MIPS: leaves the levels before the view out of the image. What the view shows, its
+// size and its level count stay the same.
+static void DropUnusedLevels(TextureCache& cache, TextureCache::ImageDesc& desc, bool storage,
+                             uint32_t& view_base) {
+	using Levels       = Common::TextureLoads::Levels;
+	const bool enabled = TextureCache::ResidentMipsEnabled();
+	if (!enabled && !Common::TextureLoads::Enabled()) {
+		return;
+	}
+	auto& info      = desc.info;
+	desc.full_size  = info.data.size;
+	desc.used_size  = info.data.size;
+	desc.guest_base = view_base;
+	if (view_base == 0) {
+		return;
+	}
+	if (storage || !info.IsTiled() || info.IsVolume() || info.IsDepth() || info.samples != 1 ||
+	    info.resources.layers != 1 || info.resources.levels < 2) {
+		desc.levels = Levels::Shape;
+		return;
+	}
+	const auto skip = std::min({view_base, info.first_tail_level, info.resources.levels - 2u});
+	if (skip == 0) {
+		desc.levels = Levels::SmallTail;
+		return;
+	}
+	ImageInfo used;
+	if (!info.WithoutLevels(skip, used)) {
+		desc.levels = Levels::Layout;
+		return;
+	}
+	desc.used_size = used.data.size;
+	if (info.HasMetadata()) {
+		desc.levels = Levels::Compressed;
+		return;
+	}
+	// The mips of other formats are often drawn one by one, each through a view of its own.
+	if (!info.IsBlock()) {
+		desc.levels = Levels::NotBlock;
+		return;
+	}
+	if (!enabled) {
+		desc.levels = Levels::Off;
+		return;
+	}
+	bool       gpu_written = false;
+	const auto left_out    = cache.FindLargerLevels(info, skip, gpu_written);
+	if (left_out == skip && gpu_written) {
+		desc.levels = Levels::GpuWritten;
+		return;
+	}
+	if (left_out != skip) {
+		desc.levels = Levels::LargerKept;
+		if (left_out == 0 || !info.WithoutLevels(left_out, used)) {
+			return;
+		}
+	} else {
+		desc.levels = Levels::Dropped;
+	}
+	info = used;
+	view_base -= left_out;
+}
+
 // The resource fields a resolve reads; where in the shader it is used does not matter.
 static uint64_t TextureMemoKey(const ShaderRecompiler::IR::ImageResource&   resource,
                                const ShaderRecompiler::IR::DescriptorValue& value) {
@@ -749,6 +812,7 @@ TextureBinding RenderExecutor::ResolveTextureUncached(
 	} else {
 		desc.info.UpdateSize();
 	}
+	DropUnusedLevels(texture_cache, desc, storage, view_base);
 	// Image heaps keep the descriptors of unmapped textures, which PS5 never samples, whatever
 	// their layout.
 	if (resource.heap && !m_context.IsMapped(address, desc.info.data.size)) {

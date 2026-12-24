@@ -4,6 +4,7 @@
 #include "common/drawBreakdown.h"
 #include "common/hostProfile.h"
 #include "common/logging/log.h"
+#include "common/textureLoads.h"
 
 #include <array>
 #include <atomic>
@@ -129,6 +130,7 @@ void OnFlip(uint64_t frame_ns) {
 		LOGF("Freeze:   scopes:%s\n", line.c_str());
 	}
 	DrawBreakdown::OnFlip(frame_ns, long_frame);
+	TextureLoads::OnFlip(frame_ns, long_frame);
 	previous = now;
 }
 

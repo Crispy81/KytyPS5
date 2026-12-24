@@ -6,6 +6,7 @@
 #include "common/lruCache.h"
 #include "common/slotVector.h"
 #include "common/smallVector.h"
+#include "common/textureLoads.h"
 #include "common/writeWatch.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionManager.h"
@@ -75,6 +76,11 @@ public:
 		uint32_t      image_layer = 0;
 		// PS5: set by FindImage.
 		ResolveStamp stamp;
+		// For TextureLoads: guest bytes with every level and from BASE_LEVEL on, 0 when unknown.
+		uint64_t                     full_size  = 0;
+		uint64_t                     used_size  = 0;
+		uint32_t                     guest_base = 0;
+		Common::TextureLoads::Levels levels     = Common::TextureLoads::Levels::AllUsed;
 	};
 
 	TextureCache(GraphicContext& graphics, CommandScheduler& scheduler, PageManager& page_manager,
@@ -83,6 +89,15 @@ public:
 	KYTY_CLASS_NO_COPY(TextureCache);
 
 	[[nodiscard]] ImageId       FindImage(ImageDesc& desc, bool exact_format = false);
+	// KYTY_RESIDENT_MIPS=1: a block-compressed texture's image holds only the levels its descriptor
+	// can select. A game that streams textures reserves the address range of the whole texture,
+	// fills the small levels and raises BASE_LEVEL past the rest (Jedi: Survivor loaded gigabytes
+	// of unfilled levels in one frame, ran out of video memory and loaded them again and again).
+	[[nodiscard]] static bool ResidentMipsEnabled();
+	// How many levels of `full` the largest cached image of the same texture leaves out, when fewer
+	// than `skip`; else `skip`. gpu_written: whether an unrelated image over it was GPU-written.
+	[[nodiscard]] uint32_t FindLargerLevels(const ImageInfo& full, uint32_t skip, bool& gpu_written);
+	void                   ReportMemory(uint64_t buffer_bytes);
 	void                        UpdateImage(ImageId id);
 	[[nodiscard]] ImageId       FindImageFromRange(uint64_t address, uint64_t size,
 	                                               bool ensure_valid = true);

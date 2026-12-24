@@ -13,6 +13,7 @@
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/textureLoads.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -1769,6 +1770,10 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 	const auto  binding     = image.depth_id ? BindingType::DepthTarget : UploadBinding(image);
 	WatchAddressLog("upload", info.data.address, info.data.size, source_offset);
 	if (binding != BindingType::DepthTarget) {
+		Common::TextureLoads::Note({info.data.address, info.data.size,
+		                            std::max(image.full_size, info.data.size),
+		                            image.used_size != 0 ? image.used_size : info.data.size,
+		                            image.used_base, image.used_min_lod, image.used_levels});
 		if ((binding == BindingType::RenderTarget || binding == BindingType::VideoOut) &&
 		    (info.resources.layers == 0 || info.data.size % info.resources.layers != 0 ||
 		     image.backing.samples != 1)) {
@@ -2688,7 +2693,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			}
 			// PS5: image heaps hold a descriptor per dynamic-resolution extent of a render target,
 			// and only one extent at an address holds data, so heap lookups create no second one.
-			if (!result && desc.heap &&
+			// A streamed texture's levels are such extents too, but guest memory fills each of them.
+			if (!result && desc.heap && !(ResidentMipsEnabled() && desc.info.IsBlock()) &&
 			    std::any_of(candidates.begin(), candidates.end(), [&](ImageId id) {
 				    const auto* image = m_slot_images.try_get(id);
 				    return image != nullptr && image->registered &&
@@ -2789,6 +2795,37 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		}
 		image.tick_accessed_last = m_gc_tick;
 		TouchImage(image);
+		if (desc.full_size != 0) {
+			image.full_size    = desc.full_size;
+			image.used_size    = desc.used_size;
+			image.used_base    = desc.guest_base;
+			image.used_min_lod = desc.view_info.min_lod >= 256u;
+			image.used_levels  = desc.levels;
+		}
+		if (ResidentMipsEnabled() && desc.type == BindingType::Texture && desc.info.IsBlock()) {
+			// The image of fewer levels that this one took over from. While both are cached, no
+			// lookup at the address can be kept.
+			for (const auto candidate: candidates) {
+				const auto* smaller = m_slot_images.try_get(candidate);
+				if (candidate == result || smaller == nullptr || !smaller->registered ||
+				    smaller->depth_id || !smaller->info.IsBlock() ||
+				    smaller->info.data.address != image.info.data.address ||
+				    smaller->info.tile_mode != image.info.tile_mode ||
+				    smaller->info.bytes_per_block != image.info.bytes_per_block ||
+				    smaller->info.resources.layers != 1 || image.info.resources.layers != 1 ||
+				    smaller->info.resources.levels >= image.info.resources.levels ||
+				    smaller->IsGpuModified() || smaller->binding.is_bound ||
+				    smaller->heap_refs.load(std::memory_order_relaxed) != 0u ||
+				    m_gc_tick - smaller->tick_accessed_last <= NumFramesBeforeRemoval) {
+					continue;
+				}
+				const auto left_out = image.info.resources.levels - smaller->info.resources.levels;
+				if (smaller->info.extent.width == std::max(image.info.extent.width >> left_out, 1u) &&
+				    smaller->info.extent.height == std::max(image.info.extent.height >> left_out, 1u)) {
+					FreeImage(candidate, "larger-levels");
+				}
+			}
+		}
 		if (desc.type == BindingType::RenderTarget || desc.type == BindingType::Storage ||
 		    desc.type == BindingType::DepthTarget) {
 			WatchAddressLog(desc.type == BindingType::Storage ? "image-storage" : "image-target",
@@ -2825,6 +2862,72 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		}
 	}
 	return result;
+}
+
+bool TextureCache::ResidentMipsEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_RESIDENT_MIPS");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+
+uint32_t TextureCache::FindLargerLevels(const ImageInfo& full, uint32_t skip, bool& gpu_written) {
+	std::scoped_lock lock {m_lock};
+	uint32_t         found = skip;
+	gpu_written            = false;
+	ForEachImageInRegion(full.data.address, full.data.size, [&](ImageId, Image& image) {
+		const auto& info = image.info;
+		if (!image.depth_id && info.IsBlock() && info.data.address == full.data.address &&
+		    info.type == full.type && info.tile_mode == full.tile_mode &&
+		    info.bytes_per_block == full.bytes_per_block && info.samples == 1 &&
+		    !info.HasMetadata() && info.resources.layers == 1 &&
+		    info.resources.levels <= full.resources.levels &&
+		    ImageViewOps::FormatsCompatible(info.pixel_format, full.pixel_format)) {
+			const auto left_out = full.resources.levels - info.resources.levels;
+			if (left_out <= skip &&
+			    info.extent.width == std::max(full.extent.width >> left_out, 1u) &&
+			    info.extent.height == std::max(full.extent.height >> left_out, 1u)) {
+				found = std::min(found, left_out);
+				return;
+			}
+		}
+		gpu_written = gpu_written || image.IsGpuModified() || image.depth_id;
+	});
+	return found;
+}
+
+void TextureCache::ReportMemory(uint64_t buffer_bytes) {
+	if (!Common::TextureLoads::Enabled()) {
+		return;
+	}
+	struct Kind {
+		uint64_t count = 0;
+		uint64_t bytes = 0;
+	};
+	Kind block, drawn, other, freed;
+	{
+		std::scoped_lock lock {m_lock};
+		m_slot_images.ForEach([&](ImageId, const Image& image) {
+			auto& kind = !image.registered                                  ? freed
+			             : image.info.IsBlock()                             ? block
+			             : image.usage.render_target || image.usage.video_out ||
+			                       image.info.IsDepth() || image.IsGpuModified()
+			                 ? drawn
+			                 : other;
+			kind.count++;
+			kind.bytes += image.AccountedSize();
+		});
+	}
+	const auto mib    = [](uint64_t bytes) { return static_cast<double>(bytes) / 1048576.0; };
+	const auto levels = m_graphics.CanReportMemoryUsage() ? m_graphics.GetGcLevels() : GcLevels {};
+	LOGF("CardMemory: used %.0f of %.0f MiB, of it free inside blocks %.0f, plus pooled images %.0f | "
+	     "block textures %" PRIu64 " %.0f MiB | drawn or GPU-written %" PRIu64 " %.0f MiB | other "
+	     "textures %" PRIu64 " %.0f MiB | being freed %" PRIu64 " %.0f MiB | cached buffers %.0f MiB | "
+	     "cleanup starts at %.0f MiB\n",
+	     mib(levels.used), mib(levels.budget), mib(levels.slack), mib(m_graphics.GetPooledImageBytes()),
+	     block.count, mib(block.bytes), drawn.count, mib(drawn.bytes), other.count, mib(other.bytes),
+	     freed.count, mib(freed.bytes), mib(buffer_bytes), mib(levels.pressure));
 }
 
 void TextureCache::UpdateImage(ImageId id) {

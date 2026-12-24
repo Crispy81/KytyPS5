@@ -7,6 +7,7 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/freezeTrace.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -3949,6 +3950,12 @@ void BufferCache::NotePassedWait(uint64_t vaddr, uint32_t value) {
 void BufferCache::ReportCopyBuffer(double seconds) {
 	if (CopyImageRestoreEnabled()) {
 		m_texture_cache.ReportRestores(seconds);
+	}
+	if (::Common::FreezeTrace::Enabled()) {
+		uint64_t bytes = 0;
+		m_slot_buffers.ForEach(
+		    [&](::Common::SlotId, const Buffer& buffer) { bytes += buffer.Size(); });
+		m_texture_cache.ReportMemory(bytes);
 	}
 	const auto s    = std::exchange(g_copy_buffer_stats, {});
 	const auto rate = [seconds](uint64_t value) { return static_cast<double>(value) / seconds; };

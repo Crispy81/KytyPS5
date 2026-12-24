@@ -4,6 +4,7 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/slotVector.h"
+#include "common/textureLoads.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 
@@ -239,6 +240,12 @@ public:
 	std::atomic<uint32_t> changes {0};
 	Acquired              acquired;
 	AcquiredTarget        acquired_target;
+	// For TextureLoads: the last texture descriptor's levels, zero sizes when unknown.
+	uint64_t                     full_size = 0;
+	uint64_t                     used_size = 0;
+	uint32_t                     used_base = 0;
+	bool                         used_min_lod = false;
+	Common::TextureLoads::Levels used_levels  = Common::TextureLoads::Levels::AllUsed;
 	// Resident image heap elements that select this image.
 	std::atomic<uint32_t> heap_refs {0};
 
