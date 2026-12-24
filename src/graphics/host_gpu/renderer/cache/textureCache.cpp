@@ -1981,8 +1981,7 @@ void TextureCache::KeepTexels(KeptTexels& kept, vk::Buffer texels, uint64_t offs
 		DropKeptTexels(kept);
 	}
 	if (!kept.texels) {
-		if (size > MaxBytes - std::min(MaxBytes, m_kept_texel_bytes) ||
-		    m_total_used_memory + 2 * MaxBytes >= m_critical_gc_memory) {
+		if (size > MaxBytes - std::min(MaxBytes, m_kept_texel_bytes) || m_kept_texels_full) {
 			g_restore_stats.no_room++;
 			return;
 		}
@@ -2090,10 +2089,17 @@ bool TextureCache::RestoreCopy(uint64_t address, uint64_t source, uint64_t size)
 }
 
 void TextureCache::CollectKeptTexels() {
-	const bool full = m_total_used_memory >= m_critical_gc_memory;
+	// Not the collector's levels: it settles near them by freeing textures that are made again,
+	// which these few buffers must outlast. Free space inside the allocator's blocks takes them.
+	m_kept_texels_full = false;
+	if (m_graphics.CanReportMemoryUsage()) {
+		const auto levels  = m_graphics.GetGcLevels();
+		const auto real    = levels.used - std::min(levels.used, levels.slack);
+		m_kept_texels_full = real + (uint64_t {512} << 20u) >= levels.budget;
+	}
 	for (auto it = m_kept_texels.begin(); it != m_kept_texels.end();) {
 		auto& kept = it->second;
-		if (kept.tick + 240 < m_gc_tick || (full && !kept.pending)) {
+		if (kept.tick + 240 < m_gc_tick || (m_kept_texels_full && !kept.pending)) {
 			DropKeptTexels(kept);
 			it = m_kept_texels.erase(it);
 		} else {

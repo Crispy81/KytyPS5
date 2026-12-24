@@ -408,6 +408,7 @@ private:
 	std::atomic<uint64_t>                             m_meta_changes {0};
 	std::map<uint64_t, KeptTexels>                    m_kept_texels; // By image address.
 	uint64_t                                          m_kept_texel_bytes = 0;
+	bool                                              m_kept_texels_full = false;
 	// Every HTile range a depth target has used, kept while no depth image holds it (a game
 	// can hold the surface as a storage image between its depth passes).
 	struct HtileLayout {
