@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DYNAMICSTATE_H_
 
 #include "common/assert.h"
+#include "graphics/host_gpu/renderer/commandStream.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <algorithm>
@@ -109,7 +110,7 @@ struct DynamicState {
 	vk::IndexType                                index_type   = vk::IndexType::eUint16;
 
 	/// Commits the dynamic state to the provided command buffer.
-	void Commit(const GraphicContext& graphics, vk::CommandBuffer cmdbuf);
+	void Commit(const GraphicContext& graphics, const CommandStream& cmdbuf);
 
 	/// Invalidates all dynamic state to be flushed into the next command buffer.
 	void Invalidate() {

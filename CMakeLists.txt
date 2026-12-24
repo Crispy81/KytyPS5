@@ -686,6 +686,12 @@ add_executable(occlusion_queries_tests EXCLUDE_FROM_ALL
 target_link_libraries(occlusion_queries_tests common fmt::fmt Vulkan::Headers)
 target_include_directories(occlusion_queries_tests PRIVATE ${inc_headers})
 
+add_executable(command_recorder_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/CommandRecorderTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/commandRecorder.cpp")
+target_link_libraries(command_recorder_tests common fmt::fmt Vulkan::Headers kyty_test_gtest)
+target_include_directories(command_recorder_tests PRIVATE ${inc_headers})
+
 add_executable(ces_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CesTests.cpp")
 target_link_libraries(ces_tests common fmt::fmt SDL3::SDL3-static)
 target_include_directories(ces_tests PRIVATE ${inc_headers})
@@ -897,6 +903,7 @@ if(BUILD_TESTING)
 	add_test(NAME png_enc COMMAND $<TARGET_FILE:png_enc_tests>)
 	add_test(NAME jpeg_dec COMMAND $<TARGET_FILE:jpeg_dec_tests>)
 	add_test(NAME jpeg_enc COMMAND $<TARGET_FILE:jpeg_enc_tests>)
+	add_test(NAME command_recorder COMMAND $<TARGET_FILE:command_recorder_tests>)
 	add_test(NAME occlusion_queries COMMAND $<TARGET_FILE:occlusion_queries_tests>)
 	add_test(NAME ces COMMAND $<TARGET_FILE:ces_tests>)
 	add_test(NAME save_data_dialog COMMAND $<TARGET_FILE:save_data_dialog_tests>)
@@ -1022,6 +1029,7 @@ if(BUILD_TESTING)
 		jpeg_dec_tests
 		jpeg_enc_tests
 		occlusion_queries_tests
+		command_recorder_tests
 		ces_tests
 		save_data_dialog_tests
 		http_uri_parse_tests

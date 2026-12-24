@@ -800,22 +800,36 @@ public:
 		}();
 		return enabled;
 	}
-	void Add(uint32_t opcode, std::chrono::steady_clock::time_point start) {
-		const auto now = std::chrono::steady_clock::now();
-		m_ns[opcode] += static_cast<uint64_t>(
-		    std::chrono::duration_cast<std::chrono::nanoseconds>(now - start).count());
-		m_count[opcode]++;
+	// KYTY_HOST_PROFILE=2 times one packet in SampleEvery, which stands for the others.
+	[[nodiscard]] static bool Sample() {
+		static uint32_t packets = 0; // GPU thread.
+		return ::Common::HostProfile::Level() == 2 &&
+		       ++packets % ::Common::HostProfile::SampleEvery == 0;
+	}
+	// loop: when the turn of the packet loop began, for what it does outside the handlers.
+	void Add(uint32_t opcode, std::chrono::steady_clock::time_point loop,
+	         std::chrono::steady_clock::time_point start, uint32_t weight) {
+		const auto now  = std::chrono::steady_clock::now();
+		const auto note = [this, weight](uint32_t index, auto time) {
+			m_ns[index] += static_cast<uint64_t>(
+			                   std::chrono::duration_cast<std::chrono::nanoseconds>(time).count()) *
+			               weight;
+			m_count[index] += weight;
+		};
+		note(opcode, now - start);
+		note(LoopIndex, start - loop);
 		const auto seconds = std::chrono::duration<double>(now - m_start).count();
 		if (seconds < 5.0) {
 			return;
 		}
-		std::array<uint32_t, 256> order {};
+		std::array<uint32_t, Entries> order {};
 		for (uint32_t i = 0; i < order.size(); i++) {
 			order[i] = i;
 		}
 		std::sort(order.begin(), order.end(), [this](uint32_t a, uint32_t b) { return m_ns[a] > m_ns[b]; });
 		for (uint32_t i = 0; i < 16u && m_ns[order[i]] != 0; i++) {
-			LOGF("PacketProfile: op 0x%02" PRIx32 " %8.1f ms/s %9.0f/s\n", order[i],
+			LOGF("PacketProfile: %s 0x%02" PRIx32 " %8.1f ms/s %9.0f/s\n",
+			     order[i] == LoopIndex ? "between packets" : "op", order[i],
 			     static_cast<double>(m_ns[order[i]]) / 1e6 / seconds,
 			     static_cast<double>(m_count[order[i]]) / seconds);
 		}
@@ -825,17 +839,23 @@ public:
 	}
 
 private:
-	std::array<uint64_t, 256>             m_ns {};
-	std::array<uint64_t, 256>             m_count {};
+	static constexpr uint32_t LoopIndex = 256;
+	static constexpr size_t   Entries   = 257;
+
+	std::array<uint64_t, Entries>         m_ns {};
+	std::array<uint64_t, Entries>         m_count {};
 	std::chrono::steady_clock::time_point m_start = std::chrono::steady_clock::now();
 };
 PacketProfile g_packet_profile; // GPU thread.
 } // namespace
 
 void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
-	const bool profile = PacketProfile::Enabled();
+	const bool profile_all = PacketProfile::Enabled();
 	const bool debug_dump = graphics_debug_dump_enabled();
 	while (!execution.m_buffer_stack.empty()) {
+		const bool profile = profile_all || PacketProfile::Sample();
+		const auto turn    = profile ? std::chrono::steady_clock::now()
+		                             : std::chrono::steady_clock::time_point {};
 		if (g_gpu_state != nullptr) {
 			g_gpu_state->ProcessCommands();
 		}
@@ -899,7 +919,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		const auto packet_dw =
 		    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
 		if (profile) {
-			g_packet_profile.Add(opcode, started);
+			g_packet_profile.Add(opcode, turn, started,
+			                     profile_all ? 1u : ::Common::HostProfile::SampleEvery);
 		}
 		EXIT_IF(packet_dw > remaining_dw);
 		if (execution.m_suspended) {

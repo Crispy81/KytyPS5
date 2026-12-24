@@ -11,6 +11,7 @@
 #include "common/threads.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/host_gpu/renderer/computePipeline.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
@@ -323,6 +324,107 @@ private:
 	std::condition_variable m_cv;
 	std::deque<Handle> m_jobs;
 };
+
+// KYTY_FAST_COMPUTE=1: a compute shader met for the first time runs in a version compiled without
+// optimization, which the driver delivers sooner, until a worker has made the full one.
+class FastCompute {
+public:
+	[[nodiscard]] static bool Enabled() {
+		static const bool enabled = [] {
+			const char* text = std::getenv("KYTY_FAST_COMPUTE");
+			return text != nullptr && *text != '\0' && *text != '0';
+		}();
+		return enabled;
+	}
+
+	// The pipeline to use now; the full one arrives with TakeFinished.
+	vk::Pipeline Create(const GraphicContext& graphics, uint64_t id, vk::PipelineLayout layout,
+	                    const ComputePipelineSource& source, vk::PipelineCache driver_cache) {
+		const auto start = Clock::now();
+		const auto quick = CreateComputePipeline(graphics, layout, source, driver_cache,
+		                                         vk::PipelineCreateFlagBits::eDisableOptimization);
+		m_quick_ms += MsSince(start);
+		m_quick_count++;
+		{
+			std::scoped_lock lock(m_mutex);
+			m_running++;
+		}
+		PipelineWorkers::Get().Submit([this, &graphics, id, layout, source, driver_cache] {
+			const auto full_start = Clock::now();
+			const auto full       = CreateComputePipeline(graphics, layout, source, driver_cache);
+			const auto ms         = MsSince(full_start);
+			// Notified under the lock: WaitIdle's caller may destroy the device afterwards.
+			std::scoped_lock lock(m_mutex);
+			m_finished.push_back({id, full, ms});
+			m_finished_count.store(m_finished.size(), std::memory_order_release);
+			m_running--;
+			m_idle.notify_all();
+		});
+		return quick;
+	}
+
+	// Calls adopt(id, pipeline) for every full pipeline made since the last call; it returns the
+	// one replaced, which submitted work may still use, so it is kept until the end.
+	template <typename Adopt>
+	void TakeFinished(Adopt&& adopt) {
+		if (m_finished_count.load(std::memory_order_acquire) == 0) {
+			return;
+		}
+		std::vector<Finished> finished;
+		{
+			std::scoped_lock lock(m_mutex);
+			finished.swap(m_finished);
+			m_finished_count.store(0, std::memory_order_relaxed);
+		}
+		for (const auto& full: finished) {
+			m_replaced.push_back(adopt(full.id, full.pipeline));
+			m_full_ms += full.ms;
+			m_full_count++;
+		}
+		LOGF("FastCompute: quick %" PRIu64 " in %.0f ms, full %" PRIu64 " in %.0f ms\n",
+		     m_quick_count, m_quick_ms, m_full_count, m_full_ms);
+	}
+
+	void WaitIdle() {
+		std::unique_lock lock(m_mutex);
+		m_idle.wait(lock, [this] { return m_running == 0; });
+	}
+	void DestroyReplaced(vk::Device device) {
+		for (const auto pipeline: m_replaced) {
+			device.destroyPipeline(pipeline, nullptr);
+		}
+		m_replaced.clear();
+	}
+
+private:
+	using Clock = std::chrono::steady_clock;
+	struct Finished {
+		uint64_t     id = 0;
+		vk::Pipeline pipeline;
+		double       ms = 0;
+	};
+	static double MsSince(Clock::time_point start) {
+		return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+	}
+
+	std::mutex              m_mutex;
+	std::condition_variable m_idle;
+	uint32_t                m_running = 0;
+	std::vector<Finished>   m_finished;
+	std::atomic<size_t>     m_finished_count {0};
+	// The GPU thread's.
+	std::vector<vk::Pipeline> m_replaced;
+	uint64_t                  m_quick_count = 0;
+	uint64_t                  m_full_count  = 0;
+	double                    m_quick_ms    = 0;
+	double                    m_full_ms     = 0;
+};
+
+FastCompute& GetFastCompute() {
+	// Never destroyed: a worker may still run while the process ends.
+	static auto* const instance = new FastCompute;
+	return *instance;
+}
 
 } // namespace
 
@@ -1237,6 +1339,11 @@ PipelineCache::~PipelineCache() {
 	for (auto& pipeline: m_graphics_pipelines | std::views::values) {
 		AdoptPendingPipeline(pipeline, true);
 	}
+	GetFastCompute().WaitIdle();
+	GetFastCompute().TakeFinished([this](uint64_t id, vk::Pipeline full) {
+		return std::exchange(m_compute_pipelines.at(id).pipeline, full);
+	});
+	GetFastCompute().DestroyReplaced(m_graphics.device);
 	Save();
 	auto destroy = [this](const auto& pipelines) {
 		for (const auto& pipeline: pipelines | std::views::values) {
@@ -2019,6 +2126,11 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 
 	const auto& module = *input_info.stage.module;
 
+	if (FastCompute::Enabled()) {
+		GetFastCompute().TakeFinished([this](uint64_t id, vk::Pipeline full) {
+			return std::exchange(m_compute_pipelines.at(id).pipeline, full);
+		});
+	}
 	auto [iter, inserted] = m_compute_pipelines.try_emplace(module.id);
 	auto& pipeline        = iter->second;
 	if (!inserted) {
@@ -2033,7 +2145,14 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
-		CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
+		if (FastCompute::Enabled()) {
+			CreateComputeLayouts(m_graphics, pipeline, module);
+			pipeline.pipeline =
+			    GetFastCompute().Create(m_graphics, module.id, pipeline.pipeline_layout,
+			                            ComputePipelineSource(module), m_driver_cache);
+		} else {
+			CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
+		}
 	}
 	CheckpointDriverCache();
 

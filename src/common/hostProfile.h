@@ -61,11 +61,14 @@ inline std::mutex                 g_mutex;
 }
 
 [[nodiscard]] constexpr bool IsLight(std::string_view name) {
-	constexpr std::array<std::string_view, 17> names {
+	constexpr std::array<std::string_view, 24> names {
 	    "gpu.process",      "draw",          "draw.execute", "draw.programs", "draw.targets",
 	    "dispatch",         "dispatch.bind", "bda.sync",     "sched.submit",  "sched.wait",
 	    "tex.create-image", "tex.delete-image", "copy.buffer", "readback.on-gpu-thread",
-	    "img.allocate",     "img.format-check", "img.pool-flush"};
+	    "img.allocate",     "img.format-check", "img.pool-flush",
+	    "dispatch.program", "dispatch.bind.pipeline", "dispatch.bind.prepare",
+	    "dispatch.bind.find-buffers", "dispatch.bind.images", "dispatch.bind.buffers",
+	    "dispatch.bind.commit"};
 	for (const auto light: names) {
 		if (light == name) {
 			return true;

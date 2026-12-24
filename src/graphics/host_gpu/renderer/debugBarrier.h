@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdlib>
+#include "graphics/host_gpu/renderer/commandStream.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 namespace Libs::Graphics {
@@ -15,7 +16,7 @@ namespace Libs::Graphics {
 	return enabled;
 }
 
-inline void DebugFullBarrier(vk::CommandBuffer buffer) {
+inline void DebugFullBarrier(const CommandStream& buffer) {
 	vk::MemoryBarrier barrier {};
 	barrier.srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eMemoryRead;
 	barrier.dstAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eMemoryRead;

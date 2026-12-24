@@ -852,6 +852,7 @@ void TextureCache::RegisterImage(ImageId id) {
 	ForEachPage(data.address, data.size, [this, &entry](uint64_t page) {
 		m_image_page_table[page].entries.push_back(entry);
 	});
+	m_registrations.fetch_add(1, std::memory_order_release);
 	image.registered = true;
 	image.HeapExtentChanged();
 	image.lru_id     = m_lru_cache.Insert(id, m_gc_tick);

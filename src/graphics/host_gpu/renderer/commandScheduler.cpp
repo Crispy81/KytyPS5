@@ -366,7 +366,7 @@ void CommandScheduler::GpuTimeEnd(uint64_t tick) {
 
 namespace {
 // KYTY_PERF_LOG=1: logs the emulator's frame counters every five seconds.
-void PerfLog() {
+void PerfLog(CommandRecorder* recorder) {
 	static const bool enabled = [] {
 		const char* text = std::getenv("KYTY_PERF_LOG");
 		const bool  on   = text != nullptr && *text != '\0' && *text != '0';
@@ -396,6 +396,9 @@ void PerfLog() {
 	const auto at = [&](Counter counter) { return rate[static_cast<size_t>(counter)]; };
 	::Common::ThreadUsage::Log(seconds);
 	SrtAhead::Report(seconds);
+	if (recorder != nullptr) {
+		recorder->Report(seconds);
+	}
 	if (DrawReuse::Enabled()) {
 		const auto stats = std::exchange(DrawReuse::g_stats, {});
 		const auto log   = [seconds](const char* name, const DrawReuse::Outcome& outcome) {
@@ -417,9 +420,11 @@ void PerfLog() {
 		const auto stats = std::exchange(DrawReuse::g_obtain, {});
 		const auto rate  = [seconds](uint64_t count) { return static_cast<double>(count) / seconds; };
 		LOGF("ObtainMemo: reused %.0f/s, in full: new %.0f/s, other window %.0f/s, submitted %.0f/s, "
-		     "buffers changed %.0f/s, written %.0f/s, image range %.0f/s, wrong %.0f/s\n",
+		     "buffers changed %.0f/s, written %.0f/s, image range %.0f/s, wrong %.0f/s, "
+		     "reused image range %.0f/s\n",
 		     rate(stats.reused), rate(stats.fresh), rate(stats.window), rate(stats.submit),
-		     rate(stats.buffers), rate(stats.written), rate(stats.images), rate(stats.wrong));
+		     rate(stats.buffers), rate(stats.written), rate(stats.images), rate(stats.wrong),
+		     rate(stats.reused_images));
 	}
 	if (DrawReuse::BindReuseEnabled()) {
 		const auto stats = std::exchange(DrawReuse::g_binds, {});
@@ -462,7 +467,7 @@ void PerfLog() {
 } // namespace
 
 void CommandScheduler::GpuTimeCollect() {
-	PerfLog();
+	PerfLog(m_command.Recorder());
 	if (m_gpu_time_pool == nullptr) {
 		return;
 	}

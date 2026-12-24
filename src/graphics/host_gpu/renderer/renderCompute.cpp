@@ -1167,7 +1167,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	if (spec_guard != nullptr && spec_guard->HasGuard()) {
 		spec_guard->EmitGuard(buffer, m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream));
 	}
-	const auto vk_buffer = buffer.Handle();
+	const auto vk_buffer = buffer.Stream();
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
 	const bool guest_sync = GuestBarriers() && !async_compute;
@@ -1365,7 +1365,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
-	const auto vk_buffer  = buffer.Handle();
+	const auto vk_buffer  = buffer.Stream();
 	const bool guest_sync = GuestBarriers() && !async_compute;
 	if (guest_sync) {
 		if (TakeGuestBarrier()) {
@@ -1416,7 +1416,10 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	}
 	m_context.GetCommandScheduler().TraceGpuWork("dispatch-indirect", program.shader_hash, mode,
 	                                             args_addr, trace_b, trace_c);
-	m_context.GetCommandScheduler().TraceIndirectArgs(vk_buffer, args_buffer->Handle(), args_offset);
+	if (CommandScheduler::IndirectArgsTraceEnabled()) {
+		m_context.GetCommandScheduler().TraceIndirectArgs(buffer.Handle(), args_buffer->Handle(),
+		                                                  args_offset);
+	}
 	if (spec_guard != nullptr) {
 		spec_guard->BeginCondition(vk_buffer);
 	}

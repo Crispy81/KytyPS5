@@ -199,7 +199,7 @@ void SpecGuard::EmitGuard(CommandBuffer& buffer, StreamBuffer& stream) {
 	m_condition = true;
 }
 
-void SpecGuard::BeginCondition(vk::CommandBuffer command) {
+void SpecGuard::BeginCondition(const CommandStream& command) {
 	if (!m_condition) {
 		return;
 	}
@@ -209,7 +209,7 @@ void SpecGuard::BeginCondition(vk::CommandBuffer command) {
 	command.beginConditionalRenderingEXT(info);
 }
 
-void SpecGuard::EndCondition(vk::CommandBuffer command) {
+void SpecGuard::EndCondition(const CommandStream& command) {
 	if (!m_condition) {
 		return;
 	}

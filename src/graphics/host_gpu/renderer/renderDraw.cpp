@@ -476,7 +476,7 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		image.Transit(layout, image.binding.attachment_access,
 		              ImageSubresourceRange {view.base_level, view.level_count, view.base_layer,
 		                                     view.layer_count},
-		              buffer.Handle());
+		              buffer.Stream());
 		const auto extent       = target.Extent();
 		state.width             = std::min(state.width, extent.width);
 		state.height            = std::min(state.height, extent.height);
@@ -541,7 +541,7 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		image.Transit(layout, access,
 		              ImageSubresourceRange {view.base_level, view.level_count, view.base_layer,
 		                                     view.layer_count},
-		              buffer.Handle());
+		              buffer.Stream());
 		state.width               = std::min(state.width, depth.desc.info.extent.width);
 		state.height              = std::min(state.height, depth.desc.info.extent.height);
 		state.num_layers          = std::min(state.num_layers, view.layer_count);
@@ -1101,7 +1101,7 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 	return prepared;
 }
 
-static void CommitVertexBuffers(vk::CommandBuffer vk_buffer, DynamicState& bound,
+static void CommitVertexBuffers(const CommandStream& vk_buffer, DynamicState& bound,
                                 const PreparedVertexBuffers& prepared) {
 	if (prepared.count != 0) {
 		if (DrawReuse::BindReuseEnabled()) {
@@ -1119,7 +1119,7 @@ static void CommitVertexBuffers(vk::CommandBuffer vk_buffer, DynamicState& bound
 	}
 }
 
-static void CommitIndexBuffer(vk::CommandBuffer vk_buffer, DynamicState& bound,
+static void CommitIndexBuffer(const CommandStream& vk_buffer, DynamicState& bound,
                               const PreparedIndexBuffer& prepared) {
 	if (prepared.buffer == nullptr) {
 		return;
@@ -1220,7 +1220,7 @@ static void LogDrawStateIfNeeded(const CommandBuffer& buffer, const DrawCallInfo
 	                  index_addr);
 }
 
-static void EmitDrawPrimitives(const HW::UserConfig& ucfg, vk::CommandBuffer vk_buffer,
+static void EmitDrawPrimitives(const HW::UserConfig& ucfg, const CommandStream& vk_buffer,
                                const DrawCallInfo& draw, const DrawEmitInfo& emit) {
 	switch (ucfg.GetPrimType()) {
 		case Prospero::PrimitiveType::kPointList:
@@ -1580,7 +1580,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	// Resource preparation above may synchronously finish and restart the scheduler. From this
 	// point onward, every operation targets the current command buffer and cannot touch guest
 	// memory.
-	auto  vk_buffer     = buffer.Handle();
+	const auto vk_buffer = buffer.Stream();
 	auto& dynamic_state = m_context.GetCommandScheduler().GetDynamicState();
 	static auto* const commit_slot = ::Common::HostProfile::Register("draw.rest.commit");
 	step.reset();

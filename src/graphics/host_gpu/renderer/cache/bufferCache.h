@@ -311,6 +311,10 @@ private:
 		uint64_t buffers     = 0; // m_buffer_changes
 		uint64_t position    = 0; // For a stream copy.
 		uint64_t writes      = 0; // The same: the dirty generation.
+		// Whether an image lay over the range when `registrations` images had been registered.
+		enum class Images : uint8_t { Unknown, None, Some };
+		Images   images        = Images::Unknown;
+		uint64_t registrations = 0;
 	};
 	static constexpr uint32_t OBTAINED_BITS = 12;
 	std::pair<Buffer*, uint64_t> ObtainBufferFull(uint64_t vaddr, uint64_t size, bool is_written,

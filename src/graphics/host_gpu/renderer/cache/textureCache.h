@@ -124,6 +124,11 @@ public:
 	// returns false for any other copy.
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);
 	[[nodiscard]] bool IsRegionRegistered(uint64_t address, uint64_t size);
+	// How many images were ever registered: while it stays the same, no range gained one.
+	[[nodiscard]] uint64_t Registrations() const {
+		return m_registrations.load(std::memory_order_acquire);
+	}
+	[[nodiscard]] bool LockHeldByCurrentThread() const { return m_lock.HeldByCurrentThread(); }
 	// Whether an image over the range may hold contents newer than guest memory. The other images
 	// hold guest memory's bytes, or are marked to read them again. any_image: whether there is one.
 	[[nodiscard]] bool HasGpuImageInRegion(uint64_t address, uint64_t size, bool* any_image);
@@ -441,6 +446,7 @@ private:
 	std::map<uint64_t, MetaFill>                      m_meta_copies;
 	std::map<uint64_t, MetaFill>                      m_tile_clears;
 	uint64_t                                          m_total_used_memory  = 0;
+	std::atomic<uint64_t>                             m_registrations {0};
 	uint64_t                                          m_trigger_gc_memory  = 0;
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;
 	uint64_t m_critical_gc_memory      = 3ull * 1024 * 1024 * 1024;

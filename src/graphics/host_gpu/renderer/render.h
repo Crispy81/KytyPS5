@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "graphics/host_gpu/renderer/commandStream.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
@@ -11,6 +12,8 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <array>
+#include <memory>
+#include <source_location>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -102,7 +105,18 @@ public:
 	void BeginRendering(const RenderState& state) const;
 	void EndRendering() const;
 
-	[[nodiscard]] vk::CommandBuffer Handle() const noexcept { return m_buffer; }
+	// The command buffer itself, once the recording thread has made every queued call. It is the
+	// caller's until something goes to Stream() again.
+	[[nodiscard]] vk::CommandBuffer
+	Handle(const std::source_location& where = std::source_location::current()) const {
+		if (m_recorder != nullptr) {
+			m_recorder->Drain(where);
+		}
+		return m_buffer;
+	}
+	// For the commands of draws and dispatches: queued for the recording thread when there is one.
+	[[nodiscard]] CommandStream Stream() const { return {m_buffer, m_recorder.get()}; }
+	[[nodiscard]] CommandRecorder* Recorder() const noexcept { return m_recorder.get(); }
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
 	[[nodiscard]] HW::Context&      GetRegisters() const noexcept { return *m_registers; }
@@ -119,6 +133,11 @@ private:
 
 	void Begin();
 	void End() const;
+	// Rendering begins and ends in the queue while it holds commands, else directly.
+	[[nodiscard]] CommandStream RenderingStream() const {
+		return {m_buffer,
+		        m_recorder != nullptr && m_recorder->Recording() ? m_recorder.get() : nullptr};
+	}
 
 	RenderContext&      m_context;
 	GraphicContext&     m_graphics;
@@ -128,6 +147,7 @@ private:
 	HW::Context*        m_registers   = nullptr;
 	HW::UserConfig*     m_user_config = nullptr;
 	HW::Shader*         m_shaders     = nullptr;
+	std::unique_ptr<CommandRecorder> m_recorder; // KYTY_RECORD_THREAD
 
 	friend class CommandScheduler;
 };

@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_SPECGUARD_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_SPECGUARD_H_
 
+#include "graphics/host_gpu/renderer/commandStream.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <cstdint>
@@ -56,8 +57,8 @@ public:
 	// Outside rendering, before the work binds anything on the compute bind point.
 	void EmitGuard(CommandBuffer& buffer, StreamBuffer& stream);
 	// Around the guarded draw or dispatch commands.
-	void BeginCondition(vk::CommandBuffer command);
-	void EndCondition(vk::CommandBuffer command);
+	void BeginCondition(const CommandStream& command);
+	void EndCondition(const CommandStream& command);
 
 	// Reads completed predicates; a skipped draw bans its words.
 	void Poll();

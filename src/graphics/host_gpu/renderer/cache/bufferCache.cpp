@@ -3057,7 +3057,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		stats.written++;
 		return ObtainBufferFull(vaddr, size, is_written, is_texel_buffer, id);
 	}
-	if (is_texel_buffer || size >= image_read_min) {
+	const bool image_read = is_texel_buffer || size >= image_read_min;
+	if (image_read && level < 3) {
 		stats.images++;
 		return ObtainBufferFull(vaddr, size, is_written, is_texel_buffer, id);
 	}
@@ -3069,12 +3070,21 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	auto& last = m_obtained[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull) >> (64u - OBTAINED_BITS)];
 	bool       known = false;
 	const bool same  = last.buffer != nullptr && last.vaddr == vaddr && last.size == size;
+	using Images     = Obtained::Images;
+	const auto registrations = m_texture_cache.Registrations();
+	if (same && image_read && last.images == Images::Some && last.registrations == registrations) {
+		stats.images++;
+		return ObtainBufferFull(vaddr, size, is_written, is_texel_buffer, id);
+	}
 	if (!same) {
 		stats.fresh++;
 	} else if (last.window != m_draw_window || last.guest_epoch != m_guest_epoch) {
 		stats.window++;
 	} else if (last.tick != m_scheduler.CurrentTick()) {
 		stats.submit++;
+	} else if (image_read ? last.images != Images::None || last.registrations != registrations
+	                      : last.images == Images::Some) {
+		stats.images++;
 	} else if (last.buffers != m_buffer_changes ||
 	           (last.buffer == &m_stream_buffer &&
 	            // A copy taken at bind time ends when the ring comes near it, or when a shader may
@@ -3084,8 +3094,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		stats.buffers++;
 	} else {
 		known = true;
-		if (level == 1) {
+		if (level == 1 || level == 3) {
 			stats.reused++;
+			stats.reused_images += image_read ? 1u : 0u;
 			if (last.buffer != &m_stream_buffer) {
 				TouchBuffer(*last.buffer); // In use by this draw too.
 			}
@@ -3096,6 +3107,14 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	if (known) {
 		const bool right = result.first == last.buffer && result.second == last.offset;
 		(right ? stats.reused : stats.wrong)++;
+		stats.reused_images += right && image_read ? 1u : 0u;
+	}
+	auto       images     = Images::Unknown;
+	const auto registered = m_texture_cache.Registrations();
+	if (same && last.registrations == registered && last.images != Images::Unknown) {
+		images = last.images;
+	} else if (image_read && !m_texture_cache.LockHeldByCurrentThread()) {
+		images = m_texture_cache.IsRegionRegistered(vaddr, size) ? Images::Some : Images::None;
 	}
 	// The state after the lookup: it may have made a buffer or submitted.
 	last = {.vaddr       = vaddr,
@@ -3107,7 +3126,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	        .tick        = m_scheduler.CurrentTick(),
 	        .buffers     = m_buffer_changes,
 	        .position    = m_stream_buffer.Position(),
-	        .writes      = DirtyGeneration()};
+	        .writes      = DirtyGeneration(),
+	        .images      = images,
+	        .registrations = registered};
 	return result;
 }
 
@@ -3956,6 +3977,33 @@ void BufferCache::ReportCopyBuffer(double seconds) {
 		m_slot_buffers.ForEach(
 		    [&](::Common::SlotId, const Buffer& buffer) { bytes += buffer.Size(); });
 		m_texture_cache.ReportMemory(bytes);
+		// What the cached buffers hold by how long ago one was last used, in collections.
+		uint64_t count = 0, pinned = 0;
+		std::array<uint64_t, 4> ages {};
+		m_lru_cache.ForEachItemBelow(m_gc_tick, [&](BufferId id) {
+			const auto& buffer = m_slot_buffers[id];
+			if (buffer.IsZeroCopy()) {
+				return;
+			}
+			count++;
+			pinned += buffer.bda_pinned ? buffer.Size() : 0u;
+			ages[0] += buffer.Size();
+		});
+		constexpr std::array<uint64_t, 4> limits {0, 80, 640, 5120};
+		for (size_t i = 1; i < limits.size(); i++) {
+			if (m_gc_tick < limits[i]) {
+				break;
+			}
+			m_lru_cache.ForEachItemBelow(m_gc_tick - limits[i], [&](BufferId id) {
+				const auto& buffer = m_slot_buffers[id];
+				ages[i] += buffer.IsZeroCopy() ? 0u : buffer.Size();
+			});
+		}
+		LOGF("BufferAges: %" PRIu64 " buffers %" PRIu64 " MiB, read by address %" PRIu64
+		     " MiB | unused for %" PRIu64 " collections %" PRIu64 " MiB, %" PRIu64 " %" PRIu64
+		     " MiB, %" PRIu64 " %" PRIu64 " MiB\n",
+		     count, ages[0] >> 20u, pinned >> 20u, limits[1], ages[1] >> 20u, limits[2],
+		     ages[2] >> 20u, limits[3], ages[3] >> 20u);
 	}
 	const auto s    = std::exchange(g_copy_buffer_stats, {});
 	const auto rate = [seconds](uint64_t value) { return static_cast<double>(value) / seconds; };

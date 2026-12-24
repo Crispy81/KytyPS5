@@ -25,6 +25,8 @@ namespace Libs::Graphics::DrawReuse {
 // guest and of the host, and no guest buffer made or removed. Ranges that shaders write, typed
 // buffers and ranges an image could supply (64 KiB and more) always take the full path.
 // 2: also takes the full path every time and counts different answers.
+// 3: as 1, and typed buffers and large ranges are remembered too when no image lies over them, until
+// an image is registered anywhere. 4: 3 with the check of 2.
 [[nodiscard]] inline int ObtainMemoLevel() {
 	static const int level = [] {
 		const char* text = std::getenv("KYTY_OBTAIN_MEMO");
@@ -33,7 +35,7 @@ namespace Libs::Graphics::DrawReuse {
 		    std::getenv("KYTY_WATCH_ADDR") != nullptr) {
 			return 0;
 		}
-		return *text == '2' ? 2 : 1;
+		return *text >= '2' && *text <= '4' ? *text - '0' : 1;
 	}();
 	return level;
 }
@@ -56,7 +58,8 @@ struct ObtainStats {
 	uint64_t buffers = 0; // A buffer was made, removed or written.
 	uint64_t written = 0; // Never remembered: written by the shader.
 	uint64_t images  = 0; // Never remembered: an image may supply the bytes.
-	uint64_t wrong   = 0; // Level 2.
+	uint64_t reused_images = 0; // Of reused: typed or large, no image over the range. Level 3.
+	uint64_t wrong   = 0; // Levels 2 and 4.
 };
 
 struct BindStats {

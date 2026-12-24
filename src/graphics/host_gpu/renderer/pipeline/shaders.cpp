@@ -5,6 +5,7 @@
 #include "gpu_blit_shaders/gpu_mesh_indirect_spv.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/computePipeline.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
@@ -453,36 +454,54 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	graphics.device.destroyShaderModule(task_module, nullptr);
 }
 
-void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
-                            const ShaderModule& module, vk::PipelineCache driver_cache) {
-	vk::PipelineShaderStageCreateInfo                     comp_shader_stage_info {};
-	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo comp_subgroup_size {};
-	comp_shader_stage_info.stage  = vk::ShaderStageFlagBits::eCompute;
-	comp_shader_stage_info.module = module.module;
-	comp_shader_stage_info.pName  = "main";
-	const auto wave_size = module.info.wave_size;
-	if (graphics.compute_subgroup_size_control_enabled &&
-	    wave_size >= graphics.min_subgroup_size && wave_size <= graphics.max_subgroup_size) {
-		comp_subgroup_size.requiredSubgroupSize = wave_size;
-		comp_shader_stage_info.pNext            = &comp_subgroup_size;
-	}
+ComputePipelineSource::ComputePipelineSource(const ShaderModule& shader)
+    : module(shader.module), wave_size(static_cast<uint32_t>(shader.info.wave_size)),
+      uses_gds(shader.info.info.uses_gds) {}
 
+void CreateComputeLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+                          const ShaderModule& module) {
 	std::vector<vk::DescriptorSetLayoutBinding> descriptor_bindings;
 	AddLayoutBindings(descriptor_bindings, module.info, vk::ShaderStageFlagBits::eCompute);
 	pipeline.uses_image_heap = module.info.info.uses_image_heap;
 	pipeline.push_stages     = vk::ShaderStageFlagBits::eCompute;
 	CreateLayouts(graphics, pipeline, descriptor_bindings);
+}
+
+vk::Pipeline CreateComputePipeline(const GraphicContext& graphics, vk::PipelineLayout layout,
+                                   const ComputePipelineSource& source,
+                                   vk::PipelineCache driver_cache, vk::PipelineCreateFlags flags) {
+	vk::PipelineShaderStageCreateInfo                     comp_shader_stage_info {};
+	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo comp_subgroup_size {};
+	comp_shader_stage_info.stage  = vk::ShaderStageFlagBits::eCompute;
+	comp_shader_stage_info.module = source.module;
+	comp_shader_stage_info.pName  = "main";
+	if (graphics.compute_subgroup_size_control_enabled &&
+	    source.wave_size >= graphics.min_subgroup_size &&
+	    source.wave_size <= graphics.max_subgroup_size) {
+		comp_subgroup_size.requiredSubgroupSize = source.wave_size;
+		comp_shader_stage_info.pNext            = &comp_subgroup_size;
+	}
 
 	vk::ComputePipelineCreateInfo info {};
-	if (module.info.info.uses_gds) {
-		info.flags = vk::PipelineCreateFlagBits::eDispatchBase;
+	info.flags = flags;
+	if (source.uses_gds) {
+		info.flags |= vk::PipelineCreateFlagBits::eDispatchBase;
 	}
 	info.stage  = comp_shader_stage_info;
-	info.layout = pipeline.pipeline_layout;
+	info.layout = layout;
 
-	const auto result =
-	    graphics.device.createComputePipelines(driver_cache, 1, &info, nullptr, &pipeline.pipeline);
+	vk::Pipeline pipeline = nullptr;
+	const auto   result =
+	    graphics.device.createComputePipelines(driver_cache, 1, &info, nullptr, &pipeline);
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	return pipeline;
+}
+
+void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+                            const ShaderModule& module, vk::PipelineCache driver_cache) {
+	CreateComputeLayouts(graphics, pipeline, module);
+	pipeline.pipeline = CreateComputePipeline(graphics, pipeline.pipeline_layout,
+	                                          ComputePipelineSource(module), driver_cache);
 }
 
 } // namespace Libs::Graphics
