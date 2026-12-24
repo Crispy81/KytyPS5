@@ -14,6 +14,7 @@
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shaderCompiler.h"
+#include "graphics/shader/shaderVertexMetadata.h"
 
 #include <algorithm>
 #include <array>
