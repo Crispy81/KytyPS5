@@ -28,6 +28,7 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+#include "graphics/host_gpu/renderer/helperPass.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/cache/specGuard.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
@@ -437,9 +438,9 @@ void RenderExecutor::BuildHtileFromDepth(CommandBuffer& buffer, const ShaderStag
 		writes[1].descriptorCount = 1;
 		writes[1].descriptorType  = vk::DescriptorType::eStorageBuffer;
 		writes[1].pBufferInfo     = &buffer_info;
-		command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_htile_pipeline_layout, 0,
-		                             writes.size(), writes.data());
-		command.bindPipeline(vk::PipelineBindPoint::eCompute, m_htile_pipeline);
+		BindHelperPass(command, vk::PipelineBindPoint::eCompute, m_htile_pipeline,
+		               m_htile_pipeline_layout, static_cast<uint32_t>(writes.size()),
+		               writes.data());
 		command.pushConstants(m_htile_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
 		                      sizeof(parameters), parameters.data());
 		m_context.GetCommandScheduler().MarkGpuWork("host-compute", info.data.address);
@@ -647,13 +648,12 @@ void RenderExecutor::DrawTileClears(CommandBuffer& buffer, ImageId id, uint32_t 
 	write.descriptorCount = 1;
 	write.descriptorType  = vk::DescriptorType::eStorageBuffer;
 	write.pBufferInfo     = &buffer_info;
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, m_tile_clear_pipeline_layout, 0,
-	                             1, &write);
+	BindHelperPass(command, vk::PipelineBindPoint::eGraphics, pipeline,
+	               m_tile_clear_pipeline_layout, 1, &write);
 	const std::array<uint32_t, 3> parameters {static_cast<uint32_t>((offset - aligned) / 4),
 	                                          (info.extent.width + 1023u) / 1024u, layer};
 	command.pushConstants(m_tile_clear_pipeline_layout, vk::ShaderStageFlagBits::eFragment, 0,
 	                      sizeof(parameters), parameters.data());
-	command.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
 	const vk::Viewport viewport {0.0f,
 	                             0.0f,
 	                             static_cast<float>(info.extent.width),
@@ -1217,6 +1217,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	if (spec_guard != nullptr && spec_guard->HasGuard()) {
 		spec_guard->EmitGuard(buffer, m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream));
 	}
+	if (PipelineFirstEnabled(PipelineFirstDispatch)) {
+		// Bound again below: committing the bindings may move to another command buffer.
+		buffer.Stream().bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
 	const auto vk_buffer  = buffer.Stream();
@@ -1412,6 +1416,10 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	auto* spec_guard = m_context.GetBufferCache().GetSpecGuard();
 	if (spec_guard != nullptr && spec_guard->HasGuard()) {
 		spec_guard->EmitGuard(buffer, m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream));
+	}
+	if (PipelineFirstEnabled(PipelineFirstDispatch)) {
+		// Bound again below: committing the bindings may move to another command buffer.
+		buffer.Stream().bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});

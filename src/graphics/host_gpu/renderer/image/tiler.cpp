@@ -19,12 +19,14 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/helperPass.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cinttypes>
 #include <cstring>
 #include <limits>
@@ -67,6 +69,12 @@ TileManager::TileManager(GraphicContext& graphics, CommandScheduler& scheduler,
 	RequireVulkanSuccess(
 	    m_graphics.device.createPipelineLayout(&layout_info, nullptr, &m_pipeline_layout),
 	    "create TileManager pipeline layout");
+
+	if (PipelineFirstEnabled(PipelineFirstTiler)) {
+		for (uint32_t slot = 0; slot < PipelineCount; slot++) {
+			static_cast<void>(GetPipeline(slot));
+		}
+	}
 }
 
 TileManager::~TileManager() {
@@ -222,7 +230,11 @@ vk::Pipeline TileManager::GetPipeline(uint32_t slot) {
 	const uint32_t                   values[] {1u << element_index, direction_index};
 	const vk::SpecializationMapEntry entries[] {{0, 0, 4}, {1, 4, 4}};
 	const vk::SpecializationInfo     specialization {2, entries, sizeof(values), values};
+	const auto                       start = std::chrono::steady_clock::now();
 	m_pipelines[slot] = CreatePipeline(shaders[family_index], &specialization);
+	const std::chrono::duration<double, std::milli> elapsed =
+	    std::chrono::steady_clock::now() - start;
+	LOGF("Tiler pipeline created: slot=0x%x %.2f ms\n", slot, elapsed.count());
 	return m_pipelines[slot];
 }
 
@@ -299,16 +311,16 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 		    index == 2 ? vk::DescriptorType::eUniformBuffer : vk::DescriptorType::eStorageBuffer;
 		writes[index].pBufferInfo = &infos[index];
 	}
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0,
-	                             static_cast<uint32_t>(writes.size()), writes.data());
-	command.bindPipeline(vk::PipelineBindPoint::eCompute, GetPipeline(tiling.pipeline_slot));
+	const bool new_pipeline = m_pipelines[tiling.pipeline_slot] == nullptr;
+	BindHelperPass(command, vk::PipelineBindPoint::eCompute, GetPipeline(tiling.pipeline_slot),
+	               m_pipeline_layout, static_cast<uint32_t>(writes.size()), writes.data());
 	const uint64_t groups   = (uint64_t {tiling.num_texels} + 63u) / 64u;
 	const uint32_t groups_y = static_cast<uint32_t>(
 	    (groups + limits.maxComputeWorkGroupCount[0] - 1u) / limits.maxComputeWorkGroupCount[0]);
 	const uint32_t groups_x = static_cast<uint32_t>((groups + groups_y - 1u) / groups_y);
 	EXIT_NOT_IMPLEMENTED(groups_y > limits.maxComputeWorkGroupCount[1]);
-	m_scheduler.MarkGpuWork("host-tile", tiling.pipeline_slot, tiling.num_texels, source_offset,
-	                        target_offset, target_capacity);
+	m_scheduler.MarkGpuWork(new_pipeline ? "host-tile-new" : "host-tile", tiling.pipeline_slot,
+	                        tiling.num_texels, source_offset, target_offset, target_capacity);
 	command.dispatch(groups_x, groups_y, 1);
 
 	barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite;

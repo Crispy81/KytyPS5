@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/helperPass.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "kernel/memory.h"
@@ -609,7 +610,9 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		writes[index].descriptorType  = vk::DescriptorType::eStorageBuffer;
 		writes[index].pBufferInfo     = &infos[index];
 	}
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_layout, 0, writes);
+	BindHelperPass(command, vk::PipelineBindPoint::eCompute,
+	               area.walks.empty() ? m_pipeline : m_walk_pipeline, m_layout,
+	               static_cast<uint32_t>(writes.size()), writes.data());
 	const auto dispatch = [&](Mode mode, size_t groups) {
 		const Push push {table, mode};
 		command.pushConstants(m_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
@@ -617,10 +620,9 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		command.dispatch(static_cast<uint32_t>(groups), 1, 1);
 	};
 	if (!area.walks.empty()) {
-		command.bindPipeline(vk::PipelineBindPoint::eCompute, m_walk_pipeline);
 		dispatch(Walk, area.walks.size());
+		command.bindPipeline(vk::PipelineBindPoint::eCompute, m_pipeline);
 	}
-	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_pipeline);
 	dispatch(Triangles, triangle_chunks.size());
 	if (!box_chunks.empty()) {
 		dispatch(Boxes, box_chunks.size());
