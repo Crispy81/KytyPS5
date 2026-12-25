@@ -69,7 +69,7 @@ inline std::mutex                 g_mutex;
 }
 
 [[nodiscard]] constexpr bool IsLight(std::string_view name) {
-	constexpr std::array<std::string_view, 32> names {
+	constexpr std::array<std::string_view, 35> names {
 	    "targets.clear-gpu.image", "targets.clear-gpu.buffer", "targets.clear-gpu.check",
 	    "targets.clear-gpu.begin", "targets.clear-gpu.keys", "targets.clear-gpu.draw",
 	    "targets.clear-gpu", "targets.clear-wait", "targets.clear-cpu",
@@ -80,7 +80,7 @@ inline std::mutex                 g_mutex;
 	    "img.allocate",     "img.format-check", "img.pool-flush",
 	    "dispatch.program", "dispatch.bind.pipeline", "dispatch.bind.prepare",
 	    "dispatch.bind.find-buffers", "dispatch.bind.images", "dispatch.bind.buffers",
-	    "dispatch.bind.commit"};
+	    "dispatch.bind.commit",   "buf.create", "buf.upload", "tex.upload"};
 	for (const auto light: names) {
 		if (light == name) {
 			return true;
@@ -127,6 +127,19 @@ inline thread_local bool g_muted = false;
 
 // Set during the draws whose parts are timed at level 2.
 inline thread_local bool g_sampling = false;
+
+// The timed scopes of LongNs or more that ended on this thread since the list was emptied, inner
+// ones first, for the log line of a single slow draw.
+struct LongScopes {
+	struct Entry {
+		const char* name = nullptr;
+		uint64_t    ns   = 0;
+	};
+	std::array<Entry, 12> entries {};
+	uint32_t              count = 0; // Those past the end of entries are only counted.
+};
+inline constexpr uint64_t      LongNs = 1000000;
+inline thread_local LongScopes g_long_scopes;
 
 // Where the time of the sampled draws goes, apart for the dear ones (SlowNs or more). GPU thread.
 struct DrawShares {
@@ -208,6 +221,13 @@ public:
 			if (ns >= SlowNs) {
 				m_slot->slow_ns.fetch_add(ns * weight, std::memory_order_relaxed);
 				m_slot->slow_count.fetch_add(weight, std::memory_order_relaxed);
+				if (ns >= LongNs) {
+					auto& list = g_long_scopes;
+					if (list.count < list.entries.size()) {
+						list.entries[list.count] = {m_slot->name, ns};
+					}
+					list.count++;
+				}
 			}
 		}
 	}

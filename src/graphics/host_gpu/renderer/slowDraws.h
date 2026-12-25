@@ -9,6 +9,8 @@
 #include <chrono>
 #include <cinttypes>
 #include <cstdint>
+#include <cstdio>
+#include <string>
 
 #if defined(_MSC_VER) && defined(_M_X64)
 #include <intrin.h>
@@ -103,6 +105,7 @@ public:
 		}
 		g_current             = {};
 		g_current.begin       = now;
+		::Common::HostProfile::g_long_scopes.count = 0;
 		g_current.last        = now;
 		g_current.wait_ns     = ::Common::DebugCounters::Get(Counter::GpuWaitNs);
 		g_current.compile_ns  = ::Common::DebugCounters::Get(Counter::ShaderCompileNs);
@@ -133,15 +136,24 @@ private:
 		const auto since = [](Counter counter, uint64_t before) {
 			return static_cast<double>(::Common::DebugCounters::Get(counter) - before) / 1e6;
 		};
+		std::string inside;
+		const auto& scopes = ::Common::HostProfile::g_long_scopes;
+		for (uint32_t i = 0; i < scopes.count && i < scopes.entries.size(); i++) {
+			char text[96];
+			std::snprintf(text, sizeof(text), " %s=%.1f", scopes.entries[i].name,
+			              static_cast<double>(scopes.entries[i].ns) / 1e6);
+			inside += text;
+		}
 		LOGF("SlowDraw: %.1f ms: %s %.1f, %s %.1f, %s %.1f, %s %.1f, %s %.1f, %s %.1f, %s %.1f, "
 		     "%s %.1f, %s %.1f | all threads meanwhile: card waits %.1f, shaders %.1f, pipelines "
-		     "%.1f | vs=%016" PRIx64 " ps=%016" PRIx64 " count=%u\n",
+		     "%.1f | vs=%016" PRIx64 " ps=%016" PRIx64 " count=%u | "
+		     "timed parts of 1 ms or more, %u:%s\n",
 		     total / 1e6, StepNames[0], ms[0], StepNames[1], ms[1], StepNames[2], ms[2], StepNames[3],
 		     ms[3], StepNames[4], ms[4], StepNames[5], ms[5], StepNames[6], ms[6], StepNames[7], ms[7],
 		     StepNames[8], ms[8], since(Counter::GpuWaitNs, g_current.wait_ns),
 		     since(Counter::ShaderCompileNs, g_current.compile_ns),
 		     since(Counter::PipelineCreateNs, g_current.pipeline_ns), g_current.vertex_hash,
-		     g_current.pixel_hash, g_current.elements);
+		     g_current.pixel_hash, g_current.elements, scopes.count, inside.c_str());
 	}
 };
 

@@ -550,18 +550,19 @@ void PerfLog(CommandRecorder* recorder, RenderContext& context) {
 	    BindingMemo::MatchLevel() != 0) {
 		part("memos", [rate = per_second, stats = std::exchange(BindingMemo::g_stats, {})] {
 			LOGF("BufferOnce: ranges kept %.0f/s, in full %.0f/s, lookups left out %.0f/s, made "
-			     "%.0f/s | bindings kept %.0f/s, in full %.0f/s, copied again %.0f/s, wrong %.0f/s\n",
+			     "%.0f/s | bindings kept %.0f/s, in full %.0f/s, copied again %.0f/s, wrong %" PRIu64
+			     "\n",
 			     rate(stats.ranges_kept), rate(stats.ranges_full), rate(stats.finds_kept),
 			     rate(stats.finds_full), rate(stats.buffers_kept), rate(stats.buffers_full),
-			     rate(stats.copied_again), rate(stats.buffers_wrong));
+			     rate(stats.copied_again), stats.buffers_wrong);
 			LOGF("BindMemo: views kept %.0f/s, in full %.0f/s, samplers kept %.0f/s, in full "
-			     "%.0f/s, wrong %.0f/s\n",
+			     "%.0f/s, wrong %" PRIu64 "\n",
 			     rate(stats.views_kept), rate(stats.views_full), rate(stats.samplers_kept),
-			     rate(stats.samplers_full), rate(stats.binds_wrong));
+			     rate(stats.samplers_full), stats.binds_wrong);
 			LOGF("MatchMemo: kept %.0f/s, in full: new %.0f/s, no fingerprint %.0f/s, wrong "
-			     "%.0f/s\n",
+			     "%" PRIu64 "\n",
 			     rate(stats.matches_kept), rate(stats.matches_full), rate(stats.matches_unmarked),
-			     rate(stats.matches_wrong));
+			     stats.matches_wrong);
 		});
 	}
 	SlowDraws::g_logged = 0;

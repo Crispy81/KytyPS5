@@ -2907,6 +2907,7 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	if (copies.empty()) {
 		return;
 	}
+	KYTY_HOST_SCOPE("buf.upload");
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferUploadBytes, total_size);
 
 	const auto source = UploadMemory(

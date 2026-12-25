@@ -1875,6 +1875,7 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 }
 
 void TextureCache::InitializeImage(ImageId id) {
+	KYTY_HOST_SCOPE("tex.upload");
 	auto& image = m_slot_images[id];
 	if (TextureTrace::Active()) {
 		TextureTrace::Log("upload-from-guest", "", m_gc_tick, id, image);
