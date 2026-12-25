@@ -16,6 +16,7 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
+#include "common/alignment.h"
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/frameTiming.h"
@@ -258,20 +259,25 @@ void CommandScheduler::PopPendingOperations() {
 }
 
 void CommandScheduler::DeferOperation(Common::UniqueFunction<void>&& operation) {
-	QueueOperation(std::move(operation), false);
+	QueueOperation(std::move(operation), false, GuestTouch::None());
 }
 
-void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation) {
-	QueueOperation(std::move(operation), true);
+void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation,
+                                              GuestTouch                     touch) {
+	QueueOperation(std::move(operation), true, std::move(touch));
 }
 
-void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, bool priority) {
+void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, bool priority,
+                                      GuestTouch touch) {
 	CheckActive();
 	EXIT_IF(!operation);
 	std::unique_lock lock(m_operation_mutex);
 	if (m_operation_state == OperationState::Open) {
-		auto& queue = priority ? m_priority_operations : m_pending_operations;
-		queue.push({std::move(operation), CurrentTick()});
+		if (priority) {
+			m_priority_operations.push_back({std::move(operation), CurrentTick(), std::move(touch)});
+		} else {
+			m_pending_operations.push({std::move(operation), CurrentTick(), std::move(touch)});
+		}
 		lock.unlock();
 		if (priority) {
 			m_operation_available.notify_one();
@@ -291,6 +297,21 @@ bool CommandScheduler::HasPendingPriorityOperations() {
 	return !m_priority_operations.empty() || m_priority_active_tick != 0;
 }
 
+uint64_t CommandScheduler::LastPriorityTick(uint64_t vaddr, uint64_t size) {
+	// Whole 64 KiB blocks: some operations open the pages around their bytes again.
+	const auto      begin = Common::AlignDown(vaddr, uint64_t {0x10000});
+	const auto      end   = Common::AlignUp(vaddr + size, uint64_t {0x10000});
+	std::lock_guard lock(m_operation_mutex);
+	for (auto it = m_priority_operations.rbegin(); it != m_priority_operations.rend(); ++it) {
+		if (it->touch.Overlaps(begin, end)) {
+			return it->tick;
+		}
+	}
+	return m_priority_active_tick != 0 && m_priority_active_touch.Overlaps(begin, end)
+	           ? m_priority_active_tick
+	           : 0;
+}
+
 void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 	while (!stop.stop_requested()) {
 		PendingOperation operation;
@@ -303,8 +324,9 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 				return;
 			}
 			operation = std::move(m_priority_operations.front());
-			m_priority_operations.pop();
-			m_priority_active_tick = operation.tick;
+			m_priority_operations.pop_front();
+			m_priority_active_tick  = operation.tick;
+			m_priority_active_touch = std::move(operation.touch);
 		}
 		m_master.Wait(operation.tick);
 		if (!stop.stop_requested()) {

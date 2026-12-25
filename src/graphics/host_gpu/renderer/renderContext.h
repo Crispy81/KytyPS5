@@ -69,6 +69,9 @@ public:
 	[[nodiscard]] bool IsAnyMapped(uint64_t vaddr, uint64_t size) const noexcept;
 	void               MapMemory(uint64_t vaddr, uint64_t size);
 	void               UnmapMemory(uint64_t vaddr, uint64_t size);
+	// KYTY_UNMAP_LIGHT=1: an unmap waits for the work that touches the guest's own bytes in its
+	// range, not for everything the card has been given.
+	[[nodiscard]] static bool UnmapLight();
 	// After a guest protection change over the range: the page watches go back on.
 	void               RewatchMemory(uint64_t vaddr, uint64_t size);
 	void               PrepareBda();

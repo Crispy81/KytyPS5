@@ -125,6 +125,9 @@ public:
 		return entry == nullptr ? State::None : entry->state;
 	}
 	[[nodiscard]] size_t SkippedCount() const { return m_skipped_count; }
+	[[nodiscard]] bool   AnySkipped(uint64_t first, uint64_t last) const {
+		return first < last && !m_skipped.Empty() && m_skipped.Intersects(first, last - first);
+	}
 	[[nodiscard]] bool   HasChanges() const { return !m_changed.empty(); }
 	// Pages whose table entry may have to change since the last call, ascending, each once.
 	[[nodiscard]] std::vector<uint64_t> TakeChanged() {

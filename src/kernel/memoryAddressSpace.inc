@@ -756,6 +756,7 @@ public:
 		const auto host_mode = VirtualMemory::IsExecute(mode)
 		                           ? VirtualMemory::Mode::ExecuteReadWrite
 		                           : VirtualMemory::Mode::ReadWrite;
+		const Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::HostMapNs);
 		if (m_backing->MapFixed(vaddr, size, backing_offset, host_mode, failure_reason)) {
 			if (!replacing) {
 				AddMappedUnlocked(vaddr, size, MappingType::Backing);
@@ -769,6 +770,7 @@ public:
 	}
 
 	bool UnmapBacking(uint64_t vaddr, uint64_t size) {
+		const Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::HostMapNs);
 		if (!ContainsMappedUnlocked(vaddr, size, MappingType::Backing)) {
 			return false;
 		}

@@ -3,6 +3,7 @@
 
 #include "common/common.h"
 #include "common/uniqueFunction.h"
+#include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/dynamicState.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -17,6 +18,7 @@
 #include <map>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <queue>
 #include <thread>
@@ -63,6 +65,29 @@ private:
 	vk::PipelineCreationFeedback                        m_whole {};
 	std::array<vk::PipelineCreationFeedback, MaxStages> m_stages {};
 	vk::PipelineCreationFeedbackCreateInfo              m_info {};
+};
+
+// The guest memory a priority operation writes or whose mapping it needs. An unmap waits for the
+// operations that touch its range (KYTY_UNMAP_LIGHT).
+struct GuestTouch {
+	bool                    everything = true; // Not known: every unmap waits.
+	std::vector<GuestRange> ranges;
+
+	[[nodiscard]] static GuestTouch None() { return {false, {}}; }
+	[[nodiscard]] static GuestTouch Only(std::vector<GuestRange> ranges) {
+		return {false, std::move(ranges)};
+	}
+	[[nodiscard]] bool Overlaps(uint64_t begin, uint64_t end) const {
+		if (everything) {
+			return true;
+		}
+		for (const auto& range: ranges) {
+			if (range.address < end && begin < range.End()) {
+				return true;
+			}
+		}
+		return false;
+	}
 };
 
 // GPU thread: the submission being processed came from a guest compute queue (KYTY_GPU_PROFILE).
@@ -121,8 +146,11 @@ public:
 	void                      WaitPriorityOperations(uint64_t tick);
 	// Guest-memory completions use the priority queue; normal callbacks maintain GPU resources.
 	void                      DeferOperation(Common::UniqueFunction<void>&& operation);
-	void                      DeferPriorityOperation(Common::UniqueFunction<void>&& operation);
+	void                      DeferPriorityOperation(Common::UniqueFunction<void>&& operation,
+	                                                 GuestTouch                     touch = {});
 	[[nodiscard]] bool        HasPendingPriorityOperations();
+	// The tick of the last priority operation not done yet that touches the range, 0 without one.
+	[[nodiscard]] uint64_t    LastPriorityTick(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] static bool InDeferredOperation() noexcept;
 
 	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
@@ -164,6 +192,7 @@ private:
 	struct PendingOperation {
 		Common::UniqueFunction<void> callback;
 		uint64_t                     tick = 0;
+		GuestTouch                   touch; // Of a priority operation.
 	};
 
 	struct GpuTracePipeline {
@@ -191,7 +220,7 @@ private:
 
 	void BeginNext();
 	void PriorityOperationsThread(std::stop_token stop);
-	void QueueOperation(Common::UniqueFunction<void>&& operation, bool priority);
+	void QueueOperation(Common::UniqueFunction<void>&& operation, bool priority, GuestTouch touch);
 	void RunOperation(Common::UniqueFunction<void>&& operation);
 
 	uint64_t                     m_guest_work = 1;
@@ -203,7 +232,7 @@ private:
 	CommandBuffer                m_command;
 	DynamicState                 m_dynamic_state;
 	std::queue<PendingOperation> m_pending_operations;
-	std::queue<PendingOperation> m_priority_operations;
+	std::deque<PendingOperation> m_priority_operations;
 	std::mutex                   m_operation_mutex;
 	std::condition_variable      m_operation_available;
 	std::vector<GpuTraceEntry>    m_gpu_trace = std::vector<GpuTraceEntry>(GpuTraceCapacity);
@@ -259,6 +288,7 @@ private:
 	std::chrono::steady_clock::time_point m_gpu_time_start = std::chrono::steady_clock::now();
 	std::jthread                 m_priority_thread;
 	uint64_t                     m_priority_active_tick = 0; // 0 while none runs
+	GuestTouch                   m_priority_active_touch;
 	OperationState               m_operation_state      = OperationState::Open;
 };
 

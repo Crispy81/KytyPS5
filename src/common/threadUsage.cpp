@@ -8,9 +8,14 @@
 
 #include <tlhelp32.h>
 
+#include <intrin.h>
+
 #include <algorithm>
+#include <chrono>
 #include <cinttypes>
+#include <cstdio>
 #include <string>
+#include <utility>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -45,7 +50,94 @@ std::string Describe(HANDLE thread) {
 	return name;
 }
 
+// The threads OnFlip looks at.
+struct Tracked {
+	DWORD       tid    = 0;
+	HANDLE      thread = nullptr;
+	std::string name;
+	ULONG64     cycles = 0;
+};
+constexpr size_t     MaxTracked = 48;
+std::mutex           g_tracked_mutex;
+std::vector<Tracked> g_tracked;
+
+void Track(DWORD tid, const std::string& name) {
+	std::scoped_lock lock(g_tracked_mutex);
+	const auto       found = std::ranges::find(g_tracked, tid, &Tracked::tid);
+	if (found != g_tracked.end()) {
+		found->name = name;
+		return;
+	}
+	if (g_tracked.size() >= MaxTracked) {
+		return;
+	}
+	Tracked entry {tid, OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid), name, 0};
+	if (entry.thread == nullptr) {
+		return;
+	}
+	if (QueryThreadCycleTime(entry.thread, &entry.cycles) == 0) {
+		CloseHandle(entry.thread);
+		return;
+	}
+	g_tracked.push_back(std::move(entry));
+}
+
+// Before Track, as an ended thread's number can come back.
+void ForgetEnded() {
+	std::scoped_lock lock(g_tracked_mutex);
+	std::erase_if(g_tracked, [](const Tracked& entry) {
+		DWORD code = 0;
+		if (GetExitCodeThread(entry.thread, &code) != 0 && code == STILL_ACTIVE) {
+			return false;
+		}
+		CloseHandle(entry.thread);
+		return true;
+	});
+}
+
 } // namespace
+
+std::string OnFlip(bool describe) {
+	using Clock = std::chrono::steady_clock;
+	// Thread cycle times count at the rate of the time stamp counter.
+	static const auto     first_time  = Clock::now();
+	static const uint64_t first_stamp = __rdtsc();
+	struct Row {
+		const Tracked* thread;
+		ULONG64        cycles;
+	};
+	std::vector<Row> rows;
+	std::scoped_lock lock(g_tracked_mutex);
+	for (auto& entry: g_tracked) {
+		ULONG64 cycles = 0;
+		if (QueryThreadCycleTime(entry.thread, &cycles) == 0) {
+			continue;
+		}
+		const auto used = cycles - std::exchange(entry.cycles, cycles);
+		if (describe) {
+			rows.push_back({&entry, used});
+		}
+	}
+	const auto passed = std::chrono::duration<double, std::milli>(Clock::now() - first_time).count();
+	if (!describe || passed < 100.0) {
+		return {};
+	}
+	const auto per_ms = static_cast<double>(__rdtsc() - first_stamp) / passed;
+	std::ranges::sort(rows, [](const Row& a, const Row& b) { return a.cycles > b.cycles; });
+	std::string line = "; threads:";
+	char        text[96];
+	for (size_t i = 0; i < std::min<size_t>(rows.size(), 8); i++) {
+		const auto ms = static_cast<double>(rows[i].cycles) / per_ms;
+		if (ms < 1.0) {
+			break;
+		}
+		std::snprintf(text, sizeof(text), " %s/%lu=%.1f",
+		              rows[i].thread->name.empty() ? "unnamed" : rows[i].thread->name.c_str(),
+		              static_cast<unsigned long>(rows[i].thread->tid), ms);
+		line += text;
+	}
+	return line;
+}
 
 void NameCurrentThread(const char* name) {
 	std::scoped_lock lock(g_names_mutex);
@@ -116,6 +208,10 @@ void Log(double seconds) {
 	previous_kernel = std::move(current_kernel);
 	std::sort(rows.begin(), rows.end(),
 	          [](const Row& a, const Row& b) { return a.ms_per_s > b.ms_per_s; });
+	ForgetEnded();
+	for (const auto& row: rows) {
+		Track(row.tid, row.name);
+	}
 	LOGF("ThreadUsage: %.0f ms/s CPU over all threads (1000 = one full core), %.0f of it in the kernel\n",
 	     total, total_kernel);
 	for (size_t i = 0; i < std::min<size_t>(rows.size(), 16); i++) {
@@ -129,6 +225,9 @@ void Log(double seconds) {
 
 void Log(double /*seconds*/) {}
 void NameCurrentThread(const char* /*name*/) {}
+std::string OnFlip(bool /*describe*/) {
+	return {};
+}
 
 #endif
 

@@ -3,6 +3,7 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/flightRecorder.h"
+#include "common/freezeTrace.h"
 #include "common/hostException.h"
 #include "common/hostProfile.h"
 #include "loader/x64InstructionEmulator.h"
@@ -703,6 +704,65 @@ void RenderContext::RewatchMemory(uint64_t vaddr, uint64_t size) {
 	}
 }
 
+bool RenderContext::UnmapLight() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_UNMAP_LIGHT");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+
+namespace {
+// Why an unmap may have to wait, as bits.
+constexpr uint32_t UnmapBuffer    = 1;  // A buffer holds part of the range.
+constexpr uint32_t UnmapTexture   = 2;  // An image does.
+constexpr uint32_t UnmapOperation = 4;  // Some completion is outstanding, of whatever range.
+constexpr uint32_t UnmapInPlace   = 8;  // The card may read the range's guest bytes themselves.
+constexpr uint32_t UnmapWriteBack = 16; // An image is written back first.
+constexpr uint32_t UnmapWhole     = 32; // Waited for all work given to the card.
+
+// The thread that runs the unmaps, since the last report.
+struct UnmapStats {
+	uint64_t unmaps = 0, bytes = 0;
+	uint64_t buffers = 0, textures = 0, operations = 0, in_place = 0; // Those with a reason.
+	uint64_t whole = 0, whole_ns = 0;     // Waits for all work.
+	uint64_t ranged = 0, ranged_ns = 0;   // Waits for the last operation in the range.
+	uint64_t none = 0;                    // Reasons that needed no wait.
+	uint64_t write_backs = 0;
+	uint64_t reads = 0, reads_ns = 0;     // Buffer bytes read back, 0.1 ms or more.
+	uint64_t longest_ns = 0;
+	uint32_t logged     = 0;
+	std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+
+	void Report() {
+		const auto now     = std::chrono::steady_clock::now();
+		const auto seconds = std::chrono::duration<double>(now - start).count();
+		if (seconds < 5.0) {
+			return;
+		}
+		const auto rate = [seconds](uint64_t value) { return static_cast<double>(value) / seconds; };
+		LOGF("UnmapWait: %s, %.1f unmaps/s %.1f MiB/s | with a buffer %.1f/s, a texture %.1f/s, "
+		     "completions outstanding %.1f/s, read in place %.1f/s | waited for the whole card %.1f/s "
+		     "%.1f ms/s, for the range %.1f/s %.1f ms/s, not at all %.1f/s | image write-backs %.1f/s, "
+		     "buffer reads %.1f/s %.1f ms/s | longest %.1f ms\n",
+		     RenderContext::UnmapLight() ? "light" : "full", rate(unmaps), rate(bytes) / 1048576.0,
+		     rate(buffers), rate(textures), rate(operations), rate(in_place), rate(whole),
+		     rate(whole_ns) / 1e6, rate(ranged), rate(ranged_ns) / 1e6, rate(none), rate(write_backs),
+		     rate(reads), rate(reads_ns) / 1e6, static_cast<double>(longest_ns) / 1e6);
+		const auto lines = logged;
+		*this            = {};
+		logged           = lines;
+	}
+};
+UnmapStats g_unmap_stats;
+
+uint64_t NanosecondsSince(std::chrono::steady_clock::time_point start) {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                 std::chrono::steady_clock::now() - start)
+	                                 .count());
+}
+} // namespace
+
 void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 	if (CommandScheduler::InDeferredOperation()) {
 		EXIT("unsupported memory unmap from an asynchronous GPU completion, "
@@ -716,23 +776,77 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 	const auto unmap = [this, vaddr, size] {
 		// Check cache ownership on the GPU thread. Guest-memory callbacks can still
 		// access a range with no cached data, so they must finish before it is unmapped.
-		if (m_command_scheduler.Active() &&
-		    (m_buffer_cache.IsRegionRegistered(vaddr, size) ||
-		     m_texture_cache.IsRegionRegistered(vaddr, size) ||
-		     m_command_scheduler.HasPendingPriorityOperations())) {
-			const auto tick = m_command_scheduler.CurrentTick();
-			m_command_scheduler.Finish();
-			m_command_scheduler.WaitPriorityOperations(tick);
+		auto&      stats    = g_unmap_stats;
+		const bool active   = m_command_scheduler.Active();
+		const bool in_place = m_buffer_cache.ReadInPlace(vaddr, size);
+		const bool whole    = !UnmapLight() || in_place;
+		uint32_t   reasons  = in_place ? UnmapInPlace : 0u;
+		if (active) {
+			reasons |= m_buffer_cache.IsRegionRegistered(vaddr, size) ? UnmapBuffer : 0u;
+			reasons |= m_texture_cache.IsRegionRegistered(vaddr, size) ? UnmapTexture : 0u;
+			reasons |= m_command_scheduler.HasPendingPriorityOperations() ? UnmapOperation : 0u;
 		}
+		stats.unmaps++;
+		stats.bytes += size;
+		stats.buffers += (reasons & UnmapBuffer) != 0 ? 1u : 0u;
+		stats.textures += (reasons & UnmapTexture) != 0 ? 1u : 0u;
+		stats.operations += (reasons & UnmapOperation) != 0 ? 1u : 0u;
+		stats.in_place += in_place ? 1u : 0u;
+		const auto note = [&](const char* what, uint64_t ns, uint32_t why) {
+			stats.longest_ns = std::max(stats.longest_ns, ns);
+			if (ns >= 2'000'000u) {
+				::Common::FreezeTrace::NoteEvent(what, ns, size, why);
+			}
+			if (ns >= 1'000'000u && stats.logged < 200) {
+				stats.logged++;
+				LOGF("UnmapWait: %s addr=0x%016" PRIx64 " size=0x%" PRIx64 " %.1f ms, reasons 0x%x\n",
+				     what, vaddr, size, static_cast<double>(ns) / 1e6, why);
+			}
+		};
+		// The buffers and images over the range live on until the card is done with them. Without
+		// work that reads or writes the guest's own bytes there, nothing else needs the mapping.
+		const auto wait = [&](const char* what, uint32_t why) {
+			const auto start = std::chrono::steady_clock::now();
+			if (whole) {
+				const auto tick = m_command_scheduler.CurrentTick();
+				m_command_scheduler.Finish();
+				m_command_scheduler.WaitPriorityOperations(tick);
+				const auto ns = NanosecondsSince(start);
+				stats.whole++;
+				stats.whole_ns += ns;
+				note(what, ns, why | UnmapWhole);
+				return;
+			}
+			const auto tick = m_command_scheduler.LastPriorityTick(vaddr, size);
+			if (tick == 0) {
+				stats.none++;
+				return;
+			}
+			m_command_scheduler.Wait(tick);
+			m_command_scheduler.WaitPriorityOperations(tick);
+			const auto ns = NanosecondsSince(start);
+			stats.ranged++;
+			stats.ranged_ns += ns;
+			note(what, ns, why);
+		};
+		if ((reasons & (UnmapBuffer | UnmapTexture | UnmapOperation)) != 0) {
+			wait("unmap-wait", reasons);
+		}
+		const auto read_start = std::chrono::steady_clock::now();
 		m_buffer_cache.InvalidateMemory(vaddr, size);
+		if (const auto ns = NanosecondsSince(read_start); ns >= 100'000u) {
+			stats.reads++;
+			stats.reads_ns += ns;
+			note("unmap-buffer-read", ns, reasons);
+		}
 		m_buffer_cache.UnmapZeroCopy(vaddr, size);
 		m_buffer_cache.ClearBdaFallback(vaddr, size);
 		if (m_texture_cache.UnmapMemory(vaddr, size)) {
-			const auto tick = m_command_scheduler.CurrentTick();
-			m_command_scheduler.Finish();
-			m_command_scheduler.WaitPriorityOperations(tick);
+			stats.write_backs++;
+			wait("unmap-write-back", reasons | UnmapWriteBack);
 		}
 		m_image_heap.UnmapMemory(vaddr, size);
+		stats.Report();
 		std::lock_guard lock(m_mapped_ranges_mutex);
 		m_mapped_ranges.Subtract(vaddr, size);
 	};

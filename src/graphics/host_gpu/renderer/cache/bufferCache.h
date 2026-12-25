@@ -188,6 +188,8 @@ public:
 	void QueueBdaFallback(uint64_t vaddr, uint64_t size);
 	// GPU thread: an unmapped range's pages without a buffer read zero again.
 	void ClearBdaFallback(uint64_t vaddr, uint64_t size);
+	// GPU thread: work on the card can be reading the range's guest bytes themselves, not a copy.
+	[[nodiscard]] bool ReadInPlace(uint64_t vaddr, uint64_t size) const;
 	[[nodiscard]] static int BdaPinMode();
 	// KYTY_BDA_READS. GPU thread. A shader reported reading the page through a raw address; false
 	// when no buffer owns it.

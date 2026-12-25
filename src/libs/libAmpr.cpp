@@ -2,6 +2,7 @@
 #include "common/assert.h"
 #include "common/file.h"
 #include "common/flightRecorder.h"
+#include "common/debugCounters.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "kernel/eventQueue.h"
@@ -1190,6 +1191,16 @@ private:
 					     static_cast<uint64_t>(read->size), static_cast<uint64_t>(read->destination));
 				}
 			}
+		}
+		{
+			using Common::DebugCounters::Counter;
+			Common::DebugCounters::Add(Counter::StreamReads);
+			Common::DebugCounters::Add(Counter::StreamReadBytes, bytes);
+			Common::DebugCounters::Add(
+			    Counter::StreamReadNs,
+			    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+			                              now - submission.started)
+			                              .count()));
 		}
 		auto&      stats = m_stats[priority];
 		const auto total = Millis(now - submission.submitted).count();

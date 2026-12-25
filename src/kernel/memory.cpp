@@ -5,6 +5,7 @@
 #include "common/emulatorConfig.h"
 #include "common/flightRecorder.h"
 #include "common/hostException.h"
+#include "common/debugCounters.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -108,6 +109,7 @@ static void MapGpuRange(uint64_t vaddr, uint64_t size) {
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) {
 		return;
 	}
+	const Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GuestMapNs);
 	GetGpuResources().MapMemory(vaddr, size);
 }
 
@@ -118,6 +120,8 @@ static void UnmapGpuRange(uint64_t vaddr, uint64_t size) {
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) {
 		return;
 	}
+	const Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GuestUnmaps,
+	                                               Common::DebugCounters::Counter::GuestUnmapNs);
 	GetGpuResources().UnmapMemory(vaddr, size);
 }
 

@@ -764,6 +764,7 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			                                        info->access_violation_vaddr,
 			                                        GuestCallers(*info), info->native_context);
 		}
+		const Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GuestFaultNs);
 		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr,
 		                                            info->native_context)) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);

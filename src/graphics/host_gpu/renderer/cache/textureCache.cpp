@@ -4014,6 +4014,7 @@ bool TextureCache::DownloadImageMemory(ImageId id, std::shared_ptr<Eviction> evi
 		}
 		m_page_manager.UpdatePageWatchers<true, true>(range.address, range.size);
 	}
+	auto touch = eviction ? GuestTouch::None() : GuestTouch::Only({range});
 	m_scheduler.DeferPriorityOperation([this, download = std::move(download), range, trapped,
 	                                    before   = std::move(before),
 	                                    eviction = std::move(eviction)] {
@@ -4047,7 +4048,7 @@ bool TextureCache::DownloadImageMemory(ImageId id, std::shared_ptr<Eviction> evi
 			std::scoped_lock write_back_lock {m_write_back_mutex};
 			m_write_backs.erase(m_write_backs.begin());
 		}
-	});
+	}, std::move(touch));
 	return true;
 }
 

@@ -527,6 +527,13 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	    bar_staging.empty() ? std::vector<vk::BufferCopy> {} : copies;
 	const uint8_t* publish_mapped = download.mapped;
 	const uint64_t publish_offset = download.offset;
+	std::vector<GuestRange> touched;
+	if constexpr (async) {
+		touched.reserve(copies.size());
+		for (const auto& copy: copies) {
+			touched.push_back({buffer_address + copy.srcOffset, copy.size});
+		}
+	}
 	auto publish = [total_size, buffer_address, unpublished, copies = std::move(copies),
 	                download = std::move(download)] {
 		download.buffer->Invalidate(download.offset, total_size);
@@ -538,7 +545,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	};
 	if constexpr (async) {
 		published.entry = nullptr;
-		m_scheduler.DeferPriorityOperation(std::move(publish));
+		m_scheduler.DeferPriorityOperation(std::move(publish), GuestTouch::Only(std::move(touched)));
 	} else {
 		const auto tick = m_scheduler.CurrentTick();
 		m_scheduler.Wait(tick);
@@ -1790,7 +1797,8 @@ void BufferCache::CheckSpeculatedWords() {
 				    std::scoped_lock lock {m_spec_changed_mutex};
 				    m_spec_changed.insert(m_spec_changed.end(), changed.begin(), changed.end());
 			    }
-		    });
+		    },
+		    GuestTouch::None()); // Reads that find nothing where a page is gone.
 		addresses = {};
 	};
 	BufferId              current {};
@@ -2254,6 +2262,12 @@ BufferCache::CopyList BufferCache::StartCopies(const std::vector<CopyWindow>& wi
 	if (WalkerMemoLevel() < 2) {
 		m_dirty_generation.fetch_add(1, std::memory_order_acq_rel);
 	}
+	std::vector<GuestRange> touched;
+	for (const auto& group: groups) {
+		for (const auto& copy: group.copies) {
+			touched.push_back({group.address + copy.srcOffset, copy.size});
+		}
+	}
 	m_scheduler.DeferPriorityOperation(
 	    [groups = std::move(groups), download = std::move(download), total, unpublished] {
 		    download.buffer->Invalidate(download.offset, total);
@@ -2266,7 +2280,8 @@ BufferCache::CopyList BufferCache::StartCopies(const std::vector<CopyWindow>& wi
 			    group.entry->promise.set_value();
 		    }
 		    unpublished->done.store(true, std::memory_order_release);
-	    });
+	    },
+	    GuestTouch::Only(std::move(touched)));
 	return entries;
 }
 
@@ -4458,6 +4473,13 @@ void BufferCache::QueueBdaFallback(uint64_t vaddr, uint64_t size) {
 	const auto end   = Common::AlignUp(vaddr + size, CACHING_PAGESIZE);
 	std::lock_guard lock(m_bda_fallback_mutex);
 	m_bda_fallback.Add(begin, end - begin);
+}
+
+bool BufferCache::ReadInPlace(uint64_t vaddr, uint64_t size) const {
+	return ZeroCopyEnabled() || BdaFallbackRequested() ||
+	       (BdaReadsLevel() == 1 && size != 0 &&
+	        m_bda_reads.AnySkipped(vaddr >> CACHING_PAGEBITS,
+	                               ((vaddr + size - 1) >> CACHING_PAGEBITS) + 1));
 }
 
 void BufferCache::ClearBdaFallback(uint64_t vaddr, uint64_t size) {

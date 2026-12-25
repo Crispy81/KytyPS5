@@ -5,6 +5,7 @@
 #include "common/hostProfile.h"
 #include "common/logging/log.h"
 #include "common/textureLoads.h"
+#include "common/threadUsage.h"
 
 #include <algorithm>
 #include <array>
@@ -51,6 +52,16 @@ constexpr std::array Items {
     Item {Counter::TextureEvictions, "texture-evictions", Unit::Count},
     Item {Counter::BufferEvictions, "buffer-evictions", Unit::Count},
     Item {Counter::GuestFileReadBytes, "file-read", Unit::KiB},
+    Item {Counter::StreamReads, "stream-reads", Unit::Count},
+    Item {Counter::StreamReadBytes, "stream-read", Unit::KiB},
+    Item {Counter::StreamReadNs, "stream-read-time", Unit::Ms},
+    Item {Counter::GuestSyncs, "game-syncs", Unit::Count},
+    Item {Counter::GuestSyncNs, "game-sync-time", Unit::Ms},
+    Item {Counter::GuestUnmaps, "unmaps", Unit::Count},
+    Item {Counter::GuestUnmapNs, "unmap-time", Unit::Ms},
+    Item {Counter::GuestMapNs, "map-time", Unit::Ms},
+    Item {Counter::HostMapNs, "host-map-time", Unit::Ms},
+    Item {Counter::GuestFaultNs, "fault-time", Unit::Ms},
 };
 
 struct Totals {
@@ -93,7 +104,7 @@ struct Notes {
 		uint64_t    ns         = 0;
 		uint32_t    count      = 0;
 	};
-	std::array<Event, 16> events {};
+	std::array<Event, 32> events {};
 	std::array<Wait, 24>  waits {};
 	uint32_t              event_count = 0; // Those past the end are only counted.
 	uint32_t              wait_count  = 0;
@@ -133,7 +144,7 @@ std::string Describe(Notes& notes) {
 }
 
 void LogLate(uint64_t frame_ns, const Totals& now, const Totals& previous, const Usual& usual,
-             Notes& notes) {
+             Notes& notes, const std::string& threads) {
 	std::string line;
 	char        text[128];
 	for (size_t i = 0; i < Items.size(); i++) {
@@ -159,7 +170,7 @@ void LogLate(uint64_t frame_ns, const Totals& now, const Totals& previous, const
 		              now.scope_count[i] - previous.scope_count[i]);
 		line += text;
 	}
-	line += Describe(notes);
+	line += Describe(notes) + threads;
 	LOGF("LateFrame: %.1f ms (%.1f):%s\n", static_cast<double>(frame_ns) / 1e6,
 	     usual.frame_ns / 1e6, line.c_str());
 }
@@ -223,6 +234,9 @@ void OnFlip(uint64_t frame_ns) {
 		notes = std::exchange(g_notes, {});
 	}
 	const bool        long_frame = frame_ns >= LongFrameNs && logged < 200;
+	const bool        late       = frame_ns >= LateFrameNs && usual.frame_ns != 0.0 &&
+	                  static_cast<double>(frame_ns) >= usual.frame_ns * 1.4;
+	const auto threads = ThreadUsage::OnFlip(long_frame || late);
 	if (long_frame) {
 		logged++;
 		std::string line;
@@ -260,13 +274,11 @@ void OnFlip(uint64_t frame_ns) {
 			              now.scope_count[i] - previous.scope_count[i]);
 			line += text;
 		}
-		LOGF("Freeze:   scopes:%s%s\n", line.c_str(), Describe(notes).c_str());
+		LOGF("Freeze:   scopes:%s%s%s\n", line.c_str(), Describe(notes).c_str(), threads.c_str());
 	}
-	const bool late = frame_ns >= LateFrameNs && usual.frame_ns != 0.0 &&
-	                  static_cast<double>(frame_ns) >= usual.frame_ns * 1.4;
 	if (late && !long_frame && late_logged < 1500) {
 		late_logged++;
-		LogLate(frame_ns, now, previous, usual, notes);
+		LogLate(frame_ns, now, previous, usual, notes, threads);
 	}
 	// A late frame counts for little, so a slower scene still becomes the usual one.
 	const double share = late ? 0.02 : 0.1;

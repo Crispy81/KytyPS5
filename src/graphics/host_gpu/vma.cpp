@@ -65,8 +65,10 @@ bool GraphicContext::CreateAllocator() {
 		}
 	}
 
-	// The memory types only the GPU sees, on a card of its own.
-	uint32_t card_types = 0;
+	// On a card of its own: the memory types only the GPU sees, and those the CPU writes directly in
+	// the same memory (all of it, with a resizable BAR; a small window has a heap of its own).
+	uint32_t card_types   = 0;
+	uint32_t mapped_types = 0;
 	if (physical_device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
 		const auto& memory = physical_device_memory_properties;
 		for (uint32_t i = 0; i < memory.memoryTypeCount; i++) {
@@ -74,14 +76,24 @@ bool GraphicContext::CreateAllocator() {
 			if ((flags & vk::MemoryPropertyFlagBits::eDeviceLocal) &&
 			    !(flags & vk::MemoryPropertyFlagBits::eHostVisible)) {
 				card_types |= 1u << i;
+				for (uint32_t j = 0; j < memory.memoryTypeCount; j++) {
+					if (memory.memoryTypes[j].heapIndex == memory.memoryTypes[i].heapIndex &&
+					    (memory.memoryTypes[j].propertyFlags &
+					     vk::MemoryPropertyFlagBits::eHostVisible)) {
+						mapped_types |= 1u << j;
+					}
+				}
 			}
 		}
 	}
 	// 256 MiB is the allocator's own choice for heaps over 1 GiB.
-	functions.vkAllocateMemory = SpareMemory::Start(info.preferredLargeHeapBlockSize != 0
-	                                                    ? info.preferredLargeHeapBlockSize
-	                                                    : VkDeviceSize {256} << 20u,
-	                                                card_types);
+	const auto spares = SpareMemory::Start(info.preferredLargeHeapBlockSize != 0
+	                                           ? info.preferredLargeHeapBlockSize
+	                                           : VkDeviceSize {256} << 20u,
+	                                       card_types, mapped_types);
+	functions.vkAllocateMemory = spares.allocate;
+	functions.vkFreeMemory     = spares.free;
+	functions.vkMapMemory      = spares.map;
 
 	const auto result = static_cast<vk::Result>(vmaCreateAllocator(&info, &allocator));
 	if (result != vk::Result::eSuccess) {
