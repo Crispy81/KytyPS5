@@ -1,6 +1,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/file.h"
+#include "common/flightRecorder.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "kernel/eventQueue.h"
@@ -1418,6 +1419,10 @@ static int ReadHostFileToGuest(const std::filesystem::path& host_path, uint64_t 
 		}
 		std::memcpy(reinterpret_cast<void*>(destination + *bytes_read), buffer.data(), read);
 		*bytes_read += read;
+	}
+	if (Common::FlightRecorder::Enabled()) {
+		Common::FlightRecorder::NoteFile(destination, *bytes_read, file_offset,
+		                                 Common::PathToString(host_path));
 	}
 
 	file.Close();

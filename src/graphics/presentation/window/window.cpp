@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/flightRecorder.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
@@ -526,6 +527,7 @@ void WindowContext::ProcessEvent(double time_s) {
 				return;
 			case SDLK_F9:
 				if (pressed) {
+					::Common::FlightRecorder::NoteOne("key-f9", 0, 0);
 					// Four frames: two of each in an alternating (ping-pong) pair.
 					TextureCacheTraceFrames(4);
 				}

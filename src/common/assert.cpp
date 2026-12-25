@@ -1,5 +1,6 @@
 #include "common/assert.h"
 
+#include "common/flightRecorder.h"
 #include "common/subsystems.h"
 #include "kytyGitVersion.h"
 
@@ -35,6 +36,7 @@ std::atomic<void (*)(std::string_view)> g_exit_reporter {nullptr};
 	}
 	Log::WriteToConsoleAndLog(fmt::format("--- Build ---\n{}\n{}\n{} in {}:{}\n", KYTY_BUILD_LABEL,
 	                                      title, text, file, line));
+	FlightRecorder::Flush(true);
 	Subsystems::EmergencyShutdownActive();
 	std::fflush(nullptr);
 	std::_Exit(321);

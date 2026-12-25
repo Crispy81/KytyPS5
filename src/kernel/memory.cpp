@@ -3,6 +3,7 @@
 
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
+#include "common/flightRecorder.h"
 #include "common/hostException.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
@@ -845,6 +846,10 @@ static uint64_t FindGuestFreeRange(uint64_t search_addr, uint64_t size, uint64_t
 
 bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
 	NotePageHistory("write-back", vaddr, size, data);
+	if (Common::FlightRecorder::Enabled()) {
+		Common::FlightRecorder::Note("memory-write", vaddr, size, 0,
+		                             Common::FlightRecorder::HashBytes(data, size));
+	}
 	Common::WriteWatch::Note(vaddr, size);
 	const bool written = g_guest_address_space->TryWriteBacking(vaddr, data, size);
 	Common::WriteWatch::Note(vaddr, size);
@@ -856,6 +861,7 @@ bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 }
 
 bool TryCopyBacking(uint64_t dst, uint64_t src, uint64_t size) {
+	Common::FlightRecorder::Note("memory-copy", dst, size, src);
 	Common::WriteWatch::Note(dst, size);
 	const bool copied = g_guest_address_space->TryCopyBacking(dst, src, size);
 	Common::WriteWatch::Note(dst, size);
@@ -863,6 +869,7 @@ bool TryCopyBacking(uint64_t dst, uint64_t src, uint64_t size) {
 }
 
 bool TryFillBacking(uint64_t vaddr, uint32_t value, uint64_t size) {
+	Common::FlightRecorder::Note("memory-fill", vaddr, size, value);
 	Common::WriteWatch::Note(vaddr, size);
 	const bool filled = g_guest_address_space->TryFillBacking(vaddr, value, size);
 	Common::WriteWatch::Note(vaddr, size);
@@ -1665,6 +1672,11 @@ void InvalidateMemory(uint64_t vaddr, uint64_t size) {
 void InstallGpuResources(Graphics::RenderContext* resources) noexcept {
 	EXIT_IF(resources != nullptr && g_gpu_resources != nullptr);
 	g_gpu_resources = resources;
+	if (resources != nullptr) {
+		Common::FlightRecorder::Start({.read = &TryReadBacking, .physical = &PhysicalOffset});
+	} else {
+		Common::FlightRecorder::Stop();
+	}
 	if (HistoryRange().end != 0) {
 		Graphics::g_page_watch_note = [](const char* what, uint64_t vaddr, uint64_t size) noexcept {
 			NotePageHistory(what, vaddr, size);
@@ -1990,6 +2002,8 @@ void PhysicalMemory::ZeroReused(uint64_t start, uint64_t size) {
 			const auto last  = std::min(end, range->first + range->second);
 			if (first < last) {
 				NotePhysicalHistory("zero-direct", first, last - first);
+				// The address is a place in physical memory.
+				Common::FlightRecorder::NoteOne("physical-zero", first, last - first);
 				g_guest_address_space->ZeroBacking(first, last - first);
 			}
 		}
@@ -2186,6 +2200,7 @@ std::vector<FlexibleMemory::Mapping> FlexibleMemory::PrepareMap(uint64_t vaddr, 
 		                        : 0;
 		if (reused != 0) {
 			NotePhysicalHistory("zero-flexible", backing_offset, reused);
+			Common::FlightRecorder::NoteOne("physical-zero", backing_offset, reused);
 			g_guest_address_space->ZeroBacking(backing_offset, reused);
 		}
 		m_backing_high_water = std::max(m_backing_high_water, backing_offset + chunk);

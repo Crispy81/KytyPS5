@@ -8,6 +8,7 @@
 #include "common/drawBreakdown.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/flightRecorder.h"
 #include "common/freezeTrace.h"
 #include "common/liveSwitches.h"
 #include "common/logging/log.h"
@@ -949,6 +950,14 @@ static uint64_t LostDrawKey(const LostDraw& draw) {
 
 static void NoteDroppedDraw(const CommandBuffer& buffer, const DrawCallInfo& draw,
                             const char* reason, uint64_t vertex_hash, uint64_t pixel_hash) {
+	if (::Common::FlightRecorder::Enabled()) {
+		const auto lost_draw = DescribeDraw(buffer, draw);
+		::Common::FlightRecorder::Note(
+		    std::string_view {reason} == "program" ? "dropped-draw-program" : "dropped-draw-pipeline",
+		    lost_draw.target != 0 ? lost_draw.target : lost_draw.depth,
+		    std::max<uint64_t>(uint64_t {lost_draw.width} * lost_draw.height * 4u, 2u), lost_draw.vertex,
+		    pixel_hash, draw.index_count);
+	}
 	if (!DropLogEnabled()) return;
 	auto& lost = GetLostDraws();
 	auto  info = DescribeDraw(buffer, draw);

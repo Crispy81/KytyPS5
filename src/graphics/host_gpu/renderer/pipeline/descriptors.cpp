@@ -6,6 +6,7 @@
 #include "common/common.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/flightRecorder.h"
 #include "common/liveSwitches.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -131,6 +132,18 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	if (address == 0 || size == 0) {
 		// Null descriptors read zero and drop writes, with or without shader bounds checks.
 		return {nullptr, 0, vk::WholeSize};
+	}
+	if (::Common::FlightRecorder::Enabled()) {
+		// Draws read far more buffers than anybody needs recorded.
+		if (resource.written) {
+			::Common::FlightRecorder::Note(resource.read ? "shader-read-write" : "shader-write",
+			                               address, size);
+		} else if (size >= 0x4000 && ::Common::FlightRecorder::InDispatch()) {
+			::Common::FlightRecorder::Note("shader-read", address, size);
+		}
+		if (::Common::FlightRecorder::InDispatch()) {
+			context.GetBufferCache().FlightBind(address, size, resource.written);
+		}
 	}
 	const auto& graphics  = context.GetGraphics();
 	const auto  alignment = graphics.StorageMinAlignment();

@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 
 #include "common/liveSwitches.h"
+#include "common/flightRecorder.h"
 #include "common/faultProfile.h"
 #include "common/hostProfile.h"
 #include "common/alignment.h"
@@ -741,6 +742,12 @@ ImageId TextureCache::InsertImage(const ImageInfo& info, const char* path) {
 		Churn().NoteCreate(info, path, m_gc_tick);
 	}
 	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info);
+	Common::FlightRecorder::NoteOne("image-create", info.data.address, info.data.size,
+	                                Common::FlightRecorder::Letters(path),
+	                                (uint64_t {info.extent.width} << 48u) |
+	                                    (uint64_t {info.extent.height} << 32u) |
+	                                    static_cast<uint32_t>(info.pixel_format),
+	                                id.index);
 	RegisterImage(id);
 	if (auto& backing = m_slot_images[id].backing; std::exchange(backing.recycled, false)) {
 		// A pooled image starts from zeros, like the new allocation it replaces.
@@ -925,6 +932,15 @@ void TextureCache::EraseReplacedImage(ImageId id, uint64_t bytes) {
 }
 
 void TextureCache::FreeImage(ImageId id, const char* why) {
+	if (Common::FlightRecorder::Enabled()) {
+		const auto& gone = m_slot_images[id];
+		Common::FlightRecorder::NoteOne(
+		    "image-free", gone.info.data.address, gone.info.data.size,
+		    Common::FlightRecorder::Letters(why),
+		    (uint64_t {gone.info.extent.width} << 48u) | (uint64_t {gone.info.extent.height} << 32u) |
+		        static_cast<uint32_t>(gone.info.pixel_format),
+		    (gone.IsGpuModified() ? 0x80000000u : 0u) | id.index);
+	}
 	if (ImageChurn::Enabled()) {
 		Churn().NoteFree(m_slot_images[id].info, why, m_gc_tick);
 	}
@@ -1935,6 +1951,8 @@ void TextureCache::InitializeImage(ImageId id) {
 			image.Upload(kept->copies, kept->texels->Handle(), 0, kept->texels->Size());
 			image.RefreshComplete();
 			g_restore_stats.used++;
+			Common::FlightRecorder::Note("upload-kept-texels", image.info.data.address,
+			                             image.info.data.size, kept->source);
 			return;
 		}
 		g_restore_stats.late++;
@@ -1956,6 +1974,7 @@ void TextureCache::InitializeImage(ImageId id) {
 		if (source == nullptr) {
 			EXIT("TextureCache: failed to obtain image upload source\n");
 		}
+		m_buffer_cache.FlightImageLoad(image.info.data.address, image.info.data.size, *source);
 		UploadImage(image, *source, source_offset, kept);
 		if (kept != nullptr) {
 			kept->changes = image.changes.load(std::memory_order_relaxed);
@@ -2236,6 +2255,7 @@ bool TextureCache::UploadCpuDirtyLayers(ImageId id) {
 			copy.imageSubresource.baseArrayLayer = layer;
 		}
 		image.Upload(copies, texels.buffer, texels.offset, texels.size);
+		Common::FlightRecorder::Note("upload-layer", part.data.address, stride, layer);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, texels.size);
 	}
 	static std::atomic<uint32_t> logged {0};
@@ -3728,6 +3748,8 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 			     image.gpu_write_serial);
 		}
 	}
+	::Common::FlightRecorder::Note("image-into-buffer", image.info.data.address, copy_size,
+	                               image.gpu_write_serial);
 	m_texture_cache.DownloadImage(image, buffer, buf_offset, copy_size, levels);
 	NoteUnboundWrite(image.info.data.address, copy_size);
 	image.raw_sync_serial = image.gpu_write_serial;
@@ -3815,6 +3837,8 @@ void TextureCache::FinishEvictions() {
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
 			} else {
 				// The collector frees it without a write-back.
+				Common::FlightRecorder::NoteOne("evict-not-written-back", eviction.range.address,
+				                                eviction.range.size);
 				static uint32_t logged = 0;
 				if (logged++ < 64) {
 					LOGF("TextureCache: evicted image not written back, guest memory changed: "
@@ -3840,6 +3864,8 @@ bool TextureCache::DownloadImageMemory(ImageId id, std::shared_ptr<Eviction> evi
 		return false;
 	}
 	const auto range = image.info.data;
+	Common::FlightRecorder::Note("image-write-back", range.address, range.size,
+	                             image.gpu_write_serial, 0, eviction ? 1 : 0);
 	auto download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)
 	                    .MapDownload(range.size, std::max<uint64_t>(image.info.bytes_per_block, 4));
 	if (!LibKernel::Memory::TryReadBacking(range.address, download.mapped, range.size)) {

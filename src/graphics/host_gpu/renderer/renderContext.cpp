@@ -2,6 +2,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/flightRecorder.h"
 #include "common/hostException.h"
 #include "common/hostProfile.h"
 #include "loader/x64InstructionEmulator.h"
@@ -673,6 +674,8 @@ bool RenderContext::IsAnyMapped(uint64_t vaddr, uint64_t size) const noexcept {
 }
 
 void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
+	::Common::FlightRecorder::NoteOne("map-pages", vaddr, size,
+	                                  ::Common::FlightRecorder::Physical(vaddr));
 	WatchAddressLog("map", vaddr, size, 0);
 	LibKernel::Memory::NotePageHistory("map", vaddr, size);
 	{
@@ -706,6 +709,8 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
 	}
+	::Common::FlightRecorder::NoteOne("unmap-pages", vaddr, size,
+	                                  ::Common::FlightRecorder::Physical(vaddr));
 	WatchAddressLog("unmap", vaddr, size, 0);
 	LibKernel::Memory::NotePageHistory("unmap", vaddr, size);
 	const auto unmap = [this, vaddr, size] {

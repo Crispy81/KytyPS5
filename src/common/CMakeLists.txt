@@ -41,6 +41,7 @@ target_link_libraries(common
 		kyty_git_version
 		spdlog::spdlog
 		ZArchive::zarchive
+		libzstd_static
 		nlohmann_json::nlohmann_json
 )
 if(KYTY_PKG_ENABLED)

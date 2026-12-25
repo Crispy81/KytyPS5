@@ -6,6 +6,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/flightRecorder.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -226,6 +227,13 @@ static uint32_t ReadIntoGuest(Common::File& f, void* buf, uint32_t size, uint64_
 		done += read;
 	}
 	return done;
+}
+
+static void NoteFileRead(const void* buf, uint64_t bytes, uint64_t offset, const File& file) {
+	if (Common::FlightRecorder::Enabled()) {
+		Common::FlightRecorder::NoteFile(reinterpret_cast<uint64_t>(buf), bytes, offset,
+		                                 Common::PathToString(file.real_name));
+	}
 }
 
 static int PosixToKernel(int posix_errno) {
@@ -750,6 +758,7 @@ int64_t KYTY_SYSV_ABI KernelRead(int d, void* buf, size_t nbytes) {
 	const auto bytes_read =
 	    is_invalid ? 0u : ReadIntoGuest(file->f, buf, static_cast<uint32_t>(nbytes), remaining);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes_read);
+	NoteFileRead(buf, bytes_read, pos, *file);
 
 	file->mutex.Unlock();
 
@@ -878,6 +887,7 @@ int64_t KYTY_SYSV_ABI KernelPread(int d, void* buf, size_t nbytes, int64_t offse
 	const auto bytes_read =
 	    is_invalid ? 0u : ReadIntoGuest(file->f, buf, static_cast<uint32_t>(nbytes), remaining);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes_read);
+	NoteFileRead(buf, bytes_read, static_cast<uint64_t>(offset), *file);
 	file->f.Seek(pos);
 
 	file->mutex.Unlock();
@@ -979,6 +989,7 @@ int64_t KYTY_SYSV_ABI KernelPreadv(int d, const KernelIovec* iov, int iovcnt, in
 		Memory::InvalidateMemory(reinterpret_cast<uint64_t>(buffer.iov_base), count);
 		const auto bytes = ReadIntoGuest(file->f, buffer.iov_base, count, remaining);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes);
+		NoteFileRead(buffer.iov_base, bytes, static_cast<uint64_t>(offset + bytes_read), *file);
 		bytes_read += bytes;
 		remaining -= bytes;
 		if (bytes < count) {

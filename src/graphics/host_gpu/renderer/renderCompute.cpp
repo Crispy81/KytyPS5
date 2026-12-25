@@ -11,6 +11,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/flightRecorder.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
@@ -1130,7 +1131,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		KYTY_HOST_SCOPE("dispatch.program");
 		program_found = m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info);
 	}
-	if (!program_found) return;
+	if (!program_found) {
+		::Common::FlightRecorder::Note("dropped-dispatch", cs_regs.cs_regs.data_addr, 4);
+		return;
+	}
 	if (SkippingWork(input_info.stage.module->info.shader_hash)) return;
 	if (InspectingShader(input_info.stage.module->info.shader_hash)) {
 		LOGF("Inspect: dispatch shader=%016" PRIx64 " groups=%ux%ux%u indirect=0x%012" PRIx64 "\n",
@@ -1141,6 +1145,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	ProbeComputeData(m_context, cs_regs.cs_regs, cs_regs.cs_user_sgpr,
 	                 input_info.stage.module->info.shader_hash);
 	m_context.GetBufferCache().NoteWork(input_info.stage.module->info.shader_hash);
+	::Common::FlightRecorder::SetWork(input_info.stage.module->info.shader_hash, true);
 	if (TextureCacheTraceActive()) {
 		TraceCapture::SetWorkShaders(input_info.stage.module->info.shader_hash, 0);
 	}
@@ -1156,6 +1161,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	    (TryConsumeComputeMetaClear(input_info, buffer, cs_regs.cs_user_sgpr.value) ||
 	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
 	                           thread_group_z, mode))) {
+		::Common::FlightRecorder::Note("replaced-dispatch", cs_regs.cs_regs.data_addr, 4);
 		ResetBindings();
 		return;
 	}
@@ -1345,6 +1351,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	ResetBindings();
+	m_context.GetBufferCache().FlightDispatched();
 	NoteHtileTileClears(buffer, input_info.stage);
 	if (m_context.GetBufferCache().TakeEagerFlush()) {
 		m_context.GetCommandScheduler().Flush();
@@ -1369,6 +1376,8 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	if (indirect_skip && !m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
 	    LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args)) &&
 	    (args.x == 0 || args.y == 0 || args.z == 0)) {
+		::Common::FlightRecorder::Note("empty-dispatch", args_addr, sizeof(args),
+		                               buffer.GetShaders().GetCs().cs_regs.data_addr);
 		return;
 	}
 	const auto& cs_regs = buffer.GetShaders().GetCs();
@@ -1384,7 +1393,10 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		KYTY_HOST_SCOPE("dispatch.program");
 		program_found = m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info);
 	}
-	if (!program_found) return;
+	if (!program_found) {
+		::Common::FlightRecorder::Note("dropped-dispatch", cs_regs.cs_regs.data_addr, 4);
+		return;
+	}
 	if (SkippingWork(input_info.stage.module->info.shader_hash)) return;
 	if (InspectingShader(input_info.stage.module->info.shader_hash)) {
 		LOGF("Inspect: dispatch shader=%016" PRIx64 " groups=%ux%ux%u indirect=0x%012" PRIx64 "\n",
@@ -1395,6 +1407,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	ProbeComputeData(m_context, cs_regs.cs_regs, cs_regs.cs_user_sgpr,
 	                 input_info.stage.module->info.shader_hash);
 	m_context.GetBufferCache().NoteWork(input_info.stage.module->info.shader_hash);
+	::Common::FlightRecorder::SetWork(input_info.stage.module->info.shader_hash, true);
 	if (TextureCacheTraceActive()) {
 		TraceCapture::SetWorkShaders(input_info.stage.module->info.shader_hash, 0);
 	}
@@ -1502,6 +1515,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	ResetBindings();
+	m_context.GetBufferCache().FlightDispatched();
 	if (m_context.GetBufferCache().TakeEagerFlush()) {
 		m_context.GetCommandScheduler().Flush();
 	}

@@ -3,6 +3,7 @@
 
 #include "common/abi.h"
 #include "common/common.h"
+#include "common/flightRecorder.h"
 #include "common/lruCache.h"
 #include "common/slotVector.h"
 #include "graphics/host_gpu/memoryTracker.h"
@@ -147,9 +148,17 @@ public:
 	// take its bytes before their next use.
 	void PatchGpuPage(uint64_t vaddr, uint64_t size);
 	// KYTY_READ_ORIGIN=1: names the work whose write bindings are recorded next (a shader hash).
-	void NoteWork(uint64_t work) noexcept { m_origin_work = work; }
+	void NoteWork(uint64_t work) noexcept {
+		m_origin_work = work;
+		::Common::FlightRecorder::SetWork(work);
+	}
 	// The shader whose resources this thread reads from guest memory next, for the same log.
 	static void NoteReader(uint64_t shader) noexcept { t_reader = shader; }
+	// KYTY_FLIGHT, GPU thread: a buffer the next dispatch uses, that dispatch being recorded, and
+	// an image about to be loaded from `source`, which is checked against what was copied there.
+	void FlightBind(uint64_t vaddr, uint64_t size, bool written);
+	void FlightDispatched();
+	void FlightImageLoad(uint64_t vaddr, uint64_t size, const Buffer& source);
 	// Diagnostic: treat a range as CPU-written, so its next use uploads it again.
 	void ForceCpuResync(uint64_t vaddr, uint64_t size);
 	// GPU thread: the buffers over a range a shader faulted on through BDA stay out of garbage
@@ -348,6 +357,27 @@ private:
 	// Synchronous downloads publish before returning; asynchronous callers wait before reuse.
 	template <bool async>
 	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size);
+	// KYTY_FLIGHT. A copy, or a dispatch's output, whose target is checked when an image is loaded
+	// from it. The hash is 0 until the card has got there.
+	using FlightHash = std::shared_ptr<std::atomic<uint64_t>>;
+	struct FlightTarget {
+		uint64_t   size   = 0;
+		uint64_t   source = 0;
+		FlightHash hash;
+	};
+	struct FlightBinding {
+		uint64_t address = 0;
+		uint64_t size    = 0;
+		bool     written = false;
+	};
+	// The cached buffer that holds the whole range, or null.
+	Buffer* FlightBuffer(uint64_t vaddr, uint64_t size);
+	// Records the hash of the range's bytes on the card once the card gets there. `result` gets
+	// it, and with `expected` the record says whether it is the same.
+	void FlightCardHash(const char* what, Buffer& buffer, uint64_t vaddr, uint64_t size,
+	                    uint64_t other, FlightHash result, FlightHash expected);
+	void FlightRemember(uint64_t dst, uint64_t src, uint64_t size, FlightHash hash);
+	void FlightCopy(const char* what, uint64_t dst, uint64_t src, uint64_t size);
 	void TraceGpuBufferHash(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written);
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
 	// Uploads the CPU bytes precise accesses changed. GPU thread.
@@ -423,6 +453,9 @@ private:
 	void ReportCopies();
 	// All GPU thread only.
 	CopyList                                m_copies;
+	std::map<uint64_t, FlightTarget>        m_flight_targets; // By address.
+	std::unordered_map<uint64_t, uint32_t>  m_flight_writes;  // Card hashes taken, by address.
+	std::vector<FlightBinding>              m_flight_bindings;
 	std::unordered_map<uint64_t, Predicted> m_predicted; // By block address.
 	RangeSet                                m_hot_ranges;
 	RangeSet                                m_predict_due;

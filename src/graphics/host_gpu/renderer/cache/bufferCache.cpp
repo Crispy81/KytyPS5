@@ -7,6 +7,7 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/flightRecorder.h"
 #include "common/freezeTrace.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -843,6 +844,7 @@ void WatchAddressSet(uint64_t vaddr, uint64_t size) {
 }
 
 void WatchAddressLog(const char* what, uint64_t vaddr, uint64_t size, uint64_t extra) {
+	::Common::FlightRecorder::Note(what, vaddr, size, extra);
 	// KYTY_WATCH_MAX=<n>: log lines kept (default 4000).
 	static const uint32_t max_lines = [] {
 		const char* text = std::getenv("KYTY_WATCH_MAX");
@@ -2770,6 +2772,9 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 		}
 	}
 	auto& buffer = m_slot_buffers[id];
+	::Common::FlightRecorder::NoteOne(
+	    "buf-create", overlap.begin, overlap.end - overlap.begin,
+	    static_cast<uint64_t>(std::distance(overlap.first, overlap.last)), 0, id.index);
 	if (WatchAddressHit(overlap.begin, overlap.end - overlap.begin)) {
 		WatchAddressLog("buf-create", overlap.begin, overlap.end - overlap.begin,
 		                static_cast<uint64_t>(std::distance(overlap.first, overlap.last)) |
@@ -2930,6 +2935,169 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
 	                       vk::PipelineStageFlagBits::eAllCommands,
 	                       vk::DependencyFlagBits::eByRegion, 1, &after, 0, nullptr, 0, nullptr);
+}
+
+Buffer* BufferCache::FlightBuffer(uint64_t vaddr, uint64_t size) {
+	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+	if (owner == nullptr || !*owner) {
+		return nullptr;
+	}
+	auto& buffer = m_slot_buffers[*owner];
+	return buffer.Handle() && !buffer.IsZeroCopy() && buffer.IsInBounds(vaddr, size) ? &buffer
+	                                                                                 : nullptr;
+}
+
+void BufferCache::FlightCardHash(const char* what, Buffer& buffer, uint64_t vaddr, uint64_t size,
+                                 uint64_t other, FlightHash result, FlightHash expected) {
+	namespace Flight    = ::Common::FlightRecorder;
+	const auto bytes    = Flight::SampledBytes(size);
+	auto       download = m_download_buffer.MapDownload(bytes, 64);
+	std::array<vk::BufferCopy, Flight::PartCount> parts {};
+	uint32_t                                      count = 1;
+	const auto                                    begin = buffer.Offset(vaddr);
+	if (size <= Flight::SampleSize) {
+		parts[0] = vk::BufferCopy {begin, download.offset, size};
+	} else {
+		count = static_cast<uint32_t>(Flight::PartCount);
+		for (uint32_t i = 0; i < count; i++) {
+			parts[i] = vk::BufferCopy {begin + Flight::PartOffset(size, i),
+			                           download.offset + i * Flight::PartSize, Flight::PartSize};
+		}
+	}
+	auto& command = m_scheduler.Current();
+	command.EndRendering();
+	const auto              native = command.Handle();
+	const vk::MemoryBarrier before {.srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+	                                .dstAccessMask = vk::AccessFlagBits::eTransferRead};
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlags {}, 1, &before,
+	                       0, nullptr, 0, nullptr);
+	native.copyBuffer(buffer.Handle(), download.buffer->Handle(), count, parts.data());
+	// Later writes wait for the copy too.
+	const vk::MemoryBarrier after {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+	                               .dstAccessMask = vk::AccessFlagBits::eHostRead};
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                       vk::PipelineStageFlagBits::eAllCommands |
+	                           vk::PipelineStageFlagBits::eHost,
+	                       vk::DependencyFlags {}, 1, &after, 0, nullptr, 0, nullptr);
+	m_scheduler.DeferPriorityOperation([what, vaddr, size, other, bytes, work = m_origin_work,
+	                                    result = std::move(result), expected = std::move(expected),
+	                                    download = std::move(download)] {
+		download.buffer->Invalidate(download.offset, bytes);
+		const auto hash = Flight::HashSample(download.mapped, bytes);
+		if (result) {
+			result->store(hash, std::memory_order_release);
+		}
+		const auto wanted = expected ? expected->load(std::memory_order_acquire) : 0;
+		Flight::SetWork(work);
+		// Info: 1 the same, 2 different, 0 nothing to compare.
+		Flight::NoteOne(what, vaddr, size, other, hash, wanted == 0 ? 0u : wanted == hash ? 1u : 2u);
+		Flight::SetWork(0);
+	});
+}
+
+void BufferCache::FlightRemember(uint64_t dst, uint64_t src, uint64_t size, FlightHash hash) {
+	if (m_flight_targets.size() >= 32768) {
+		m_flight_targets.clear();
+	}
+	m_flight_targets.insert_or_assign(dst, FlightTarget {size, src, std::move(hash)});
+}
+
+void BufferCache::FlightCopy(const char* what, uint64_t dst, uint64_t src, uint64_t size) {
+	namespace Flight = ::Common::FlightRecorder;
+	if (!Flight::Enabled()) {
+		return;
+	}
+	const auto hash = Flight::HashMemory(src, size);
+	if (size < TRACKER_PAGE_SIZE) {
+		Flight::Note(what, dst, size, src, hash);
+		return;
+	}
+	Flight::NoteOne(what, dst, size, src, hash);
+	FlightRemember(dst, src, size, std::make_shared<std::atomic<uint64_t>>(hash));
+}
+
+void BufferCache::FlightBind(uint64_t vaddr, uint64_t size, bool written) {
+	if (size >= 0x4000 && m_flight_bindings.size() < 64) {
+		m_flight_bindings.push_back({vaddr, size, written});
+	}
+}
+
+void BufferCache::FlightDispatched() {
+	if (m_flight_bindings.empty()) {
+		return;
+	}
+	const auto bindings = std::exchange(m_flight_bindings, {});
+	if (m_flight_writes.size() >= 65536) {
+		m_flight_writes.clear();
+	}
+	uint32_t taken = 0;
+	for (const auto& target: bindings) {
+		// What is written over and over is no copy into place, and each hash costs the card a copy.
+		if (!target.written || taken == 4 || m_flight_writes[target.address] >= 16) {
+			continue;
+		}
+		auto* buffer = FlightBuffer(target.address, target.size);
+		if (buffer == nullptr) {
+			continue;
+		}
+		m_flight_writes[target.address]++;
+		taken++;
+		uint64_t source = 0;
+		for (const auto& read: bindings) {
+			if (!read.written && read.size == target.size) {
+				source = read.address;
+				if (auto* from = FlightBuffer(read.address, read.size); from != nullptr) {
+					FlightCardHash("shader-input-bytes", *from, read.address, read.size,
+					               target.address, nullptr, nullptr);
+				}
+				break;
+			}
+		}
+		auto hash = std::make_shared<std::atomic<uint64_t>>(0);
+		FlightCardHash("shader-output-bytes", *buffer, target.address, target.size, source, hash,
+		               nullptr);
+		FlightRemember(target.address, source, target.size, std::move(hash));
+	}
+}
+
+void BufferCache::FlightImageLoad(uint64_t vaddr, uint64_t size, const Buffer& source) {
+	namespace Flight = ::Common::FlightRecorder;
+	if (!Flight::Enabled()) {
+		return;
+	}
+	auto*      cached  = FlightBuffer(vaddr, size);
+	const bool on_card = cached == &source;
+	Flight::Note("image-load", vaddr, size, on_card ? 1 : 0, Flight::HashMemory(vaddr, size),
+	             IsRegionGpuModified(vaddr, size) ? 1u : 0u);
+	if (m_flight_writes.size() >= 65536) {
+		m_flight_writes.clear();
+	}
+	const bool hash_card = on_card && m_flight_writes[vaddr] < 16;
+	if (hash_card) {
+		m_flight_writes[vaddr]++;
+		FlightCardHash("image-load-bytes", *cached, vaddr, size, 0, nullptr, nullptr);
+	}
+	uint32_t checked = 0;
+	for (auto it = m_flight_targets.lower_bound(vaddr);
+	     it != m_flight_targets.end() && it->first < vaddr + size && checked < 32; ++it) {
+		const auto& [address, target] = *it;
+		if (address + target.size > vaddr + size) {
+			continue;
+		}
+		checked++;
+		if (on_card) {
+			if (hash_card) {
+				FlightCardHash("copy-check", *cached, address, target.size, target.source, nullptr,
+				               target.hash);
+			}
+			continue;
+		}
+		const auto wanted = target.hash->load(std::memory_order_acquire);
+		const auto now    = Flight::HashMemory(address, target.size);
+		Flight::Note("copy-check", address, target.size, target.source, now,
+		             wanted == 0 || now == 0 ? 0u : wanted == now ? 1u : 2u);
+	}
 }
 
 // KYTY_TRACE_GPU_HASH=<max bytes>: during a trace, every bound buffer up to that size whose
@@ -3371,6 +3539,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	if (src_memory && dst_memory && !IsRegionRegistered(dst_vaddr, size) &&
 	    m_texture_cache.CopyToImage(dst_vaddr, src_vaddr, size)) {
 		g_copy_buffer_stats.to_image++;
+		FlightCopy("copy-into-image", dst_vaddr, src_vaddr, size);
 		return;
 	}
 	if (src_memory && dst_memory && !IsRegionGpuModified(dst_vaddr, size) &&
@@ -3384,6 +3553,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 			const size_t bucket = size <= 65536u ? 1u : size <= 1048576u ? 2u : 3u;
 			stats.counts[bucket]++;
 			stats.bytes[bucket] += size;
+			FlightCopy("copy-changed-parts", dst_vaddr, src_vaddr, size);
 			NoteCommandWrite(dst_vaddr, size, nullptr);
 			return;
 		}
@@ -3400,6 +3570,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 					if (IsRegionRegistered(dst_vaddr, size)) {
 						InvalidateMemory(dst_vaddr, size);
 					}
+					FlightCopy("copy-restore", dst_vaddr, src_vaddr, size);
 					NoteCommandWrite(dst_vaddr, size, nullptr);
 					return;
 				}
@@ -3453,6 +3624,14 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 			            reinterpret_cast<const void*>(src_vaddr), size);
 			stats.copying = false;
 		}
+		if (::Common::FlightRecorder::Enabled()) {
+			FlightCopy(alias ? "copy-alias" : "copy-cpu", dst_vaddr, src_vaddr, size);
+			if (const auto after = ::Common::FlightRecorder::HashMemory(dst_vaddr, size);
+			    after != ::Common::FlightRecorder::HashMemory(src_vaddr, size)) {
+				::Common::FlightRecorder::NoteOne("copy-differs-at-once", dst_vaddr, size, src_vaddr,
+				                                  after);
+			}
+		}
 		const auto elapsed = [](auto from, auto to) {
 			return static_cast<uint64_t>(
 			    std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count());
@@ -3493,6 +3672,17 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	                                    : std::pair {&m_gds_buffer, dst_vaddr};
 	NoteWork(0);
 	dst->CopyFrom(command, *src, src_offset, dst_offset, size);
+	if (dst_memory && src_memory && ::Common::FlightRecorder::Enabled()) {
+		// The guest's view of the source, which the card may be ahead of.
+		::Common::FlightRecorder::NoteOne("copy-card", dst_vaddr, size, src_vaddr,
+		                                  ::Common::FlightRecorder::HashMemory(src_vaddr, size));
+		if (size >= TRACKER_PAGE_SIZE && m_flight_writes[dst_vaddr] < 16 && !dst->IsZeroCopy()) {
+			m_flight_writes[dst_vaddr]++;
+			auto hash = std::make_shared<std::atomic<uint64_t>>(0);
+			FlightCardHash("copy-card-bytes", *dst, dst_vaddr, size, src_vaddr, hash, nullptr);
+			FlightRemember(dst_vaddr, src_vaddr, size, std::move(hash));
+		}
+	}
 }
 
 bool BufferCache::CopyChangedParts(uint64_t dst, uint64_t src, uint64_t size) {
