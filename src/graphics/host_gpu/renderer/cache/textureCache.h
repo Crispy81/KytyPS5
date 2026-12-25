@@ -119,7 +119,9 @@ public:
 	// uploading them. Otherwise the caller copies, and the next upload keeps its texels.
 	[[nodiscard]] bool RestoreCopy(uint64_t address, uint64_t source, uint64_t size);
 	void               ReportRestores(double seconds);
-	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size);
+	// GPU commands write [address, address + size) in the buffer cache. exact: they write every
+	// byte of it, as copies and fills do; a shader's range only bounds what it may write.
+	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size, bool exact = false);
 	// Writes a copy into whole levels of one layer of a GPU-written image straight into it, and
 	// returns false for any other copy.
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);

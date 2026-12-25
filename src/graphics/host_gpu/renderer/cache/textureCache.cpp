@@ -1762,6 +1762,14 @@ struct RestoreStats {
 	uint64_t wrong = 0, since_sample = 0; // Since the start.
 };
 RestoreStats g_restore_stats;
+
+// GPU writes that start inside an image; see InvalidateMemoryFromGPU. Guarded by the cache's lock.
+struct PartialWriteStats {
+	uint64_t exact = 0, gpu_image = 0;         // By copies and fills.
+	uint64_t shader = 0, shader_gpu_image = 0; // By shader buffer writes.
+	uint64_t other = 0;                        // Depth, multisampled or compressed images.
+};
+PartialWriteStats g_partial_writes;
 } // namespace
 
 void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_offset,
@@ -2116,6 +2124,11 @@ void TextureCache::ReportRestores(double seconds) {
 	std::scoped_lock lock {m_lock};
 	const auto       s    = g_restore_stats;
 	const auto       rate = [seconds](uint64_t value) { return static_cast<double>(value) / seconds; };
+	const auto       p    = g_partial_writes;
+	LOGF("PartialGpuWrites: level %" PRIu64 " | since the start, images hit by copies %" PRIu64
+	     " (GPU-written, left alone %" PRIu64 "), by shader writes %" PRIu64 " (%" PRIu64
+	     "), depth and others %" PRIu64 "\n",
+	     PartialGpuWritesLevel(), p.exact, p.gpu_image, p.shader, p.shader_gpu_image, p.other);
 	LOGF("ImageRestore: restored %.1f/s %.1f MiB/s, used %.1f/s, too late %.1f/s | compared %.1f/s | "
 	     "copied: no texels %.1f/s, different %.1f/s, not one whole image %.1f/s, no room %.1f/s | "
 	     "kept %.1f/s, %zu images %.0f MiB | wrong %" PRIu64 " since the start\n",
@@ -3895,10 +3908,50 @@ uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
 	return tick;
 }
 
-void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
+// KYTY_PARTIAL_GPU_WRITES: a GPU write that starts inside an image, not at its first byte, also
+// makes the image upload again. A game that streams a texture in pieces copies most of them there.
+// 0: off, 1: copies and fills, 2: buffer writes by shaders too. Images the GPU wrote stay as they
+// are: their contents are newer than the bytes around the write.
+static uint64_t PartialGpuWritesLevel() {
+	static thread_local LiveSwitches::Cached<uint64_t> level(
+	    [] { return LiveSwitches::Number("KYTY_PARTIAL_GPU_WRITES", 0); });
+	return level.Value();
+}
+
+void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size, bool exact) {
+	const auto       level   = PartialGpuWritesLevel();
+	const bool       partial = level >= 2 || (level == 1 && exact);
 	std::scoped_lock lock {m_lock};
-	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+	ForEachImageInRegion(address, size, [&](ImageId id, Image& image) {
 		if (image.info.data.address != address) {
+			if (image.IsBufferModified()) {
+				return;
+			}
+			if (image.IsGpuModified()) {
+				(exact ? g_partial_writes.gpu_image : g_partial_writes.shader_gpu_image)++;
+				return;
+			}
+			if (image.depth_id || image.info.IsDepth() || image.info.samples > 1 ||
+			    image.info.metadata.compression != VideoOutCompression::Uncompressed) {
+				g_partial_writes.other++;
+				return;
+			}
+			(exact ? g_partial_writes.exact : g_partial_writes.shader)++;
+			static std::unordered_map<uint64_t, uint32_t> logged;
+			const uint64_t key = image.info.data.address * 2u + (exact ? 1u : 0u);
+			if ((logged.size() < 512u || logged.contains(key)) && ++logged[key] <= 2u) {
+				LOGF("PartialGpuWrite: frame=%" PRIu64 " id=%u %s addr=0x%016" PRIx64 " size=0x%" PRIx64
+				     " into image=0x%016" PRIx64 " size=0x%" PRIx64 " %s %ux%u mips=%u layers=%u "
+				     "cpu=%d refresh=%d\n",
+				     m_gc_tick, id.index, exact ? "copy" : "shader", address, size,
+				     image.info.data.address, image.info.data.size,
+				     vk::to_string(image.info.pixel_format).c_str(), image.info.extent.width,
+				     image.info.extent.height, image.info.resources.levels,
+				     image.info.resources.layers, image.IsCpuDirty() ? 1 : 0, partial ? 1 : 0);
+			}
+			if (partial) {
+				image.MarkBufferModified();
+			}
 			return;
 		}
 		image.ClearGpuModified();
