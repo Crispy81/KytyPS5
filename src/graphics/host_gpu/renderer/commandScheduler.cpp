@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/drawReuse.h"
 #include "graphics/host_gpu/renderer/pipelineParts.h"
+#include "graphics/host_gpu/renderer/slowTargets.h"
 
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/pipeline/srtAhead.h"
@@ -407,7 +408,7 @@ void CommandScheduler::GpuTimeEnd(uint64_t tick) {
 
 namespace {
 // KYTY_PERF_LOG=1: logs the emulator's frame counters every five seconds.
-void PerfLog(CommandRecorder* recorder) {
+void PerfLog(CommandRecorder* recorder, RenderContext& context) {
 	static const bool enabled = [] {
 		const char* text = std::getenv("KYTY_PERF_LOG");
 		const bool  on   = text != nullptr && *text != '\0' && *text != '0';
@@ -462,10 +463,18 @@ void PerfLog(CommandRecorder* recorder) {
 		const auto rate  = [seconds](uint64_t count) { return static_cast<double>(count) / seconds; };
 		LOGF("ObtainMemo: reused %.0f/s, in full: new %.0f/s, other window %.0f/s, submitted %.0f/s, "
 		     "buffers changed %.0f/s, written %.0f/s, image range %.0f/s, wrong %.0f/s, "
-		     "reused image range %.0f/s\n",
+		     "reused image range %.0f/s, reused later %.0f/s\n",
 		     rate(stats.reused), rate(stats.fresh), rate(stats.window), rate(stats.submit),
 		     rate(stats.buffers), rate(stats.written), rate(stats.images), rate(stats.wrong),
-		     rate(stats.reused_images));
+		     rate(stats.reused_images), rate(stats.reused_later));
+	}
+	{
+		const auto stats = std::exchange(context.GetResolveCache().color_stats, {});
+		const auto rate  = [seconds](uint64_t count) { return static_cast<double>(count) / seconds; };
+		LOGF("TargetMemo: last %.0f/s, earlier %.0f/s, only metadata %.0f/s, in full: new %.0f/s, "
+		     "other window %.0f/s, images changed %.0f/s\n",
+		     rate(stats.last), rate(stats.earlier), rate(stats.clears), rate(stats.fresh),
+		     rate(stats.window), rate(stats.range));
 	}
 	if (DrawReuse::BindReuseEnabled()) {
 		const auto stats = std::exchange(DrawReuse::g_binds, {});
@@ -480,6 +489,12 @@ void PerfLog(CommandRecorder* recorder) {
 		                                              double slow_ms, double slow) {
 			LOGF("HostProfile: %-28s %8.1f ms/s %9.0f/s, 20 us and over %8.1f ms/s %7.0f/s\n",
 			     name, ms, count, slow_ms, slow);
+		});
+		SlowTargets::Report(seconds);
+		::Common::HostProfile::ReportDraws([seconds](const char* kind, uint64_t draws, double us,
+		                                             const std::string& parts) {
+			LOGF("DrawShares: %s draws, timed %.0f/s, %.1f us each:%s\n", kind,
+			     static_cast<double>(draws) / seconds, us, parts.c_str());
 		});
 		::Common::SleepStats::Report(
 		    seconds,
@@ -510,7 +525,7 @@ void PerfLog(CommandRecorder* recorder) {
 } // namespace
 
 void CommandScheduler::GpuTimeCollect() {
-	PerfLog(m_command.Recorder());
+	PerfLog(m_command.Recorder(), m_context);
 	if (m_gpu_time_pool == nullptr) {
 		return;
 	}

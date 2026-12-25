@@ -3072,12 +3072,23 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	}
 	auto& last = m_obtained[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull) >> (64u - OBTAINED_BITS)];
 	bool       known = false;
+	bool       later = false;
 	const bool same  = last.buffer != nullptr && last.vaddr == vaddr && last.size == size;
 	using Images     = Obtained::Images;
 	const auto registrations = m_texture_cache.Registrations();
 	if (same && image_read && last.images == Images::Some && last.registrations == registrations) {
 		stats.images++;
 		return ObtainBufferFull(vaddr, size, is_written, is_texel_buffer, id);
+	}
+	if (level >= 5 && same && last.buffer != &m_stream_buffer && last.buffers == m_buffer_changes &&
+	    (last.window != m_draw_window || last.guest_epoch != m_guest_epoch ||
+	     last.tick != m_scheduler.CurrentTick()) &&
+	    // With no CPU bytes to upload, the full path finds the same buffer and leaves it alone.
+	    !m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
+		last.window      = m_draw_window;
+		last.guest_epoch = m_guest_epoch;
+		last.tick        = m_scheduler.CurrentTick();
+		later            = true;
 	}
 	if (!same) {
 		stats.fresh++;
@@ -3097,7 +3108,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		stats.buffers++;
 	} else {
 		known = true;
-		if (level == 1 || level == 3) {
+		stats.reused_later += later ? 1u : 0u;
+		if (level % 2 == 1) {
 			stats.reused++;
 			stats.reused_images += image_read ? 1u : 0u;
 			if (last.buffer != &m_stream_buffer) {

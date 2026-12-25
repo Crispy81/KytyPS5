@@ -4,8 +4,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -67,7 +69,8 @@ inline std::mutex                 g_mutex;
 }
 
 [[nodiscard]] constexpr bool IsLight(std::string_view name) {
-	constexpr std::array<std::string_view, 26> names {
+	constexpr std::array<std::string_view, 29> names {
+	    "targets.clear-gpu", "targets.clear-wait", "targets.clear-cpu",
 	    "targets.color-miss", "targets.depth-miss",
 	    "gpu.process",      "draw",          "draw.execute", "draw.programs", "draw.targets",
 	    "dispatch",         "dispatch.bind", "bda.sync",     "sched.submit",  "sched.wait",
@@ -122,6 +125,16 @@ inline thread_local bool g_muted = false;
 // Set during the draws whose parts are timed at level 2.
 inline thread_local bool g_sampling = false;
 
+// Where the time of the sampled draws goes, apart for the dear ones (SlowNs or more). GPU thread.
+struct DrawShares {
+	uint64_t                       draws = 0;
+	uint64_t                       ns    = 0;
+	std::array<uint64_t, MaxSlots> scope_ns {};
+	std::array<uint64_t, MaxSlots> scope_count {};
+};
+inline DrawShares g_cheap_draws;
+inline DrawShares g_dear_draws;
+
 // One draw: picks every SampleEvery-th.
 class SampledDraw {
 public:
@@ -129,11 +142,47 @@ public:
 		if (Level() == 2) {
 			static thread_local uint32_t draws = 0;
 			g_sampling                         = ++draws % SampleEvery == 0;
+			if (g_sampling) {
+				Add(g_before, false);
+				m_start = std::chrono::steady_clock::now();
+			}
 		}
 	}
-	~SampledDraw() { g_sampling = false; }
+	~SampledDraw() {
+		if (!g_sampling) {
+			return;
+		}
+		const auto ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                          std::chrono::steady_clock::now() - m_start)
+		                                          .count());
+		g_sampling  = false;
+		auto& shares = ns >= SlowNs ? g_dear_draws : g_cheap_draws;
+		shares.draws++;
+		shares.ns += ns;
+		Add(shares, true);
+	}
 	SampledDraw(const SampledDraw&)            = delete;
 	SampledDraw& operator=(const SampledDraw&) = delete;
+
+private:
+	// The scopes' sums, or what they gained since g_before.
+	static void Add(DrawShares& shares, bool gained) {
+		const auto count = Detail::g_slot_count.load(std::memory_order_acquire);
+		for (size_t i = 0; i < count; i++) {
+			const auto ns = Detail::g_slots[i].ns.load(std::memory_order_relaxed);
+			const auto n  = Detail::g_slots[i].count.load(std::memory_order_relaxed);
+			if (gained) {
+				shares.scope_ns[i] += ns - g_before.scope_ns[i];
+				shares.scope_count[i] += n - g_before.scope_count[i];
+			} else {
+				shares.scope_ns[i]    = ns;
+				shares.scope_count[i] = n;
+			}
+		}
+	}
+
+	static inline DrawShares              g_before;
+	std::chrono::steady_clock::time_point m_start {};
 };
 
 class Scope {
@@ -172,6 +221,34 @@ private:
 	Slot*                                 m_slot;
 	std::chrono::steady_clock::time_point m_start {};
 };
+
+// Calls log(kind, draws, us per draw, " scope=us/count ...") for the sampled draws since the last
+// call. On the thread that draws.
+template <typename Log>
+void ReportDraws(Log&& log) {
+	const auto count = Detail::g_slot_count.load(std::memory_order_acquire);
+	const auto one   = [&](const char* kind, DrawShares& shares) {
+		if (shares.draws != 0) {
+			const auto  draws = static_cast<double>(shares.draws);
+			std::string parts;
+			for (size_t i = 0; i < count; i++) {
+				// A sampled scope was added SampleEvery times over.
+				const double weight = Detail::g_slots[i].light ? 1.0 : SampleEvery;
+				const double us = static_cast<double>(shares.scope_ns[i]) / 1e3 / weight / draws;
+				if (us >= 0.1) {
+					char text[96];
+					std::snprintf(text, sizeof(text), " %s=%.1f/%.1f", Detail::g_slots[i].name, us,
+					              static_cast<double>(shares.scope_count[i]) / weight / draws);
+					parts += text;
+				}
+			}
+			log(kind, shares.draws, static_cast<double>(shares.ns) / 1e3 / draws, parts);
+		}
+		shares = {};
+	};
+	one("dear", g_dear_draws);
+	one("cheap", g_cheap_draws);
+}
 
 // Calls log(name, ms_per_s, count_per_s, slow_ms_per_s, slow_count_per_s) for each slot, for the
 // time since the last call; slow: the calls of SlowNs or more. The sums

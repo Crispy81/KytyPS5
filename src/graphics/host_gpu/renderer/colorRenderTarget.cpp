@@ -17,11 +17,14 @@
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/slowTargets.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
+#include <string>
 
 namespace Libs::Graphics {
 
@@ -289,7 +292,25 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 		                           rt.view.current_mip_level, rt_slot};
 		TextureCache::NoteImageOrigin("rt", origin, 7);
 	}
+	const bool timed           = ::Common::HostProfile::Enabled();
+	const auto started         = timed ? std::chrono::steady_clock::now()
+	                                   : std::chrono::steady_clock::time_point {};
 	r.image_id                 = texture_cache.FindImage(r.desc, exact_format);
+	if (timed) {
+		SlowTargets::Note(
+		    rt.base.addr,
+		    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                              std::chrono::steady_clock::now() - started)
+		                              .count()),
+		    [&] {
+			    const auto& info = r.desc.info;
+			    return std::to_string(info.extent.width) + "x" + std::to_string(info.extent.height) +
+			           " layers " + std::to_string(info.resources.layers) + " " +
+			           vk::to_string(info.pixel_format) + " metadata " +
+			           std::to_string(static_cast<int>(info.metadata.kind)) + " of " +
+			           std::to_string(info.metadata.range.size) + " bytes";
+		    });
+	}
 	r.export_mapping           = target_format.export_mapping;
 	BindRenderTarget(r.image_id);
 	m_context.GetResolveCache().SetColor(rt_slot, rt, exact_format, r);

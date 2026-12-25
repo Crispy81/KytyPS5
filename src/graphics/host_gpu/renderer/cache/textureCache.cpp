@@ -25,6 +25,7 @@
 #include "graphics/host_gpu/renderer/image/tiler.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/resolveCache.h"
+#include "graphics/host_gpu/renderer/slowTargets.h"
 #include "kernel/memory.h"
 
 #include <algorithm>
@@ -2296,6 +2297,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		     desc.info.metadata.range.address, desc.info.metadata.range.size,
 		     desc.info.metadata.clear_word, desc.info.resources.levels, desc.view_info.level_count);
 	}
+	SlowTargets::g_clear = "none";
 	if (desc.info.metadata.kind != ImageMetadataKind::Dcc &&
 	    desc.info.metadata.kind != ImageMetadataKind::Cmask) {
 		return;
@@ -2375,6 +2377,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			checked = m_buffer_cache.IsColorMetadataChecked(run(slice), mip.size, keys);
 		}
 		if (checked) {
+			SlowTargets::g_clear = "checked";
 			if (ColorClearLog(desc.info.data.address, 1, keys)) {
 				LOGF("ColorClear:   addr=0x%016" PRIx64 " metadata already checked (keys=0x%x)\n",
 				     desc.info.data.address, keys);
@@ -2395,6 +2398,8 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			     vk::FormatFeatureFlagBits::eColorAttachment) &&
 			    (desc.info.metadata.compression == VideoOutCompression::Uncompressed ||
 			     native_current)) {
+				KYTY_HOST_SCOPE("targets.clear-gpu");
+				SlowTargets::g_clear = "gpu";
 				// The GPU selects each slice's clear, so the CPU never waits for the metadata.
 				if (ColorClearLog(desc.info.data.address, 2, keys)) {
 					LOGF("ColorClear:   addr=0x%016" PRIx64 " GPU conditional clear (keys=0x%x count=%u)\n",
@@ -2438,8 +2443,13 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		Common::DebugCounters::ScopedTimer timer(
 		    Common::DebugCounters::Counter::ColorMetadataReadbacks,
 		    Common::DebugCounters::Counter::ColorMetadataReadbackNs);
+		KYTY_HOST_SCOPE("targets.clear-wait");
+		SlowTargets::g_clear = "wait";
 		m_buffer_cache.ReadMemory(viewed.address, viewed.size, false, "color-metadata");
+	} else {
+		SlowTargets::g_clear = "cpu";
 	}
+	KYTY_HOST_SCOPE("targets.clear-cpu");
 	for (uint32_t slice = 0; slice < count; slice++) {
 		const auto address = run(slice);
 		uint8_t code = 0;
@@ -2618,7 +2628,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 	EXIT_IF(desc.info.data.Empty());
 	const auto metadata_base_layer = desc.view_info.base_layer;
 
-	ImageId result {};
+	ImageId     result {};
+	const char* found = "";
 	{
 		std::scoped_lock lock {m_lock};
 		if (TextureTrace::Active()) {
@@ -2783,6 +2794,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 				inserted.MarkBufferModified();
 			}
 		}
+		found       = how;
 		auto& image = m_slot_images[result];
 		if (view_mip >= 0) {
 			desc.view_info.base_level = static_cast<uint32_t>(view_mip);
@@ -2872,6 +2884,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			TextureTrace::Log("find", detail.c_str(), m_gc_tick, result, image);
 		}
 	}
+	SlowTargets::g_find = found;
 	MaterializeColorClear(result, desc, metadata_base_layer);
 	if (desc.type == BindingType::VideoOut &&
 	    desc.info.metadata.compression != VideoOutCompression::Uncompressed) {

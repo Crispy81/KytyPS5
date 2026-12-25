@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/resolveCache.h"
 
+#include "common/liveSwitches.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
 #include <algorithm>
@@ -74,23 +75,90 @@ bool ResolveCache::Reuse(ImageId id, const ResolveStamp& stamp) {
 	return true;
 }
 
+// KYTY_TARGET_MEMO=1 (live): each color slot remembers its last targets instead of one, and a
+// target whose image is still the same only has its color metadata looked at again.
+static bool TargetMemoEnabled() {
+	static thread_local LiveSwitches::Flag enabled("KYTY_TARGET_MEMO");
+	return enabled.Value();
+}
+
 bool ResolveCache::FindColor(uint32_t slot, const HW::RenderTarget& rt, bool exact_format,
                              RenderColorInfo& r) {
-	const auto& last = m_colors[slot];
-	if (last.exact_format != exact_format || !SameRegisters(last.registers, rt) ||
-	    !Reuse(last.target.image_id, last.target.desc.stamp)) {
+	auto&      colors = m_colors[slot];
+	const bool memo   = TargetMemoEnabled();
+	const auto same   = [&](const Color& color) {
+        return color.registers.base.addr == rt.base.addr && color.exact_format == exact_format &&
+               SameRegisters(color.registers, rt);
+	};
+	auto index = memo ? colors.last : 0u;
+	if (!same(colors.targets[index])) {
+		index = TargetsPerSlot;
+		for (uint32_t i = 0; memo && i < TargetsPerSlot; i++) {
+			if (same(colors.targets[i])) {
+				index = i;
+				break;
+			}
+		}
+		if (index == TargetsPerSlot) {
+			color_stats.fresh++;
+			return false;
+		}
+	}
+	auto&      stamp   = colors.targets[index].target.desc.stamp;
+	const auto image   = colors.targets[index].target.image_id;
+	const bool current = !memo || index == colors.last;
+	// Another target may have given the image its own metadata since an earlier one was used.
+	if ((current || !stamp.clear_keys) && Reuse(image, stamp)) {
+		(current ? color_stats.last : color_stats.earlier)++;
+		colors.last = index;
+		r           = colors.targets[index].target;
+		return true;
+	}
+	if (!RangeUnchanged(stamp)) {
+		color_stats.range++;
 		return false;
 	}
-	r = last.target;
+	if (!memo) {
+		color_stats.window++;
+		return false;
+	}
+	// FindImage would find this image again: what is left of it is the look at the clear keys.
+	stamp.window = m_context.GetBufferCache().DrawWindow();
+	stamp.tick   = m_context.GetCommandScheduler().CurrentTick();
+	if (!Reuse(image, stamp)) {
+		color_stats.range++;
+		return false;
+	}
+	color_stats.clears++;
+	colors.last = index;
+	r           = colors.targets[index].target;
+	m_context.GetTextureCache().MaterializeColorClear(r.image_id, r.desc, r.guest_array_layer);
 	return true;
 }
 
 void ResolveCache::SetColor(uint32_t slot, const HW::RenderTarget& rt, bool exact_format,
                             const RenderColorInfo& r) {
-	auto& last = m_colors[slot];
-	std::memcpy(&last.registers, &rt, sizeof(rt));
-	last.exact_format = exact_format;
-	last.target       = r;
+	auto&    colors = m_colors[slot];
+	uint32_t index  = 0;
+	if (TargetMemoEnabled()) {
+		index = TargetsPerSlot;
+		for (uint32_t i = 0; i < TargetsPerSlot; i++) {
+			if (colors.targets[i].exact_format == exact_format &&
+			    SameRegisters(colors.targets[i].registers, rt)) {
+				index = i;
+				break;
+			}
+		}
+		if (index == TargetsPerSlot) {
+			index       = colors.next;
+			colors.next = (colors.next + 1) % TargetsPerSlot;
+		}
+	}
+	auto& entry = colors.targets[index];
+	std::memcpy(&entry.registers, &rt, sizeof(rt));
+	entry.exact_format = exact_format;
+	entry.target       = r;
+	colors.last        = index;
 }
 
 bool ResolveCache::FindDepth(const HW::DepthRenderTarget& z, TextureCache::ImageDesc& desc,
