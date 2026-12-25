@@ -69,12 +69,12 @@ inline std::mutex                 g_mutex;
 }
 
 [[nodiscard]] constexpr bool IsLight(std::string_view name) {
-	constexpr std::array<std::string_view, 35> names {
+	constexpr std::array<std::string_view, 32> names {
 	    "targets.clear-gpu.image", "targets.clear-gpu.buffer", "targets.clear-gpu.check",
 	    "targets.clear-gpu.begin", "targets.clear-gpu.keys", "targets.clear-gpu.draw",
 	    "targets.clear-gpu", "targets.clear-wait", "targets.clear-cpu",
 	    "targets.color-miss", "targets.depth-miss",
-	    "gpu.process",      "draw",          "draw.execute", "draw.programs", "draw.targets",
+	    "gpu.process",      "draw",
 	    "dispatch",         "dispatch.bind", "bda.sync",     "sched.submit",  "sched.wait",
 	    "tex.create-image", "tex.delete-image", "copy.buffer", "readback.on-gpu-thread",
 	    "img.allocate",     "img.format-check", "img.pool-flush",
@@ -91,7 +91,7 @@ inline std::mutex                 g_mutex;
 
 // The parts of a draw: too many to time each one of all draws.
 [[nodiscard]] constexpr bool IsSampled(std::string_view name) {
-	constexpr std::array<std::string_view, 23> names {
+	constexpr std::array<std::string_view, 27> names {
 	    "targets.colors",        "targets.depth",        "targets.tile-clears",
 	    "draw.execute.bindings", "draw.execute.vertex",  "draw.execute.pipeline",
 	    "draw.execute.rest",     "draw.rest.targets",    "draw.rest.commit",
@@ -99,7 +99,8 @@ inline std::mutex                 g_mutex;
 	    "commit.push",           "desc.resolve-texture", "desc.resolve-texture-hit",
 	    "desc.rebind-buffers",   "desc.upload",          "buf.obtain",
 	    "buf.synchronize",       "tex.find-texture",     "prog.materialize",
-	    "prog.find",             "prog.match"};
+	    "prog.find",             "prog.match",           "prog.prepare",
+	    "draw.execute",          "draw.programs",        "draw.targets"};
 	for (const auto sampled: names) {
 		if (sampled == name) {
 			return true;
@@ -224,12 +225,16 @@ private:
 	std::chrono::steady_clock::time_point m_start {};
 };
 
-// Calls log(kind, draws, us per draw, " scope=us/count ...") for the sampled draws since the last
-// call. On the thread that draws.
+// The dear and the cheap sampled draws since the last call. On the thread that draws.
+[[nodiscard]] inline std::pair<DrawShares, DrawShares> TakeDraws() {
+	return {std::exchange(g_dear_draws, {}), std::exchange(g_cheap_draws, {})};
+}
+
+// Calls log(kind, draws, us per draw, " scope=us/count ...") for what TakeDraws gave. Any thread.
 template <typename Log>
-void ReportDraws(Log&& log) {
+void ReportDraws(const std::pair<DrawShares, DrawShares>& taken, Log&& log) {
 	const auto count = Detail::g_slot_count.load(std::memory_order_acquire);
-	const auto one   = [&](const char* kind, DrawShares& shares) {
+	const auto one   = [&](const char* kind, const DrawShares& shares) {
 		if (shares.draws != 0) {
 			const auto  draws = static_cast<double>(shares.draws);
 			std::string parts;
@@ -246,10 +251,9 @@ void ReportDraws(Log&& log) {
 			}
 			log(kind, shares.draws, static_cast<double>(shares.ns) / 1e3 / draws, parts);
 		}
-		shares = {};
 	};
-	one("dear", g_dear_draws);
-	one("cheap", g_cheap_draws);
+	one("dear", taken.first);
+	one("cheap", taken.second);
 }
 
 // Calls log(name, ms_per_s, count_per_s, slow_ms_per_s, slow_count_per_s) for each slot, for the

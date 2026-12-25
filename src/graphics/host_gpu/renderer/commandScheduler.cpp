@@ -3,10 +3,12 @@
 #include "common/hostProfile.h"
 #include "common/sleepStats.h"
 #include "common/threadUsage.h"
+#include "graphics/host_gpu/renderer/bindingMemo.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/drawReuse.h"
 #include "graphics/host_gpu/renderer/pipelineParts.h"
+#include "graphics/host_gpu/renderer/slowDraws.h"
 #include "graphics/host_gpu/renderer/slowTargets.h"
 
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
@@ -20,7 +22,12 @@
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <array>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <fmt/format.h>
+#include <functional>
+#include <thread>
 #include <memory>
 #include <string>
 #include <mutex>
@@ -407,6 +414,55 @@ void CommandScheduler::GpuTimeEnd(uint64_t tick) {
 }
 
 namespace {
+double MillisecondsSince(std::chrono::steady_clock::time_point start) {
+	return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
+struct ReportPart {
+	const char*           name = nullptr;
+	std::function<void()> write;
+};
+
+// KYTY_REPORT_THREAD=1: writes the reports, which took the GPU thread some 20 ms every five
+// seconds. Never destroyed: the thread may outlive static destruction when the process just exits.
+class ReportThread {
+public:
+	static ReportThread& Get() {
+		static auto* const thread = new ReportThread;
+		return *thread;
+	}
+	void Post(std::function<void()> job) {
+		{
+			std::scoped_lock lock(m_mutex);
+			m_jobs.push_back(std::move(job));
+		}
+		m_ready.notify_one();
+	}
+
+private:
+	ReportThread() {
+		std::thread([this] { Run(); }).detach();
+	}
+	void Run() {
+		::Common::HostProfile::g_muted = true;
+		::Common::ThreadUsage::NameCurrentThread("kyty-report");
+		for (;;) {
+			std::function<void()> job;
+			{
+				std::unique_lock lock(m_mutex);
+				m_ready.wait(lock, [this] { return !m_jobs.empty(); });
+				job = std::move(m_jobs.front());
+				m_jobs.pop_front();
+			}
+			job();
+		}
+	}
+
+	std::mutex                        m_mutex;
+	std::condition_variable           m_ready;
+	std::deque<std::function<void()>> m_jobs;
+};
+
 // KYTY_PERF_LOG=1: logs the emulator's frame counters every five seconds.
 void PerfLog(CommandRecorder* recorder, RenderContext& context) {
 	static const bool enabled = [] {
@@ -435,92 +491,154 @@ void PerfLog(CommandRecorder* recorder, RenderContext& context) {
 		rate[i]          = static_cast<double>(value - previous[i]) / seconds;
 		previous[i]      = value;
 	}
-	const auto at = [&](Counter counter) { return rate[static_cast<size_t>(counter)]; };
-	::Common::ThreadUsage::Log(seconds);
-	SrtAhead::Report(seconds);
+	// The counters only this thread may touch are taken here; writing the lines, and listing every
+	// thread of the machine for ThreadUsage, can happen anywhere.
+	const auto              collect_start = std::chrono::steady_clock::now();
+	std::vector<ReportPart> parts;
+	const auto              part = [&](const char* name, std::function<void()> write) {
+		parts.push_back({name, std::move(write)});
+	};
+	part("threads", [seconds] { ::Common::ThreadUsage::Log(seconds); });
+	part("tables", [seconds] { SrtAhead::Report(seconds); });
 	if (recorder != nullptr) {
-		recorder->Report(seconds);
+		part("recorder", recorder->TakeReport(seconds));
 	}
+	const auto per_second = [seconds](uint64_t count) {
+		return static_cast<double>(count) / seconds;
+	};
 	if (DrawReuse::Enabled()) {
-		const auto stats = std::exchange(DrawReuse::g_stats, {});
-		const auto log   = [seconds](const char* name, const DrawReuse::Outcome& outcome) {
-			LOGF("DrawReuse: %-8s reused %.0f/s, in full: first this frame %.0f/s, changed %.0f/s, "
-			     "after buffer writes %.0f/s\n",
-			     name, static_cast<double>(outcome.reused) / seconds,
-			     static_cast<double>(outcome.first) / seconds,
-			     static_cast<double>(outcome.changed) / seconds,
-			     static_cast<double>(outcome.buffers) / seconds);
-		};
-		log("textures", stats.textures);
-		log("colors", stats.colors);
-		log("depths", stats.depths);
-		LOGF("DrawReuse: pipelines kept %.0f/s, bound %.0f/s\n",
-		     static_cast<double>(stats.pipelines_kept) / seconds,
-		     static_cast<double>(stats.pipelines_bound) / seconds);
+		part("reuse", [per_second, stats = std::exchange(DrawReuse::g_stats, {})] {
+			const auto log = [&](const char* name, const DrawReuse::Outcome& outcome) {
+				LOGF("DrawReuse: %-8s reused %.0f/s, in full: first this frame %.0f/s, changed "
+				     "%.0f/s, after buffer writes %.0f/s\n",
+				     name, per_second(outcome.reused), per_second(outcome.first),
+				     per_second(outcome.changed), per_second(outcome.buffers));
+			};
+			log("textures", stats.textures);
+			log("colors", stats.colors);
+			log("depths", stats.depths);
+			LOGF("DrawReuse: pipelines kept %.0f/s, bound %.0f/s\n",
+			     per_second(stats.pipelines_kept), per_second(stats.pipelines_bound));
+		});
 	}
 	if (DrawReuse::ObtainMemoLevel() != 0) {
-		const auto stats = std::exchange(DrawReuse::g_obtain, {});
-		const auto rate  = [seconds](uint64_t count) { return static_cast<double>(count) / seconds; };
-		LOGF("ObtainMemo: reused %.0f/s, in full: new %.0f/s, other window %.0f/s, submitted %.0f/s, "
-		     "buffers changed %.0f/s, written %.0f/s, image range %.0f/s, wrong %.0f/s, "
-		     "reused image range %.0f/s, reused later %.0f/s\n",
-		     rate(stats.reused), rate(stats.fresh), rate(stats.window), rate(stats.submit),
-		     rate(stats.buffers), rate(stats.written), rate(stats.images), rate(stats.wrong),
-		     rate(stats.reused_images), rate(stats.reused_later));
+		part("obtain", [rate = per_second, stats = std::exchange(DrawReuse::g_obtain, {})] {
+			LOGF("ObtainMemo: reused %.0f/s, in full: new %.0f/s, other window %.0f/s, submitted "
+			     "%.0f/s, buffers changed %.0f/s, written %.0f/s, image range %.0f/s, wrong %.0f/s, "
+			     "reused image range %.0f/s, reused later %.0f/s\n",
+			     rate(stats.reused), rate(stats.fresh), rate(stats.window), rate(stats.submit),
+			     rate(stats.buffers), rate(stats.written), rate(stats.images), rate(stats.wrong),
+			     rate(stats.reused_images), rate(stats.reused_later));
+		});
 	}
-	{
-		const auto stats = std::exchange(context.GetResolveCache().color_stats, {});
-		const auto rate  = [seconds](uint64_t count) { return static_cast<double>(count) / seconds; };
-		LOGF("TargetMemo: last %.0f/s, earlier %.0f/s, only metadata %.0f/s, in full: new %.0f/s, "
-		     "other window %.0f/s, images changed %.0f/s\n",
-		     rate(stats.last), rate(stats.earlier), rate(stats.clears), rate(stats.fresh),
-		     rate(stats.window), rate(stats.range));
-	}
+	part("targets",
+	     [rate = per_second, stats = std::exchange(context.GetResolveCache().color_stats, {})] {
+		     LOGF("TargetMemo: last %.0f/s, earlier %.0f/s, only metadata %.0f/s, in full: new "
+		          "%.0f/s, other window %.0f/s, images changed %.0f/s\n",
+		          rate(stats.last), rate(stats.earlier), rate(stats.clears), rate(stats.fresh),
+		          rate(stats.window), rate(stats.range));
+	     });
 	if (DrawReuse::BindReuseEnabled()) {
-		const auto stats = std::exchange(DrawReuse::g_binds, {});
-		const auto rate  = [seconds](uint64_t count) { return static_cast<double>(count) / seconds; };
-		LOGF("BindReuse: vertex kept %.0f/s bound %.0f/s, index kept %.0f/s bound %.0f/s, "
-		     "constants kept %.0f/s uploaded %.0f/s\n",
-		     rate(stats.vertex_kept), rate(stats.vertex_bound), rate(stats.index_kept),
-		     rate(stats.index_bound), rate(stats.uploads_kept), rate(stats.uploads));
+		part("binds", [rate = per_second, stats = std::exchange(DrawReuse::g_binds, {})] {
+			LOGF("BindReuse: vertex kept %.0f/s bound %.0f/s, index kept %.0f/s bound %.0f/s, "
+			     "constants kept %.0f/s uploaded %.0f/s\n",
+			     rate(stats.vertex_kept), rate(stats.vertex_bound), rate(stats.index_kept),
+			     rate(stats.index_bound), rate(stats.uploads_kept), rate(stats.uploads));
+		});
 	}
+	if (BindingMemo::BufferLevel() != 0 || BindingMemo::BindLevel() != 0 ||
+	    BindingMemo::MatchLevel() != 0) {
+		part("memos", [rate = per_second, stats = std::exchange(BindingMemo::g_stats, {})] {
+			LOGF("BufferOnce: ranges kept %.0f/s, in full %.0f/s, lookups left out %.0f/s, made "
+			     "%.0f/s | bindings kept %.0f/s, in full %.0f/s, copied again %.0f/s, wrong %.0f/s\n",
+			     rate(stats.ranges_kept), rate(stats.ranges_full), rate(stats.finds_kept),
+			     rate(stats.finds_full), rate(stats.buffers_kept), rate(stats.buffers_full),
+			     rate(stats.copied_again), rate(stats.buffers_wrong));
+			LOGF("BindMemo: views kept %.0f/s, in full %.0f/s, samplers kept %.0f/s, in full "
+			     "%.0f/s, wrong %.0f/s\n",
+			     rate(stats.views_kept), rate(stats.views_full), rate(stats.samplers_kept),
+			     rate(stats.samplers_full), rate(stats.binds_wrong));
+			LOGF("MatchMemo: kept %.0f/s, in full: new %.0f/s, no fingerprint %.0f/s, wrong "
+			     "%.0f/s\n",
+			     rate(stats.matches_kept), rate(stats.matches_full), rate(stats.matches_unmarked),
+			     rate(stats.matches_wrong));
+		});
+	}
+	SlowDraws::g_logged = 0;
 	if (::Common::HostProfile::Enabled()) {
-		::Common::HostProfile::Report(seconds, [](const char* name, double ms, double count,
-		                                              double slow_ms, double slow) {
-			LOGF("HostProfile: %-28s %8.1f ms/s %9.0f/s, 20 us and over %8.1f ms/s %7.0f/s\n",
-			     name, ms, count, slow_ms, slow);
+		part("scopes", [seconds] {
+			::Common::HostProfile::Report(seconds, [](const char* name, double ms, double count,
+			                                          double slow_ms, double slow) {
+				LOGF("HostProfile: %-28s %8.1f ms/s %9.0f/s, 20 us and over %8.1f ms/s %7.0f/s\n",
+				     name, ms, count, slow_ms, slow);
+			});
 		});
-		SlowTargets::Report(seconds);
-		::Common::HostProfile::ReportDraws([seconds](const char* kind, uint64_t draws, double us,
-		                                             const std::string& parts) {
-			LOGF("DrawShares: %s draws, timed %.0f/s, %.1f us each:%s\n", kind,
-			     static_cast<double>(draws) / seconds, us, parts.c_str());
+		part("slow-targets", [seconds, entries = SlowTargets::Take()] {
+			SlowTargets::Report(entries, seconds);
 		});
-		::Common::SleepStats::Report(
-		    seconds,
-		    [](const char* name, double count, double asked, double slept) {
-			    LOGF("SleepStats: %-9s %9.0f/s asked %8.1f ms/s slept %8.1f ms/s\n", name, count,
-			         asked, slept);
-		    },
-		    [](uint64_t address, double count, double zero) {
-			    LOGF("SleepStats: caller 0x%012" PRIx64 " %.0f/s, %.0f/s of zero length\n", address,
-			         count, zero);
-		    });
-		LOGF("SleepStats: yields %.0f/s, rests %.0f/s\n",
-		     static_cast<double>(::Common::SleepStats::g_yields.exchange(0)) / seconds,
-		     static_cast<double>(::Common::SleepStats::g_rests.exchange(0)) / seconds);
+		part("draws", [seconds, draws = ::Common::HostProfile::TakeDraws()] {
+			::Common::HostProfile::ReportDraws(
+			    draws, [seconds](const char* kind, uint64_t count, double us,
+			                     const std::string& shares) {
+				    LOGF("DrawShares: %s draws, timed %.0f/s, %.1f us each:%s\n", kind,
+				         static_cast<double>(count) / seconds, us, shares.c_str());
+			    });
+		});
+		part("sleeps", [seconds] {
+			::Common::SleepStats::Report(
+			    seconds,
+			    [](const char* name, double count, double asked, double slept) {
+				    LOGF("SleepStats: %-9s %9.0f/s asked %8.1f ms/s slept %8.1f ms/s\n", name,
+				         count, asked, slept);
+			    },
+			    [](uint64_t address, double count, double zero) {
+				    LOGF("SleepStats: caller 0x%012" PRIx64 " %.0f/s, %.0f/s of zero length\n",
+				         address, count, zero);
+			    });
+			LOGF("SleepStats: yields %.0f/s, rests %.0f/s\n",
+			     static_cast<double>(::Common::SleepStats::g_yields.exchange(0)) / seconds,
+			     static_cast<double>(::Common::SleepStats::g_rests.exchange(0)) / seconds);
+		});
 	}
-	::Common::FaultProfile::Report(seconds);
+	part("faults", [seconds] { ::Common::FaultProfile::Report(seconds); });
 	const auto frames = ::Common::FrameTiming::Take();
-	LOGF("PerfLog: flips %.1f/s, GPU thread busy %.0f ms/s, GPU waits %.0f ms/s (%.0f/s), "
-	     "present %.0f ms/s, submits %.0f/s, draws %.0f/s, dispatches %.0f/s, faults %.0f/s, "
-	     "compile %.0f ms/s, worst frame %.0f ms, hitches %u over 50 ms, %u over 100 ms\n",
-	     at(Counter::FlipsRequested), at(Counter::GpuThreadBusyNs) / 1e6,
-	     at(Counter::GpuWaitNs) / 1e6, at(Counter::GpuWaits), at(Counter::PresentNs) / 1e6,
-	     at(Counter::QueueSubmits), at(Counter::Draws), at(Counter::Dispatches),
-	     at(Counter::GpuFaults), (at(Counter::ShaderCompileNs) + at(Counter::PipelineCreateNs)) / 1e6,
-	     static_cast<double>(frames.worst_ns) / 1e6, static_cast<unsigned>(frames.over_50ms),
-	     static_cast<unsigned>(frames.over_100ms));
+	// kdiag reads this line and takes everything since the one before as its period, so it is last.
+	auto summary = [rate, frames] {
+		const auto at = [&](Counter counter) { return rate[static_cast<size_t>(counter)]; };
+		LOGF("PerfLog: flips %.1f/s, GPU thread busy %.0f ms/s, GPU waits %.0f ms/s (%.0f/s), "
+		     "present %.0f ms/s, submits %.0f/s, draws %.0f/s, dispatches %.0f/s, faults %.0f/s, "
+		     "compile %.0f ms/s, worst frame %.0f ms, hitches %u over 50 ms, %u over 100 ms, "
+		     "late %u over 17.5 ms, %u over 25 ms, %u over 33 ms\n",
+		     at(Counter::FlipsRequested), at(Counter::GpuThreadBusyNs) / 1e6,
+		     at(Counter::GpuWaitNs) / 1e6, at(Counter::GpuWaits), at(Counter::PresentNs) / 1e6,
+		     at(Counter::QueueSubmits), at(Counter::Draws), at(Counter::Dispatches),
+		     at(Counter::GpuFaults),
+		     (at(Counter::ShaderCompileNs) + at(Counter::PipelineCreateNs)) / 1e6,
+		     static_cast<double>(frames.worst_ns) / 1e6, static_cast<unsigned>(frames.over_50ms),
+		     static_cast<unsigned>(frames.over_100ms), static_cast<unsigned>(frames.over_17ms),
+		     static_cast<unsigned>(frames.over_25ms), static_cast<unsigned>(frames.over_33ms));
+	};
+	static const bool own_thread = [] {
+		const char* text = std::getenv("KYTY_REPORT_THREAD");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	const auto collect_ms = MillisecondsSince(collect_start);
+	auto       write      = [parts = std::move(parts), summary = std::move(summary), collect_ms] {
+		std::string times;
+		for (const auto& [name, run]: parts) {
+			const auto start = std::chrono::steady_clock::now();
+			run();
+			times += fmt::format(" {} {:.2f}", name, MillisecondsSince(start));
+		}
+		LOGF("PerfReport: collected in %.2f ms on the GPU thread, written %s it, ms:%s\n",
+		     collect_ms, own_thread ? "beside" : "on", times.c_str());
+		summary();
+	};
+	if (own_thread) {
+		ReportThread::Get().Post(std::move(write));
+	} else {
+		write();
+	}
 }
 } // namespace
 

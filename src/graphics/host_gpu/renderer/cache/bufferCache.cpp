@@ -3215,30 +3215,18 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		return ObtainBufferFull(vaddr, size, is_written, is_texel_buffer, id);
 	}
 	auto& stats = DrawReuse::g_obtain;
-	// SynchronizeBuffer takes the bytes of an image for typed reads and for raw reads from
-	// KYTY_RAW_IMAGE_READ_MIN on, 64 KiB unless set lower.
-	static const uint64_t image_read_min = [] {
-		constexpr uint64_t standard = 0x10000;
-		const char*        text     = std::getenv("KYTY_RAW_IMAGE_READ_MIN");
-		return text == nullptr || *text == '\0'
-		           ? standard
-		           : std::min<uint64_t>(standard, std::strtoull(text, nullptr, 0));
-	}();
 	if (is_written) {
 		stats.written++;
 		return ObtainBufferFull(vaddr, size, is_written, is_texel_buffer, id);
 	}
-	const bool image_read = is_texel_buffer || size >= image_read_min;
+	const bool image_read = is_texel_buffer || size >= ImageReadMin();
 	if (image_read && level < 3) {
 		stats.images++;
 		return ObtainBufferFull(vaddr, size, is_written, is_texel_buffer, id);
 	}
 	// CPU bytes on their way into the buffers go there first, as on the full path.
 	ApplyCpuPatches();
-	if (m_obtained.empty()) {
-		m_obtained.resize(size_t {1} << OBTAINED_BITS);
-	}
-	auto& last = m_obtained[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull) >> (64u - OBTAINED_BITS)];
+	auto&      last  = ObtainedSlot(vaddr, size);
 	bool       known = false;
 	bool       later = false;
 	const bool same  = last.buffer != nullptr && last.vaddr == vaddr && last.size == size;
@@ -3299,6 +3287,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	} else if (image_read && !m_texture_cache.LockHeldByCurrentThread()) {
 		images = m_texture_cache.IsRegionRegistered(vaddr, size) ? Images::Some : Images::None;
 	}
+	const auto owned = result.first != &m_stream_buffer                ? m_buffer_changes
+	                   : last.vaddr == vaddr && last.size == size ? last.owned
+	                                                              : ~uint64_t {0};
 	// The state after the lookup: it may have made a buffer or submitted.
 	last = {.vaddr       = vaddr,
 	        .size        = size,
@@ -3311,8 +3302,92 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	        .position    = m_stream_buffer.Position(),
 	        .writes      = DirtyGeneration(),
 	        .images      = images,
-	        .registrations = registered};
+	        .registrations = registered,
+	        .owned         = owned};
 	return result;
+}
+
+// SynchronizeBuffer takes the bytes of an image for typed reads and for raw reads from
+// KYTY_RAW_IMAGE_READ_MIN on, 64 KiB unless set lower.
+uint64_t BufferCache::ImageReadMin() {
+	static const uint64_t image_read_min = [] {
+		constexpr uint64_t standard = 0x10000;
+		const char*        text     = std::getenv("KYTY_RAW_IMAGE_READ_MIN");
+		return text == nullptr || *text == '\0'
+		           ? standard
+		           : std::min<uint64_t>(standard, std::strtoull(text, nullptr, 0));
+	}();
+	return image_read_min;
+}
+
+BufferCache::Obtained& BufferCache::ObtainedSlot(uint64_t vaddr, uint64_t size) {
+	if (m_obtained.empty()) {
+		m_obtained.resize(size_t {1} << OBTAINED_BITS);
+	}
+	return m_obtained[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull) >> (64u - OBTAINED_BITS)];
+}
+
+BufferId BufferCache::EnsureBuffer(uint64_t vaddr, uint64_t size) {
+	auto&      last = ObtainedSlot(vaddr, size);
+	const bool same = last.vaddr == vaddr && last.size == size;
+	if (same && last.owned == m_buffer_changes) {
+		BindingMemo::g_stats.finds_kept++;
+		if (BindingMemo::BufferLevel() == 2 && !HoldsRange(vaddr, size)) {
+			BindingMemo::g_stats.buffers_wrong++;
+		}
+		return {};
+	}
+	BindingMemo::g_stats.finds_full++;
+	const auto id = FindBuffer(vaddr, size);
+	if (same) {
+		last.owned = m_buffer_changes;
+	}
+	return id;
+}
+
+bool BufferCache::HoldsRange(uint64_t vaddr, uint64_t size) {
+	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+	return owner != nullptr && *owner && m_slot_buffers[*owner].IsInBounds(vaddr, size);
+}
+
+BindingMemo::ReadStamp BufferCache::CurrentReadStamp() {
+	ApplyCpuPatches();
+	return {.window        = m_draw_window,
+	        .guest_epoch   = m_guest_epoch,
+	        .tick          = m_scheduler.CurrentTick(),
+	        .buffers       = m_buffer_changes,
+	        .registrations = m_texture_cache.Registrations(),
+	        // Everything else wants each read to be seen, or checks the answers itself.
+	        .usable = DrawReuse::ObtainMemoLevel() % 2 == 1 && !m_bda_sampling &&
+	                  !TextureCacheTraceActive() && !::Common::FlightRecorder::Enabled()};
+}
+
+BindingMemo::ReadAnswer BufferCache::RepeatableRead(uint64_t vaddr, uint64_t size,
+                                                    bool is_texel_buffer) {
+	using Images           = Obtained::Images;
+	const auto& last       = ObtainedSlot(vaddr, size);
+	const bool  image_read = is_texel_buffer || size >= ImageReadMin();
+	if (last.buffer == nullptr || last.vaddr != vaddr || last.size != size ||
+	    last.window != m_draw_window || last.guest_epoch != m_guest_epoch ||
+	    last.tick != m_scheduler.CurrentTick() || last.buffers != m_buffer_changes ||
+	    (image_read ? last.images != Images::None ||
+	                      last.registrations != m_texture_cache.Registrations()
+	                : last.images == Images::Some)) {
+		return {};
+	}
+	return {last.buffer, last.buffer == &m_stream_buffer, last.position, last.writes};
+}
+
+bool BufferCache::RepeatRead(const BindingMemo::ReadAnswer& answer) {
+	if (answer.buffer == nullptr) {
+		return false;
+	}
+	if (answer.copy) {
+		return m_stream_buffer.Position() - answer.position <= m_stream_buffer.Size() / 8 &&
+		       answer.writes == DirtyGeneration();
+	}
+	TouchBuffer(*answer.buffer);
+	return true;
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferFull(uint64_t vaddr, uint64_t size,

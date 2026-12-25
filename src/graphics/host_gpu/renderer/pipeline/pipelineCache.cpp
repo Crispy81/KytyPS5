@@ -11,7 +11,9 @@
 #include "common/threads.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/host_gpu/renderer/bindingMemo.h"
 #include "graphics/host_gpu/renderer/computePipeline.h"
+#include "graphics/host_gpu/renderer/srtFingerprint.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/helperPass.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
@@ -1014,11 +1016,27 @@ struct MemoStats {
 	}
 };
 MemoStats g_memo_stats;
+
+// KYTY_MATCH_MEMO: the module a program's tables selected, by the hash of what selects it. Programs
+// and their modules stay in place until the cache goes. GPU thread.
+struct KnownMatch {
+	const void*                            program     = nullptr;
+	uint64_t                               fingerprint = 0;
+	ShaderRecompiler::IR::PushData::Window push_data {};
+	ShaderModule*                          module = nullptr;
+};
+std::array<KnownMatch, 4096> g_known_matches {};
+
+KnownMatch& KnownMatchSlot(const void* program, uint64_t fingerprint) {
+	const auto key = fingerprint ^ (reinterpret_cast<uintptr_t>(program) >> 4u);
+	return g_known_matches[(key * 0x9e3779b97f4a7c15ull) >> 52u];
+}
 } // namespace
 
 template <bool HasCalls>
 ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
                                                  ShaderRecompiler::IR::PushData::Window push_data) {
+	uint64_t fingerprint = 0;
 	{
 		KYTY_HOST_SCOPE("prog.materialize");
 		bool memo = false;
@@ -1075,6 +1093,9 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 		} else if (adopted) {
 			materialize_failed = false;
 			memo_valid         = false;
+			if (BindingMemo::MatchLevel() != 0) {
+				fingerprint = SrtAhead::AttachedFingerprint(*ahead);
+			}
 		} else {
 			// A resource table the walker cannot read (Uncharted: Legacy of Thieves) skips this work
 			// instead of stopping the emulator; the reason is logged by the materializer.
@@ -1100,6 +1121,22 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 		}
 	}
 	KYTY_HOST_SCOPE("prog.match");
+	ShaderModule* known = nullptr;
+	if (fingerprint != 0) {
+		const auto& slot = KnownMatchSlot(this, fingerprint);
+		if (slot.program == this && slot.fingerprint == fingerprint &&
+		    slot.push_data.begin == push_data.begin && slot.push_data.end == push_data.end) {
+			known = slot.module;
+			if (BindingMemo::MatchLevel() == 1) {
+				BindingMemo::g_stats.matches_kept++;
+				return known;
+			}
+		} else {
+			BindingMemo::g_stats.matches_full++;
+		}
+	} else {
+		BindingMemo::g_stats.matches_unmarked++;
+	}
 	for (auto& candidate: modules) {
 		const auto& layout = candidate.info.bindings;
 		if (layout.push_data_start_dword !=
@@ -1110,7 +1147,17 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 		if constexpr (HasCalls) {
 			if (!std::ranges::equal(candidate.function_code, FunctionCode())) continue;
 		}
+		if (known != nullptr) {
+			(known == &candidate ? BindingMemo::g_stats.matches_kept
+			                     : BindingMemo::g_stats.matches_wrong)++;
+		}
+		if (fingerprint != 0) {
+			KnownMatchSlot(this, fingerprint) = {this, fingerprint, push_data, &candidate};
+		}
 		return &candidate;
+	}
+	if (known != nullptr) {
+		BindingMemo::g_stats.matches_wrong++;
 	}
 	return nullptr;
 }
@@ -1432,6 +1479,7 @@ void PipelineCache::UsePrepared() {
 
 PipelineCache::~PipelineCache() {
 	SrtAhead::Stop(); // Its threads read the programs' plans.
+	g_known_matches.fill({});
 	// Workers still compiling use the device: let them finish.
 	while (!m_pending_modules.empty()) {
 		AdoptFinishedModules();
@@ -1684,6 +1732,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 			stage.tess = layout->second;
 		}
 	} else {
+		KYTY_HOST_SCOPE("prog.prepare");
 		vertex_params[0] = PrepareProgram(vertex_regs, context, user_config, vertex_info[0]);
 	}
 	const bool mesh_active = vertex_info[0].logical_stage == ShaderType::Mesh;
@@ -1757,6 +1806,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 			pixel_params.hash     = XXH3_64bits(EmptyPixelShader, sizeof(EmptyPixelShader));
 			pixel_info.ps_early_z = true;
 		} else {
+			KYTY_HOST_SCOPE("prog.prepare");
 			pixel_params = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info);
 		}
 		pixel_info.object_primitive_id = object_primitive_id;

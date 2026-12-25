@@ -8,6 +8,7 @@
 #include "common/slotVector.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
+#include "graphics/host_gpu/renderer/bindingMemo.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -84,6 +85,21 @@ public:
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
+	// KYTY_BUFFER_ONCE. GPU thread.
+	// Moves when a guest buffer is made or removed.
+	[[nodiscard]] uint64_t BufferChanges() const noexcept { return m_buffer_changes; }
+	// As FindBuffer, for a range ObtainBuffer is asked for next: no id when a buffer is known to
+	// hold it.
+	[[nodiscard]] BufferId EnsureBuffer(uint64_t vaddr, uint64_t size);
+	// Whether a guest buffer holds the range.
+	[[nodiscard]] bool HoldsRange(uint64_t vaddr, uint64_t size);
+	// Applies the CPU bytes on their way to the buffers, as ObtainBuffer does first.
+	[[nodiscard]] BindingMemo::ReadStamp CurrentReadStamp();
+	// Right after ObtainBuffer read the range: its answer, if it holds while the stamp does.
+	[[nodiscard]] BindingMemo::ReadAnswer RepeatableRead(uint64_t vaddr, uint64_t size,
+	                                                     bool is_texel_buffer);
+	// The stamp is the same: whether the answer holds. Marks its buffer as used.
+	[[nodiscard]] bool RepeatRead(const BindingMemo::ReadAnswer& answer);
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(uint64_t vaddr, uint64_t size,
 	                                                        bool     is_written,
 	                                                        bool     is_texel_buffer = false,
@@ -327,8 +343,11 @@ private:
 		enum class Images : uint8_t { Unknown, None, Some };
 		Images   images        = Images::Unknown;
 		uint64_t registrations = 0;
+		uint64_t owned = ~uint64_t {0}; // m_buffer_changes when a guest buffer held the range.
 	};
 	static constexpr uint32_t OBTAINED_BITS = 12;
+	[[nodiscard]] Obtained& ObtainedSlot(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] static uint64_t ImageReadMin();
 	std::pair<Buffer*, uint64_t> ObtainBufferFull(uint64_t vaddr, uint64_t size, bool is_written,
 	                                              bool is_texel_buffer, BufferId id);
 

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <new>
@@ -79,8 +80,8 @@ public:
 		}
 	}
 
-	// Logs what happened since the last call.
-	void Report(double seconds);
+	// Takes what happened since the last call; the returned function logs it, on any thread.
+	[[nodiscard]] std::function<void()> TakeReport(double seconds);
 
 private:
 	using Run = void (*)(vk::CommandBuffer, const std::byte*);

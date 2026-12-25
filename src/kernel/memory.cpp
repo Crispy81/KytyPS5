@@ -1324,8 +1324,34 @@ void ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size) {
 uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes) {
 	// Backed pages lie in committed ranges, so a fully backed buffer needs no range walk. Up to
 	// 16 MiB (1024 pages) the page walk costs about as much as the locked range walk.
-	if (size <= (uint64_t {1} << 24u) && g_guest_address_space->IsBacked(vaddr, size)) {
-		return size;
+	if (size <= (uint64_t {1} << 24u)) {
+		// KYTY_BUFFER_ONCE: a larger range found backed stays so until the page table changes. The
+		// generation moves after a change, so one read before the walk never vouches for old pages.
+		static const bool remember = [] {
+			const char* text = std::getenv("KYTY_BUFFER_ONCE");
+			return text != nullptr && *text != '\0' && *text != '0';
+		}();
+		if (!remember || size < (uint64_t {1} << 18u)) {
+			if (g_guest_address_space->IsBacked(vaddr, size)) {
+				return size;
+			}
+		} else {
+			struct Backed {
+				uint64_t vaddr      = 0;
+				uint64_t size       = 0;
+				uint64_t generation = 0;
+			};
+			static thread_local std::array<Backed, 256> backed {};
+			auto& last = backed[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull) >> 56u];
+			const auto generation = g_guest_address_space->MapGeneration();
+			if (last.vaddr == vaddr && last.size == size && last.generation == generation) {
+				return size;
+			}
+			if (g_guest_address_space->IsBacked(vaddr, size)) {
+				last = {vaddr, size, generation};
+				return size;
+			}
+		}
 	}
 
 	std::shared_lock state(g_memory_state_mutex);

@@ -4,6 +4,9 @@
 #include "common/logging/log.h"
 #include "common/threadUsage.h"
 #include "graphics/guest_gpu/pm4.h"
+#include "graphics/host_gpu/renderer/bindingMemo.h"
+#include "graphics/host_gpu/renderer/srtFingerprint.h"
+#include "graphics/shader/recompiler/ir/Serialize.h"
 #include "kernel/memory.h"
 
 #include <algorithm>
@@ -65,6 +68,7 @@ struct Job {
 	uint64_t                   hash = 0;
 	IR::ResourceSnapshot       snapshot;
 	IR::ResourceSpecialization specialization;
+	uint64_t                   fingerprint = 0; // Of the specialization made; 0: none.
 	std::vector<Run>           runs;
 	std::vector<uint32_t>      words;
 };
@@ -217,6 +221,7 @@ private:
 		m_context.failed = false;
 		job.runs.clear();
 		job.words.clear();
+		job.fingerprint = 0;
 		// The job may have served another program; a refresh in place expects its own leftovers.
 		job.snapshot.buffers.clear();
 		job.snapshot.images.clear();
@@ -234,9 +239,18 @@ private:
 		                                                 : std::span<const uint32_t>(),
 		    .image_heap       = job.program->heap_present ? this : nullptr,
 		};
-		return IR::MaterializeResources(*job.program->plan, runtime, job.snapshot,
-		                                job.specialization) &&
-		       !m_context.failed;
+		if (!IR::MaterializeResources(*job.program->plan, runtime, job.snapshot,
+		                              job.specialization) ||
+		    m_context.failed) {
+			return false;
+		}
+		if (BindingMemo::MatchLevel() != 0) {
+			// Field by field: the structs have padding.
+			m_writer.bytes.clear();
+			IR::IoAll(m_writer, job.specialization);
+			job.fingerprint = XXH3_64bits(m_writer.bytes.data(), m_writer.bytes.size());
+		}
+		return true;
 	}
 
 	bool Read(uint64_t address, std::span<uint32_t> values, bool table) {
@@ -285,6 +299,7 @@ private:
 	}
 
 	IR::SrtWalkContext m_context;
+	IR::Writer         m_writer;
 	Job*               m_job = nullptr;
 };
 
@@ -1019,6 +1034,10 @@ bool Adopt(ProgramInfo& info, const IR::SrtRuntime& runtime, IR::ResourceSnapsho
 	}
 	Count(why);
 	return false;
+}
+
+uint64_t AttachedFingerprint(const ProgramInfo& info) {
+	return info.attached != nullptr ? info.attached->fingerprint : 0;
 }
 
 void Detach(ProgramInfo& info) {

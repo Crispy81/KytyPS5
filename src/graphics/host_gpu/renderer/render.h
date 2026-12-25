@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
+#include "graphics/host_gpu/renderer/stageMemo.h"
 #include "graphics/host_gpu/renderer/upscaler/upscaler.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
@@ -259,6 +260,9 @@ private:
 	// The current draw's targets; PrepareDrawRenderState resolves them again for each draw.
 	DrawTargets                           m_targets;
 	PreparedBindings                     m_compute_bindings;
+	// What was bound last: three vertex stages, pixel, compute. Null for other bindings.
+	[[nodiscard]] StageMemo* MemoOf(const PreparedBindings& prepared);
+	std::array<StageMemo, 5> m_stage_memos;
 	std::vector<ImageId>                  m_bound_images;
 	std::vector<vk::DescriptorImageInfo>  m_descriptor_images;
 	std::vector<vk::WriteDescriptorSet>   m_descriptor_writes;

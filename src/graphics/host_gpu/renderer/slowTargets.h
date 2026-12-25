@@ -28,7 +28,8 @@ struct Entry {
 	uint64_t    ns     = 0;
 	uint64_t    max_ns = 0;
 };
-inline std::map<std::tuple<uint64_t, const char*, const char*>, Entry> g_entries;
+using Entries = std::map<std::tuple<uint64_t, const char*, const char*>, Entry>;
+inline Entries g_entries;
 
 template <typename Describe>
 void Note(uint64_t address, uint64_t ns, Describe&& describe) {
@@ -44,10 +45,15 @@ void Note(uint64_t address, uint64_t ns, Describe&& describe) {
 	entry.max_ns = std::max(entry.max_ns, ns);
 }
 
-inline void Report(double seconds) {
+// The entries since the last call. GPU thread.
+[[nodiscard]] inline Entries Take() {
+	return std::exchange(g_entries, {});
+}
+
+// Any thread.
+inline void Report(const Entries& entries, double seconds) {
 	std::vector<std::pair<std::tuple<uint64_t, const char*, const char*>, Entry>> list(
-	    g_entries.begin(), g_entries.end());
-	g_entries.clear();
+	    entries.begin(), entries.end());
 	std::ranges::sort(list, [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
 	for (size_t i = 0; i < std::min<size_t>(list.size(), 6); i++) {
 		const auto& [key, entry] = list[i];

@@ -27,6 +27,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/slowDraws.h"
 #include "graphics/host_gpu/renderer/cache/specGuard.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/cache/traceCapture.h"
@@ -1148,6 +1149,7 @@ static bool AsyncSmallScenes() {
 
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
                                             DrawRenderState& state) {
+	SlowDraws::Mark(SlowDraws::Start);
 	ReportLostDraws();
 	m_context.GetImageHeap().BeginDraw();
 	{
@@ -1171,6 +1173,8 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		                     KeepDraw(buffer.GetRegisters()));
 		cache.GetGraphicsPrograms(buffer, state);
 	}
+	SlowDraws::NoteShaders(StageHash(state.vertex_info[0].stage), PixelHash(state), draw.index_count);
+	SlowDraws::Mark(SlowDraws::Programs);
 	if (const auto* pixel = state.ps_active ? state.ps_input_info.stage.module : nullptr; pixel != nullptr) {
 		m_context.GetBufferCache().NoteWork(pixel->info.shader_hash);
 	} else if (const auto* vertex = state.vertex_info[0].stage.module; vertex != nullptr) {
@@ -1668,6 +1672,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	std::array<PreparedBindings*, 4> descriptor_stages {};
 	uint32_t                         stage_count = 0;
 	KYTY_HOST_SCOPE("draw.execute");
+	SlowDraws::Mark(SlowDraws::Targets);
 	std::optional<::Common::HostProfile::Scope> phase;
 	static auto* const bindings_slot = ::Common::HostProfile::Register("draw.execute.bindings");
 	phase.emplace(bindings_slot);
@@ -1681,6 +1686,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	const auto stages = std::span {descriptor_stages.data(), stage_count};
 	PrepareGraphicsBindings(stages, m_targets);
+	SlowDraws::Mark(SlowDraws::Bindings);
 	static auto* const vertex_slot = ::Common::HostProfile::Register("draw.execute.vertex");
 	phase.reset();
 	phase.emplace(vertex_slot);
@@ -1728,6 +1734,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			scheduler.Wait(scheduler.CurrentTick());
 		}
 	}
+	SlowDraws::Mark(SlowDraws::Vertex);
 	static auto* const pipeline_slot = ::Common::HostProfile::Register("draw.execute.pipeline");
 	phase.reset();
 	phase.emplace(pipeline_slot);
@@ -1742,6 +1749,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	m_context.GetCommandScheduler().WaitForNewPipeline(pipeline.pipeline,
 	                                                   CommandScheduler::NewPipeline::Draw);
+	SlowDraws::Mark(SlowDraws::Pipeline);
 	static auto* const rest_slot = ::Common::HostProfile::Register("draw.execute.rest");
 	phase.reset();
 	phase.emplace(rest_slot);
@@ -1751,6 +1759,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	vk::ImageAspectFlags feedback_aspects;
 	const auto rendering = AcquireRenderTargets(buffer, m_targets.colors, m_targets.color_count,
 	                                            m_targets.depth, feedback_aspects, stages);
+	SlowDraws::Mark(SlowDraws::Attach);
 	vk::DeviceAddress task_params = 0;
 	if (mesh_task) {
 		const MeshTaskParams params {
@@ -1779,6 +1788,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		spec_guard->EmitGuard(buffer, m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream));
 	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eGraphics, pipeline, stages);
+	SlowDraws::Mark(SlowDraws::Commit);
 	// Resource preparation above, the image heap's upload in CommitBindings included, may finish
 	// and restart the scheduler. From this point onward, every operation targets the current
 	// command buffer, which holds the draw's descriptors, and cannot touch guest memory.
@@ -2021,6 +2031,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 		spec_guard->BeginWork();
 	}
 	KYTY_PROFILER_FUNCTION();
+	const SlowDraws::Draw                    slow_draw;
 	const ::Common::HostProfile::SampledDraw sampled;
 	KYTY_HOST_SCOPE("draw");
 
@@ -2117,6 +2128,7 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	if (auto* spec_guard = m_context.GetBufferCache().GetSpecGuard(); spec_guard != nullptr) {
 		spec_guard->BeginWork();
 	}
+	const SlowDraws::Draw                    slow_draw;
 	const ::Common::HostProfile::SampledDraw sampled;
 	KYTY_HOST_SCOPE("draw");
 	KYTY_PROFILER_FUNCTION();

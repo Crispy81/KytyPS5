@@ -18,6 +18,7 @@
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/bindingMemo.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/drawReuse.h"
@@ -3056,12 +3057,23 @@ ImageId TextureCache::FindImageFromRange(uint64_t address, uint64_t size, bool e
 	return selected;
 }
 
-vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
+vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc, vk::ImageView known) {
 	KYTY_HOST_SCOPE("tex.find-texture");
 	const bool reuse = DrawReuse::Enabled() && desc.type == BindingType::Texture;
 	if (reuse && CanReuseTexture(m_slot_images[id], desc)) {
-		return m_slot_images[id].FindView(desc.view_info);
+		if (known != nullptr && BindingMemo::BindLevel() == 1) {
+			BindingMemo::g_stats.views_kept++;
+			return known;
+		}
+		const auto view = m_slot_images[id].FindView(desc.view_info);
+		if (known == nullptr) {
+			BindingMemo::g_stats.views_full++;
+		} else {
+			(view == known ? BindingMemo::g_stats.views_kept : BindingMemo::g_stats.binds_wrong)++;
+		}
+		return view;
 	}
+	BindingMemo::g_stats.views_full++;
 	std::scoped_lock lock {m_lock};
 	auto&            image = m_slot_images[id];
 	TouchImage(image);
