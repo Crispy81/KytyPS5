@@ -231,9 +231,10 @@ void BlitHelper::ClearColorSlices(vk::CommandBuffer command, vk::Format format, 
 	write.descriptorCount = 1;
 	write.descriptorType  = vk::DescriptorType::eStorageBuffer;
 	write.pBufferInfo     = &buffer_info;
-	BindHelperPass(m_scheduler, command, vk::PipelineBindPoint::eGraphics,
-	               GetClearPipeline({samples, format}), m_clear_descriptor_layout,
-	               m_clear_pipeline_layout, 1, &write);
+	// Before the call: the first pipeline also makes the layouts, and arguments have no set order.
+	const auto pipeline = GetClearPipeline({samples, format});
+	BindHelperPass(m_scheduler, command, vk::PipelineBindPoint::eGraphics, pipeline,
+	               m_clear_descriptor_layout, m_clear_pipeline_layout, 1, &write);
 	command.pushConstants(m_clear_pipeline_layout, vk::ShaderStageFlagBits::eVertex, 0,
 	                      sizeof(values), values.data());
 	const vk::Viewport viewport {0.0f,
