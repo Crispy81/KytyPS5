@@ -45,8 +45,13 @@ namespace {
 std::mutex                     g_schedulers_mutex;
 std::vector<CommandScheduler*> g_schedulers;       // For ReportDeviceLost.
 std::unordered_set<uint64_t>   g_stored_pipelines; // By handle, filled at startup.
-std::mutex                            g_made_mutex;
-std::unordered_map<uint64_t, int64_t> g_pipelines_made; // By handle, SteadyMicroseconds.
+
+struct PipelineMade {
+	int64_t     time_us = 0; // SteadyMicroseconds.
+	std::string origin;
+};
+std::mutex                                 g_made_mutex;
+std::unordered_map<uint64_t, PipelineMade> g_pipelines_made; // By handle.
 
 int64_t SteadyMicroseconds() {
 	return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -857,11 +862,36 @@ void NoteStoredPipeline(vk::Pipeline pipeline) {
 	if (GpuMarkersRequested()) g_stored_pipelines.insert(PipelineHandle(pipeline));
 }
 
-void NotePipelineMade(vk::Pipeline pipeline) {
+void NotePipelineMade(vk::Pipeline pipeline, std::string origin) {
 	if (!GpuMarkersRequested()) return;
 	const auto       now = SteadyMicroseconds();
 	std::scoped_lock lock(g_made_mutex);
-	g_pipelines_made[PipelineHandle(pipeline)] = now;
+	g_pipelines_made[PipelineHandle(pipeline)] = {now, std::move(origin)};
+}
+
+const void* PipelineFeedback::Chain(const void* next, uint32_t stages) {
+	if (!GpuMarkersRequested()) return next;
+	m_asked                            = true;
+	m_info.pNext                       = next;
+	m_info.pPipelineCreationFeedback   = &m_whole;
+	m_info.pipelineStageCreationFeedbackCount = stages <= MaxStages ? stages : 0u;
+	m_info.pPipelineStageCreationFeedbacks    = m_stages.data();
+	return &m_info;
+}
+
+std::string PipelineFeedback::Origin() const {
+	if (!m_asked) return {};
+	const auto name = [](const vk::PipelineCreationFeedback& feedback) {
+		using Flag = vk::PipelineCreationFeedbackFlagBits;
+		if (!(feedback.flags & Flag::eValid)) return "unknown";
+		return feedback.flags & Flag::eApplicationPipelineCacheHit ? "from-cache" : "not-from-cache";
+	};
+	auto text = fmt::sprintf("%s took=%.2f-ms", name(m_whole),
+	                         static_cast<double>(m_whole.duration) / 1'000'000.0);
+	for (uint32_t i = 0; i < m_info.pipelineStageCreationFeedbackCount; i++) {
+		text += fmt::sprintf("%s%s", i == 0 ? " stages=" : ",", name(m_stages[i]));
+	}
+	return text;
 }
 
 void CommandScheduler::NoteGpuPipeline(vk::Pipeline pipeline, bool joined, bool pushed) {
@@ -873,7 +903,7 @@ void CommandScheduler::NoteGpuPipeline(vk::Pipeline pipeline, bool joined, bool 
 		first.record = m_gpu_trace_count.load();
 		std::scoped_lock lock(g_made_mutex);
 		if (const auto made = g_pipelines_made.find(handle); made != g_pipelines_made.end()) {
-			first.made_us = made->second;
+			first.made_us = made->second.time_us;
 		}
 	}
 	m_gpu_trace_pipeline = {handle, first.record, joined, pushed,
@@ -1072,6 +1102,11 @@ void CommandScheduler::DumpGpuWork(uint64_t failed_tick, uint64_t completed_tick
 				groups += fmt::sprintf(" made=%.1f-ms-before", static_cast<double>(p.age_us) / 1000.0);
 			}
 			if (p.stored) groups += " from-store";
+			std::scoped_lock lock(g_made_mutex);
+			if (const auto made = g_pipelines_made.find(p.handle);
+			    made != g_pipelines_made.end() && !made->second.origin.empty()) {
+				groups += " code=" + made->second.origin;
+			}
 		}
 		Log::WriteToConsoleAndLog(fmt::sprintf(
 		    "GPU TRACE: tick=%" PRIu64 " %s shader=0x%016" PRIx64

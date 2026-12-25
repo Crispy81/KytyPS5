@@ -11,6 +11,7 @@
 #include <source_location>
 #include <memory>
 #include <atomic>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <map>
@@ -38,8 +39,31 @@ void FrameDiffBoundary();
 // Names a pipeline rebuilt from the shader store at startup in the device-loss dump
 // (KYTY_GPU_MARKERS=1). Called before the GPU thread draws.
 void NoteStoredPipeline(vk::Pipeline pipeline);
-// Any thread: the driver just made this pipeline. The same dump tells how old it was when used.
-void NotePipelineMade(vk::Pipeline pipeline);
+// Any thread: the driver just made this pipeline. The same dump tells how old it was when used and,
+// with an origin, where its code came from.
+void NotePipelineMade(vk::Pipeline pipeline, std::string origin = {});
+
+// Asks the driver whether it compiled a pipeline or took it from the pipeline cache it was given
+// (KYTY_GPU_MARKERS=1; otherwise it changes nothing). Must outlive the creation call.
+class PipelineFeedback {
+public:
+	PipelineFeedback() = default;
+	KYTY_CLASS_NO_COPY(PipelineFeedback);
+
+	// The pNext chain to create the pipeline with. `stages` is its stage count.
+	[[nodiscard]] const void* Chain(const void* next, uint32_t stages);
+	// Empty when not asked. "not-from-cache" with a very short time points at the driver's own
+	// disk cache, which it does not report.
+	[[nodiscard]] std::string Origin() const;
+
+private:
+	static constexpr uint32_t MaxStages = 8;
+
+	bool                                                m_asked = false;
+	vk::PipelineCreationFeedback                        m_whole {};
+	std::array<vk::PipelineCreationFeedback, MaxStages> m_stages {};
+	vk::PipelineCreationFeedbackCreateInfo              m_info {};
+};
 
 // GPU thread: the submission being processed came from a guest compute queue (KYTY_GPU_PROFILE).
 inline bool g_guest_compute_queue = false;

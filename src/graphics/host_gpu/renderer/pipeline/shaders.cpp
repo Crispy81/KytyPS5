@@ -455,10 +455,20 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	pipeline_info.pDynamicState       = &state.dynamic;
 	pipeline_info.layout              = pipeline.pipeline_layout;
 
+	PipelineFeedback feedback;
+	pipeline_info.pNext = feedback.Chain(pipeline_info.pNext, shader_stage_count);
+
 	const auto result = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info,
 	                                                            nullptr, &pipeline.pipeline);
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
-	NotePipelineMade(pipeline.pipeline);
+	const auto origin = feedback.Origin();
+	if (!origin.empty()) {
+		LOGF("PipelineMade: 0x%" PRIx64 " vs=0x%016" PRIx64 " ps=0x%016" PRIx64 " %s %s\n",
+		     reinterpret_cast<uint64_t>(static_cast<VkPipeline>(pipeline.pipeline)),
+		     vertex.info.shader_hash, pixel != nullptr ? pixel->info.shader_hash : uint64_t {0},
+		     pipeline.uses_push_descriptors ? "pushed" : "bound", origin.c_str());
+	}
+	NotePipelineMade(pipeline.pipeline, origin);
 
 	graphics.device.destroyShaderModule(tess_control_shader_module, nullptr);
 	graphics.device.destroyShaderModule(tess_eval_shader_module, nullptr);
@@ -686,6 +696,9 @@ vk::Pipeline CreateComputePipeline(const GraphicContext& graphics, vk::PipelineL
 	info.stage  = comp_shader_stage_info;
 	info.layout = layout;
 
+	PipelineFeedback feedback;
+	info.pNext = feedback.Chain(info.pNext, 1);
+
 	vk::Pipeline pipeline = nullptr;
 	const auto   result =
 	    graphics.device.createComputePipelines(driver_cache, 1, &info, nullptr, &pipeline);
@@ -694,7 +707,7 @@ vk::Pipeline CreateComputePipeline(const GraphicContext& graphics, vk::PipelineL
 		return nullptr;
 	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
-	NotePipelineMade(pipeline);
+	NotePipelineMade(pipeline, feedback.Origin());
 	return pipeline;
 }
 

@@ -13,6 +13,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/computePipeline.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/helperPass.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
@@ -1493,7 +1494,11 @@ void PipelineCache::InitializeDriverCache() {
 		PipelineCacheLog("Vulkan pipeline cache: disabled (non-Release build)");
 		return;
 	}
-	m_driver_cache_path     = std::filesystem::path("_PipelineCache") / (title_id + ".bin");
+	// Pipelines made for a test of prepared shaders, joined halves or bound tables stay out of the
+	// file normal runs use: they have other layouts, and a card error followed runs that shared it.
+	const std::string test = std::string(PreparedPipelines::Requested() ? ".parts" : "") +
+	                         (BoundTablesEnabled() ? ".bound" : "");
+	m_driver_cache_path = std::filesystem::path("_PipelineCache") / (title_id + test + ".bin");
 	const auto path         = Common::PathToString(m_driver_cache_path);
 	const bool cache_exists = Common::File::IsFileExisting(m_driver_cache_path);
 	if (cache_exists) {
