@@ -1772,6 +1772,16 @@ struct PartialWriteStats {
 PartialWriteStats g_partial_writes;
 } // namespace
 
+// KYTY_PARTIAL_GPU_WRITES: a GPU write that starts inside an image, not at its first byte, also
+// makes the image upload again. A game that streams a texture in pieces copies most of them there.
+// 0: off, 1: copies and fills, 2: buffer writes by shaders too. Images the GPU wrote stay as they
+// are: their contents are newer than the bytes around the write.
+static uint64_t PartialGpuWritesLevel() {
+	static thread_local LiveSwitches::Cached<uint64_t> level(
+	    [] { return LiveSwitches::Number("KYTY_PARTIAL_GPU_WRITES", 0); });
+	return level.Value();
+}
+
 void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_offset,
                                KeptTexels* kept) {
 	auto& destination = image.depth_id ? m_slot_images[image.depth_id] : image;
@@ -3906,16 +3916,6 @@ uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
 		}
 	}
 	return tick;
-}
-
-// KYTY_PARTIAL_GPU_WRITES: a GPU write that starts inside an image, not at its first byte, also
-// makes the image upload again. A game that streams a texture in pieces copies most of them there.
-// 0: off, 1: copies and fills, 2: buffer writes by shaders too. Images the GPU wrote stay as they
-// are: their contents are newer than the bytes around the write.
-static uint64_t PartialGpuWritesLevel() {
-	static thread_local LiveSwitches::Cached<uint64_t> level(
-	    [] { return LiveSwitches::Number("KYTY_PARTIAL_GPU_WRITES", 0); });
-	return level.Value();
 }
 
 void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size, bool exact) {
