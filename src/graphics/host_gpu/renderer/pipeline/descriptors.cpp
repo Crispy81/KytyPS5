@@ -1100,13 +1100,14 @@ void RenderExecutor::InspectBindings(const ShaderStageRuntime& runtime,
 		}
 		const auto& image = m_context.GetTextureCache().GetImage(id);
 		LOGF("Inspect:   image[%u] %s id=%u addr=0x%010" PRIx64 " size=0x%" PRIx64
-		     " %s %ux%ux%u levels=%u layers=%u%s%s dwords:%s\n",
+		     " %s %ux%ux%u levels=%u layers=%u%s%s target=%d gpu-tick=%" PRIu64 " guest:%s dwords:%s\n",
 		     i, resource.written ? "rw" : "ro", static_cast<uint32_t>(id.index),
 		     image.info.data.address, image.info.data.size,
 		     vk::to_string(image.info.pixel_format).c_str(), image.info.extent.width,
 		     image.info.extent.height, image.info.extent.depth, image.info.resources.levels,
 		     image.info.resources.layers, image.IsGpuModified() ? " gpu" : "",
-		     image.IsCpuDirty() ? " cpu-dirty" : "", raw.c_str());
+		     image.IsCpuDirty() ? " cpu-dirty" : "", image.usage.render_target ? 1 : 0,
+		     image.tick_gpu_written, memory(image.info.data.address, 64).c_str(), raw.c_str());
 	}
 	for (uint32_t i = 0; i < program.info.samplers.size(); i++) {
 		const auto& value = snapshot.samplers[program.info.samplers[i].snapshot_index];

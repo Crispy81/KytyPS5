@@ -222,6 +222,7 @@ private:
 	void                      BindImage(ImageId id, bool storage);
 	void                      BindRenderTarget(ImageId id);
 	void                      ResetBindings();
+	void                      ReportLostDraws(); // KYTY_DROP_LOG
 	[[nodiscard]] bool        TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
 	                                                     const CommandBuffer&          buffer,
 	                                                     const uint32_t* user_sgpr = nullptr);

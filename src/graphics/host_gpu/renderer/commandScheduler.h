@@ -20,6 +20,7 @@
 #include <queue>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -37,6 +38,8 @@ void FrameDiffBoundary();
 // Names a pipeline rebuilt from the shader store at startup in the device-loss dump
 // (KYTY_GPU_MARKERS=1). Called before the GPU thread draws.
 void NoteStoredPipeline(vk::Pipeline pipeline);
+// Any thread: the driver just made this pipeline. The same dump tells how old it was when used.
+void NotePipelineMade(vk::Pipeline pipeline);
 
 // GPU thread: the submission being processed came from a guest compute queue (KYTY_GPU_PROFILE).
 inline bool g_guest_compute_queue = false;
@@ -67,6 +70,11 @@ public:
 	                 uint64_t b = 0, uint64_t c = 0);
 	// Describes the pipeline of the work marked next, for the same dump; needs KYTY_GPU_MARKERS=1.
 	void NoteGpuPipeline(vk::Pipeline pipeline, bool joined, bool pushed);
+	// KYTY_NEW_PIPELINE_WAIT=<sum>, off by default, to find why the first use of a pipeline can
+	// fail: before a pipeline is used for the first time, submit the work recorded so far and wait
+	// until the GPU has finished it. 1 draws, 2 dispatches. The current command buffer changes.
+	enum class NewPipeline : uint32_t { Draw = 1, Dispatch = 2 };
+	void WaitForNewPipeline(vk::Pipeline pipeline, NewPipeline use);
 	// KYTY_INDIRECT_ARGS_TRACE=1: copies the group counts of the last traced indirect dispatch
 	// into host memory on the GPU, so a device-loss dump can print what the GPU launched.
 	void TraceIndirectArgs(vk::CommandBuffer command, vk::Buffer source, uint64_t offset);
@@ -138,6 +146,11 @@ private:
 		bool     joined    = false;
 		bool     pushed    = false;
 		bool     stored    = false; // Rebuilt from the shader store at startup.
+		int64_t  age_us    = -1;    // Since the driver made it; -1 unknown.
+	};
+	struct GpuTraceFirstUse {
+		uint64_t record  = 0;
+		int64_t  made_us = -1;
 	};
 	struct GpuTraceEntry {
 		uint64_t tick, shader, secondary, a, b, c;
@@ -170,7 +183,8 @@ private:
 	std::vector<GpuTraceEntry>    m_gpu_trace = std::vector<GpuTraceEntry>(GpuTraceCapacity);
 	std::atomic<uint64_t>        m_gpu_trace_count {0}; // The dump can come from another thread.
 	GpuTracePipeline             m_gpu_trace_pipeline; // For the next record.
-	std::unordered_map<uint64_t, uint64_t> m_gpu_trace_first_use; // By pipeline handle.
+	std::unordered_map<uint64_t, GpuTraceFirstUse> m_gpu_trace_first_use; // By pipeline handle.
+	std::unordered_set<uint64_t> m_waited_pipelines; // WaitForNewPipeline: used before.
 	std::unique_ptr<Buffer>      m_indirect_args_ring;
 	std::unique_ptr<Buffer>      m_gpu_markers; // Records reached, records finished.
 	// GPU busy time from per-command-buffer timestamps, logged every five seconds.

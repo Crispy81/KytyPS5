@@ -1015,6 +1015,8 @@ static PipelineCache::Pipeline& FindComputePipeline(RenderContext&              
 		if ((tests & 4u) != 0) context.GetCommandScheduler().Finish();
 		DumpComputeIsa(context.GetGraphics(), pipeline.pipeline, input.stage.module->info.shader_hash);
 	}
+	context.GetCommandScheduler().WaitForNewPipeline(pipeline.pipeline,
+	                                                 CommandScheduler::NewPipeline::Dispatch);
 	return pipeline;
 }
 

@@ -44,6 +44,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -445,6 +446,7 @@ struct DrawCallInfo {
 	bool     indexed        = true;
 	uint32_t index_count    = 0;
 	uint32_t instance_count = 0;
+	uint64_t index_address  = 0; // For KYTY_DROP_LOG.
 
 	[[nodiscard]] const char* Name() const { return indexed ? "DrawIndex" : "DrawIndexAuto"; }
 };
@@ -855,6 +857,171 @@ static void NoteFrameDrop(const char* reason, const DrawCallInfo& draw, uint64_t
 	     FrameDiffFrame(), reason, shader, ps, draw.index_count, draw.instance_count);
 }
 
+// What a draw writes, from its registers: a paint has no depth test, so a game may draw it once
+// and keep the result; a depth-only draw has no colour target; the rest is scene geometry.
+enum class DrawPurpose : uint8_t { Paint, DepthOnly, Scene };
+
+static DrawPurpose PurposeOf(const HW::Context& regs) {
+	if (!regs.GetDepthControl().z_enable ||
+	    regs.GetDepthRenderTarget().z_info.format == Prospero::DepthFormat::kInvalid) {
+		return DrawPurpose::Paint;
+	}
+	return regs.GetRenderTarget(0).base.addr == 0 || regs.GetRenderTargetMask() == 0
+	           ? DrawPurpose::DepthOnly
+	           : DrawPurpose::Scene;
+}
+
+// KYTY_KEEP_DRAWS=<sum>, off by default: draws that wait for their shaders instead of being dropped
+// while a worker builds them. 1 paints, 2 depth-only draws. For passes a game draws only once.
+static bool KeepDraw(const HW::Context& regs) {
+	static thread_local LiveSwitches::Cached<uint64_t> kinds(
+	    [] { return LiveSwitches::Number("KYTY_KEEP_DRAWS", 0); });
+	const auto wanted = kinds.Value();
+	if (wanted == 0) return false;
+	switch (PurposeOf(regs)) {
+		case DrawPurpose::Paint: return (wanted & 1u) != 0;
+		case DrawPurpose::DepthOnly: return (wanted & 2u) != 0;
+		default: return false;
+	}
+}
+
+// KYTY_DROP_LOG=1: remembers every draw dropped because its shaders or pipeline were not ready,
+// forgets it once the same draw (shaders, target, indices) runs, and lists those that never came
+// back with the state of the image they should have filled. GPU thread only.
+struct LostDraw {
+	const char* reason = "";
+	DrawPurpose purpose {};
+	uint64_t    vertex = 0, pixel = 0;           // Guest addresses of the code.
+	uint64_t    vertex_hash = 0, pixel_hash = 0; // 0: not known yet.
+	uint64_t    target = 0, depth = 0;
+	uint32_t    width = 0, height = 0;
+	uint64_t    index_address = 0;
+	uint32_t    indices = 0, instances = 0;
+	uint32_t    drops    = 0;
+	bool        reported = false;
+	std::chrono::steady_clock::time_point last;
+};
+
+struct LostDraws {
+	std::unordered_map<uint64_t, LostDraw> draws;
+	uint64_t                               dropped = 0, recovered = 0, forgotten = 0;
+	std::array<uint32_t, 3>                listed {};
+	std::chrono::steady_clock::time_point  next_report;
+};
+
+static LostDraws& GetLostDraws() {
+	static LostDraws lost;
+	return lost;
+}
+
+static bool DropLogEnabled() {
+	static thread_local LiveSwitches::Flag enabled("KYTY_DROP_LOG");
+	return enabled.Value();
+}
+
+static LostDraw DescribeDraw(const CommandBuffer& buffer, const DrawCallInfo& draw) {
+	const auto& regs = buffer.GetRegisters();
+	const auto& vs   = buffer.GetShaders().GetVs();
+	const auto& rt   = regs.GetRenderTarget(0);
+	LostDraw    result;
+	result.purpose       = PurposeOf(regs);
+	result.vertex        = vs.es_regs.data_addr != 0 ? vs.es_regs.data_addr : vs.gs_regs.data_addr;
+	result.pixel         = buffer.GetShaders().GetPs().ps_regs.data_addr;
+	result.target        = rt.base.addr;
+	result.depth         = regs.GetDepthRenderTarget().z_write_base_addr;
+	result.width         = static_cast<uint32_t>(rt.attrib2.width) + 1u;
+	result.height        = static_cast<uint32_t>(rt.attrib2.height) + 1u;
+	result.index_address = draw.index_address;
+	result.indices       = draw.index_count;
+	result.instances     = draw.instance_count;
+	return result;
+}
+
+static uint64_t LostDrawKey(const LostDraw& draw) {
+	uint64_t key = 0xcbf29ce484222325ull;
+	for (const uint64_t value: {draw.vertex, draw.pixel, draw.target, draw.depth, draw.index_address,
+	                            uint64_t {draw.indices} << 32u | draw.instances}) {
+		key = (key ^ value) * 0x9e3779b97f4a7c15ull;
+		key ^= key >> 32u;
+	}
+	return key;
+}
+
+static void NoteDroppedDraw(const CommandBuffer& buffer, const DrawCallInfo& draw,
+                            const char* reason, uint64_t vertex_hash, uint64_t pixel_hash) {
+	if (!DropLogEnabled()) return;
+	auto& lost = GetLostDraws();
+	auto  info = DescribeDraw(buffer, draw);
+	lost.dropped++;
+	const auto key = LostDrawKey(info);
+	auto       it  = lost.draws.find(key);
+	if (it == lost.draws.end()) {
+		if (lost.draws.size() >= 20000u) {
+			lost.forgotten++;
+			return;
+		}
+		it = lost.draws.emplace(key, info).first;
+	}
+	auto& entry  = it->second;
+	entry.reason = reason;
+	if (vertex_hash != 0) entry.vertex_hash = vertex_hash;
+	if (pixel_hash != 0) entry.pixel_hash = pixel_hash;
+	entry.last = std::chrono::steady_clock::now();
+	entry.drops++;
+}
+
+static void NoteExecutedDraw(const CommandBuffer& buffer, const DrawCallInfo& draw) {
+	auto& lost = GetLostDraws();
+	if (lost.draws.empty()) return;
+	lost.recovered += lost.draws.erase(LostDrawKey(DescribeDraw(buffer, draw)));
+}
+
+void RenderExecutor::ReportLostDraws() {
+	if (!DropLogEnabled()) return;
+	auto&      lost = GetLostDraws();
+	const auto now  = std::chrono::steady_clock::now();
+	if (now < lost.next_report) return;
+	lost.next_report = now + std::chrono::seconds {10};
+	if (lost.dropped == 0) return;
+
+	static constexpr std::array<const char*, 3> names {"paint", "depth-only", "scene"};
+	static constexpr std::array<uint32_t, 3>    limits {1000u, 300u, 300u};
+	std::array<uint32_t, 3>                     waiting {};
+	auto&                                       textures = m_context.GetTextureCache();
+	std::string                                 lines;
+	for (auto& [key, draw]: lost.draws) {
+		const auto kind = static_cast<size_t>(draw.purpose);
+		waiting[kind]++;
+		const auto age = std::chrono::duration_cast<std::chrono::seconds>(now - draw.last).count();
+		if (draw.reported || age < 10 || lost.listed[kind] >= limits[kind]) continue;
+		draw.reported = true;
+		lost.listed[kind]++;
+		const auto address = draw.purpose == DrawPurpose::DepthOnly ? draw.depth : draw.target;
+		std::string images;
+		if (address != 0) {
+			std::scoped_lock lock {textures.m_lock};
+			textures.ForEachImageWithAddress(address, [&](ImageId, const Image& image) {
+				images += fmt::format(
+				    " [{} {}x{} levels={} gpu={} gpu-tick={} cpu-dirty={} in-tables={}]",
+				    vk::to_string(image.info.pixel_format), image.info.extent.width,
+				    image.info.extent.height, image.info.resources.levels,
+				    image.IsGpuModified() ? 1 : 0, image.tick_gpu_written,
+				    image.IsCpuDirty() ? 1 : 0, image.heap_refs.load(std::memory_order_relaxed));
+			});
+		}
+		lines += fmt::format(
+		    "LostDraw: {} {} drops={} idle={}s vs=0x{:x}/{:016x} ps=0x{:x}/{:016x} "
+		    "target=0x{:x} {}x{} depth=0x{:x} indices={}@0x{:x} instances={} image:{}\n",
+		    names[kind], draw.reason, draw.drops, age, draw.vertex, draw.vertex_hash, draw.pixel,
+		    draw.pixel_hash, draw.target, draw.width, draw.height, draw.depth, draw.indices,
+		    draw.index_address, draw.instances, images.empty() ? " none" : images);
+	}
+	LOGF("LostDraws: dropped %" PRIu64 " so far, %" PRIu64 " ran later, not run since: %u paint, "
+	     "%u depth-only, %u scene, %" PRIu64 " not kept\n",
+	     lost.dropped, lost.recovered, waiting[0], waiting[1], waiting[2], lost.forgotten);
+	if (!lines.empty()) LOGF("%s", lines.c_str());
+}
+
 // KYTY_FORCE_DEPTH_ALWAYS=<hex hash>[,...]: diagnostic, draws whose pixel shader has one of these
 // hashes use depth compare ALWAYS (depth write and stencil unchanged), to see what a draw that
 // fails its depth test would contribute.
@@ -972,6 +1139,7 @@ static bool AsyncSmallScenes() {
 
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
                                             DrawRenderState& state) {
+	ReportLostDraws();
 	m_context.GetImageHeap().BeginDraw();
 	{
 		KYTY_HOST_SCOPE("draw.programs");
@@ -990,7 +1158,8 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		// depth tested, which the feedback passes above never are.
 		const bool  small_scene = small_target && !full_screen && AsyncSmallScenes() &&
 		                         buffer.GetRegisters().GetDepthControl().z_enable;
-		cache.SetSyncCompile(full_screen || (small_target && !small_scene));
+		cache.SetSyncCompile(full_screen || (small_target && !small_scene) ||
+		                     KeepDraw(buffer.GetRegisters()));
 		cache.GetGraphicsPrograms(buffer, state);
 	}
 	if (const auto* pixel = state.ps_active ? state.ps_input_info.stage.module : nullptr; pixel != nullptr) {
@@ -1009,6 +1178,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	// Vertex programs the host cannot run are not compiled.
 	if (state.vertex_info[0].stage.module == nullptr) {
 		NoteFrameDrop("program", draw, 0, 0);
+		NoteDroppedDraw(buffer, draw, "program", 0, PixelHash(state));
 		return false;
 	}
 	if (SkippingWork(StageHash(state.vertex_info[0].stage)) || SkippingWork(PixelHash(state))) {
@@ -1548,8 +1718,12 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		// KYTY_ASYNC_PIPELINES: a worker is still creating it; this draw is dropped.
 		NoteFrameDrop("pipeline", draw, state.vertex_info[0].stage.module->info.shader_hash,
 		              state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0);
+		NoteDroppedDraw(buffer, draw, "pipeline", StageHash(state.vertex_info[0].stage),
+		                PixelHash(state));
 		return;
 	}
+	m_context.GetCommandScheduler().WaitForNewPipeline(pipeline.pipeline,
+	                                                   CommandScheduler::NewPipeline::Draw);
 	static auto* const rest_slot = ::Common::HostProfile::Register("draw.execute.rest");
 	phase.reset();
 	phase.emplace(rest_slot);
@@ -1773,6 +1947,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		                     state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0,
 		                     draw, emit.indirect, *args_buffer.first, args_buffer.second);
 	}
+	NoteExecutedDraw(buffer, draw);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
 	if (::Common::FreezeTrace::Enabled()) {
@@ -1898,7 +2073,8 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 		index_source.size      = expanded_indices.size() * sizeof(uint16_t);
 	}
 
-	const DrawCallInfo draw {true, args.index_count, args.instance_count};
+	const DrawCallInfo draw {true, args.index_count, args.instance_count,
+	                         reinterpret_cast<uint64_t>(args.index_addr)};
 	if (!PrepareDrawRenderState(buffer, draw, state)) {
 		ResetBindings();
 		return true;

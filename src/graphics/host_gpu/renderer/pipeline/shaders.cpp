@@ -5,6 +5,7 @@
 #include "gpu_blit_shaders/gpu_mesh_indirect_spv.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/computePipeline.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -457,6 +458,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	const auto result = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info,
 	                                                            nullptr, &pipeline.pipeline);
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	NotePipelineMade(pipeline.pipeline);
 
 	graphics.device.destroyShaderModule(tess_control_shader_module, nullptr);
 	graphics.device.destroyShaderModule(tess_eval_shader_module, nullptr);
@@ -644,6 +646,7 @@ vk::Pipeline JoinPipelineParts(const GraphicContext& graphics,
 	RequireVulkanSuccess(
 	    graphics.device.createGraphicsPipelines(nullptr, 1, &info, nullptr, &pipeline),
 	    "join pipeline parts");
+	NotePipelineMade(pipeline);
 	return pipeline;
 }
 
@@ -691,6 +694,7 @@ vk::Pipeline CreateComputePipeline(const GraphicContext& graphics, vk::PipelineL
 		return nullptr;
 	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	NotePipelineMade(pipeline);
 	return pipeline;
 }
 

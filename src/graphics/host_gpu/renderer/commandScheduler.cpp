@@ -45,6 +45,13 @@ namespace {
 std::mutex                     g_schedulers_mutex;
 std::vector<CommandScheduler*> g_schedulers;       // For ReportDeviceLost.
 std::unordered_set<uint64_t>   g_stored_pipelines; // By handle, filled at startup.
+std::mutex                            g_made_mutex;
+std::unordered_map<uint64_t, int64_t> g_pipelines_made; // By handle, SteadyMicroseconds.
+
+int64_t SteadyMicroseconds() {
+	return std::chrono::duration_cast<std::chrono::microseconds>(
+	           std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 uint64_t PipelineHandle(vk::Pipeline pipeline) {
 	return reinterpret_cast<uint64_t>(static_cast<VkPipeline>(pipeline));
@@ -850,12 +857,54 @@ void NoteStoredPipeline(vk::Pipeline pipeline) {
 	if (GpuMarkersRequested()) g_stored_pipelines.insert(PipelineHandle(pipeline));
 }
 
+void NotePipelineMade(vk::Pipeline pipeline) {
+	if (!GpuMarkersRequested()) return;
+	const auto       now = SteadyMicroseconds();
+	std::scoped_lock lock(g_made_mutex);
+	g_pipelines_made[PipelineHandle(pipeline)] = now;
+}
+
 void CommandScheduler::NoteGpuPipeline(vk::Pipeline pipeline, bool joined, bool pushed) {
 	if (!GpuMarkersRequested()) return;
-	const auto handle    = PipelineHandle(pipeline);
-	const auto first_use =
-	    m_gpu_trace_first_use.try_emplace(handle, m_gpu_trace_count.load()).first->second;
-	m_gpu_trace_pipeline = {handle, first_use, joined, pushed, g_stored_pipelines.contains(handle)};
+	const auto handle        = PipelineHandle(pipeline);
+	const auto [found, is_new] = m_gpu_trace_first_use.try_emplace(handle);
+	auto& first              = found->second;
+	if (is_new) {
+		first.record = m_gpu_trace_count.load();
+		std::scoped_lock lock(g_made_mutex);
+		if (const auto made = g_pipelines_made.find(handle); made != g_pipelines_made.end()) {
+			first.made_us = made->second;
+		}
+	}
+	m_gpu_trace_pipeline = {handle, first.record, joined, pushed,
+	                        g_stored_pipelines.contains(handle),
+	                        first.made_us >= 0 ? SteadyMicroseconds() - first.made_us : -1};
+}
+
+void CommandScheduler::WaitForNewPipeline(vk::Pipeline pipeline, NewPipeline use) {
+	static const uint32_t requested = [] {
+		const char* text = std::getenv("KYTY_NEW_PIPELINE_WAIT");
+		return text != nullptr ? static_cast<uint32_t>(std::strtoul(text, nullptr, 10)) : 0u;
+	}();
+	if ((requested & static_cast<uint32_t>(use)) == 0 || !pipeline ||
+	    !m_waited_pipelines.insert(PipelineHandle(pipeline)).second) {
+		return;
+	}
+	const auto begin = SteadyMicroseconds();
+	Wait(CurrentTick());
+	const auto end = SteadyMicroseconds();
+
+	static uint64_t waits     = 0;
+	static int64_t  waited_us = 0, longest_us = 0, logged_us = 0;
+	waits++;
+	waited_us += end - begin;
+	longest_us = std::max(longest_us, end - begin);
+	if (end - logged_us >= 5'000'000) {
+		logged_us = end;
+		LOGF("NewPipelineWait: %" PRIu64 " waits so far, %.1f ms together, longest %.1f ms\n",
+		     waits, static_cast<double>(waited_us) / 1000.0,
+		     static_cast<double>(longest_us) / 1000.0);
+	}
 }
 
 void CommandScheduler::MarkGpuWork(const char* kind, uint64_t shader, uint64_t secondary,
@@ -1019,6 +1068,9 @@ void CommandScheduler::DumpGpuWork(uint64_t failed_tick, uint64_t completed_tick
 			groups += p.first_use == i
 			              ? std::string(" NEW")
 			              : fmt::sprintf(" first-used=%" PRIu64 "-jobs-ago", i - p.first_use);
+			if (p.age_us >= 0) {
+				groups += fmt::sprintf(" made=%.1f-ms-before", static_cast<double>(p.age_us) / 1000.0);
+			}
 			if (p.stored) groups += " from-store";
 		}
 		Log::WriteToConsoleAndLog(fmt::sprintf(
