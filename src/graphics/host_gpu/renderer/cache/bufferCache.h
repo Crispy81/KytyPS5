@@ -143,6 +143,9 @@ public:
 	// A command-processor store, which its following commands see.
 	void NoteCommandWrite(uint64_t vaddr, uint64_t size, const void* data);
 	void NotePassedWait(uint64_t vaddr, uint32_t value);
+	// A store already in guest memory, beside GPU-written bytes of its page: the cached buffers
+	// take its bytes before their next use.
+	void PatchGpuPage(uint64_t vaddr, uint64_t size);
 	// KYTY_READ_ORIGIN=1: names the work whose write bindings are recorded next (a shader hash).
 	void NoteWork(uint64_t work) noexcept { m_origin_work = work; }
 	// The shader whose resources this thread reads from guest memory next, for the same log.

@@ -100,6 +100,22 @@ public:
 
 	void WaitForRewind(bool valid);
 
+	// What makes the command processor wait for deferred guest writes (KYTY_OCCLUSION_DEFER).
+	enum class GuestAccess : uint32_t {
+		WaitMemory,
+		WriteData,
+		Dma,
+		Predication,
+		Condition,
+		Semaphore,
+		Gds,
+		GpuBytes, // The write covers bytes only the host GPU has.
+		Count
+	};
+	// Before the command processor itself reads or writes guest memory: waits for the occlusion
+	// counters and labels over those bytes that are still to be written.
+	void SyncGuestWrites(uint64_t vaddr, uint64_t size, GuestAccess access);
+
 	template <typename T>
 	void WaitRegMem(uint32_t func, const T* addr, T ref, T mask, uint32_t wait_op);
 	void MemSemaphore(uint64_t* counter, bool signal, bool write);
@@ -120,6 +136,17 @@ public:
 private:
 	void ProcessPm4(Pm4Execution& execution);
 	void SuspendPm4();
+	struct GuestLabel {
+		uint64_t address = 0;
+		uint64_t size    = 0; // 4 or 8.
+		uint64_t value   = 0;
+	};
+	// Leaves the occlusion dumps so far, and the label after them, to be written once the host GPU
+	// has run the work before them. False when the caller has to write the label, now.
+	[[nodiscard]] bool DeferGuestWrites(const GuestLabel* label);
+	void               WaitGuestWrites(GuestAccess access);
+	void               ApplyGuestWrites();
+	void               PublishOcclusion();
 	void                CountDraw();
 	uint32_t            NumInstances();
 	const void*         IndexAddress(uint32_t first_index) const;

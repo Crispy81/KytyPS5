@@ -5207,6 +5207,12 @@ void BufferCache::TakeGpuBytes(uint64_t vaddr, uint64_t size, Unpublished& entry
 	m_gpu_modified_ranges.Subtract(vaddr, size);
 }
 
+void BufferCache::PatchGpuPage(uint64_t vaddr, uint64_t size) {
+	std::scoped_lock lock(m_cpu_patch_mutex);
+	m_cpu_patches.Add(vaddr, size);
+	m_cpu_patches_pending.store(true, std::memory_order_release);
+}
+
 void BufferCache::ApplyCpuPatches() {
 	if (!m_cpu_patches_pending.load(std::memory_order_acquire)) {
 		return;
