@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_COMMON_FREEZETRACE_H_
 
 #include <cstdint>
+#include <source_location>
 
 // KYTY_FREEZE_TRACE=1 (with KYTY_PERF_LOG): for every frame longer than half a second, logs what
 // the emulator's counters and the KYTY_HOST_PROFILE scopes added during that frame, and what the
@@ -15,6 +16,11 @@ inline constexpr uint64_t LongFrameNs = 500'000'000;
 inline constexpr uint64_t LateFrameNs = 25'000'000;
 
 [[nodiscard]] bool Enabled();
+// One slow piece of work, named in the next late frame's line: what (a literal), how long, how many
+// bytes, and a number that identifies it. Any thread; nothing without the switch.
+void NoteEvent(const char* what, uint64_t ns, uint64_t bytes = 0, uint64_t detail = 0);
+// A wait for the card, summed by the calling line for the next late frame's line. Any thread.
+void NoteWait(const std::source_location& where, bool gpu_thread, uint64_t ns);
 // After each flip, with the time since the previous one.
 void OnFlip(uint64_t frame_ns);
 

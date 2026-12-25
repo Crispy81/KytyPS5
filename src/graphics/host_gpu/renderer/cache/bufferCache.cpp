@@ -5,6 +5,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/copyPool.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/flightRecorder.h"
@@ -3553,7 +3554,11 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 	return UploadMemory(m_graphics, m_scheduler, m_staging_buffer, size, 16,
 	    vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eStorageBuffer,
 	    [&](uint8_t* mapped, uint64_t) {
-		if (!Libs::LibKernel::Memory::TryReadSparseBacking(vaddr, mapped, size)) {
+		KYTY_HOST_SCOPE("copy.guest-memory");
+		if (!::Common::CopyPool::Run(size, [&](uint64_t offset, uint64_t bytes) {
+			    return Libs::LibKernel::Memory::TryReadSparseBacking(vaddr + offset, mapped + offset,
+			                                                         bytes);
+		    })) {
 			// An image whose guest range is not (fully) mapped is uploaded as zeros instead of
 			// stopping the emulator (Uncharted PPSA05389 binds such images).
 			std::memset(mapped, 0, size);

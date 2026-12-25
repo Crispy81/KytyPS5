@@ -6,6 +6,7 @@
 #include "common/logging/log.h"
 #include "common/textureLoads.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cinttypes>
@@ -13,6 +14,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace Common::FreezeTrace {
@@ -76,7 +78,62 @@ struct Usual {
 	std::array<double, HostProfile::MaxSlots> scope_ns {};
 };
 
-void LogLate(uint64_t frame_ns, const Totals& now, const Totals& previous, const Usual& usual) {
+// What NoteEvent and NoteWait were told since the last flip.
+struct Notes {
+	struct Event {
+		const char* what   = nullptr;
+		uint64_t    ns     = 0;
+		uint64_t    bytes  = 0;
+		uint64_t    detail = 0;
+	};
+	struct Wait {
+		const char* file       = nullptr;
+		uint32_t    line       = 0;
+		bool        gpu_thread = false;
+		uint64_t    ns         = 0;
+		uint32_t    count      = 0;
+	};
+	std::array<Event, 16> events {};
+	std::array<Wait, 24>  waits {};
+	uint32_t              event_count = 0; // Those past the end are only counted.
+	uint32_t              wait_count  = 0;
+};
+std::mutex g_notes_mutex;
+Notes      g_notes;
+
+std::string Describe(Notes& notes) {
+	std::string line;
+	char        text[160];
+	const auto  waits = std::min<size_t>(notes.wait_count, notes.waits.size());
+	std::sort(notes.waits.begin(), notes.waits.begin() + static_cast<std::ptrdiff_t>(waits),
+	          [](const auto& a, const auto& b) { return a.ns > b.ns; });
+	line += "; card waits:";
+	for (size_t i = 0; i < std::min<size_t>(waits, 6); i++) {
+		const auto&      wait = notes.waits[i];
+		std::string_view file {wait.file};
+		if (const auto slash = file.find_last_of("/\\"); slash != std::string_view::npos) {
+			file.remove_prefix(slash + 1);
+		}
+		std::snprintf(text, sizeof(text), " %s%.*s:%u=%.1f/%u", wait.gpu_thread ? "" : "other:",
+		              static_cast<int>(file.size()), file.data(), wait.line,
+		              static_cast<double>(wait.ns) / 1e6, wait.count);
+		line += text;
+	}
+	line += "; events:";
+	for (size_t i = 0; i < std::min<size_t>(notes.event_count, notes.events.size()); i++) {
+		const auto& event = notes.events[i];
+		std::snprintf(text, sizeof(text), " %s=%.1fms/%" PRIu64 "KiB/%" PRIx64, event.what,
+		              static_cast<double>(event.ns) / 1e6, event.bytes >> 10u, event.detail);
+		line += text;
+	}
+	if (notes.event_count > notes.events.size()) {
+		line += " and " + std::to_string(notes.event_count - notes.events.size()) + " more";
+	}
+	return line;
+}
+
+void LogLate(uint64_t frame_ns, const Totals& now, const Totals& previous, const Usual& usual,
+             Notes& notes) {
 	std::string line;
 	char        text[128];
 	for (size_t i = 0; i < Items.size(); i++) {
@@ -102,6 +159,7 @@ void LogLate(uint64_t frame_ns, const Totals& now, const Totals& previous, const
 		              now.scope_count[i] - previous.scope_count[i]);
 		line += text;
 	}
+	line += Describe(notes);
 	LOGF("LateFrame: %.1f ms (%.1f):%s\n", static_cast<double>(frame_ns) / 1e6,
 	     usual.frame_ns / 1e6, line.c_str());
 }
@@ -116,6 +174,37 @@ bool Enabled() {
 	return enabled;
 }
 
+void NoteEvent(const char* what, uint64_t ns, uint64_t bytes, uint64_t detail) {
+	if (!Enabled()) {
+		return;
+	}
+	std::scoped_lock lock(g_notes_mutex);
+	const auto       index = g_notes.event_count++;
+	if (index < g_notes.events.size()) {
+		g_notes.events[index] = {what, ns, bytes, detail};
+	}
+}
+
+void NoteWait(const std::source_location& where, bool gpu_thread, uint64_t ns) {
+	if (!Enabled()) {
+		return;
+	}
+	const auto*      file = where.file_name();
+	const auto       line = static_cast<uint32_t>(where.line());
+	std::scoped_lock lock(g_notes_mutex);
+	for (uint32_t i = 0; i < g_notes.wait_count; i++) {
+		auto& wait = g_notes.waits[i];
+		if (wait.line == line && wait.gpu_thread == gpu_thread && wait.file == file) {
+			wait.ns += ns;
+			wait.count++;
+			return;
+		}
+	}
+	if (g_notes.wait_count < g_notes.waits.size()) {
+		g_notes.waits[g_notes.wait_count++] = {file, line, gpu_thread, ns, 1};
+	}
+}
+
 void OnFlip(uint64_t frame_ns) {
 	if (!Enabled()) {
 		return;
@@ -128,6 +217,11 @@ void OnFlip(uint64_t frame_ns) {
 	std::scoped_lock  lock(mutex);
 	Totals            now;
 	Read(now);
+	Notes notes;
+	{
+		std::scoped_lock notes_lock(g_notes_mutex);
+		notes = std::exchange(g_notes, {});
+	}
 	const bool        long_frame = frame_ns >= LongFrameNs && logged < 200;
 	if (long_frame) {
 		logged++;
@@ -166,13 +260,13 @@ void OnFlip(uint64_t frame_ns) {
 			              now.scope_count[i] - previous.scope_count[i]);
 			line += text;
 		}
-		LOGF("Freeze:   scopes:%s\n", line.c_str());
+		LOGF("Freeze:   scopes:%s%s\n", line.c_str(), Describe(notes).c_str());
 	}
 	const bool late = frame_ns >= LateFrameNs && usual.frame_ns != 0.0 &&
 	                  static_cast<double>(frame_ns) >= usual.frame_ns * 1.4;
 	if (late && !long_frame && late_logged < 1500) {
 		late_logged++;
-		LogLate(frame_ns, now, previous, usual);
+		LogLate(frame_ns, now, previous, usual, notes);
 	}
 	// A late frame counts for little, so a slower scene still becomes the usual one.
 	const double share = late ? 0.02 : 0.1;

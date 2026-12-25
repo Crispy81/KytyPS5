@@ -796,8 +796,14 @@ void RenderContext::RunGarbageCollector() {
 	}
 	m_image_heap.RunGarbageCollector();
 	m_texture_cache.ProcessDownloadImages();
-	m_texture_cache.RunGarbageCollector();
-	m_buffer_cache.RunGarbageCollector();
+	{
+		KYTY_HOST_SCOPE("gc.textures");
+		m_texture_cache.RunGarbageCollector();
+	}
+	{
+		KYTY_HOST_SCOPE("gc.buffers");
+		m_buffer_cache.RunGarbageCollector();
+	}
 	if (m_ray_tracing) {
 		m_ray_tracing->RunGarbageCollector();
 	}

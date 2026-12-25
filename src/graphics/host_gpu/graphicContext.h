@@ -30,7 +30,7 @@ bool KeepsFreed(Freed kind);
 // hard at (critical), from the driver's current budget.
 struct GcLevels {
 	uint64_t budget   = 0;
-	uint64_t used     = 0; // Without pooled images.
+	uint64_t used     = 0; // Without pooled images and the spare block.
 	uint64_t slack    = 0; // Free space inside the allocator's blocks, part of used.
 	uint64_t pressure = 0;
 	uint64_t critical = 0;
@@ -168,6 +168,8 @@ struct GraphicContext {
 	static void            NoteLargeRequest(uint64_t bytes);
 	[[nodiscard]] static uint64_t LargestRequest();
 	[[nodiscard]] GcLevels GetGcLevels() const;
+	// Each frame: how much memory pooled images and the spare block may take.
+	void                   UpdateMemoryRoom() const;
 	void                   DeleteImage(VulkanImage& image);
 
 	uint32_t screen_width  = 0;

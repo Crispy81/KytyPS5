@@ -37,7 +37,7 @@ struct Slot {
 // A prime, so a repeating pattern of draws does not always give the same ones.
 inline constexpr uint32_t SampleEvery = 17;
 
-inline constexpr size_t MaxSlots = 128;
+inline constexpr size_t MaxSlots = 192;
 inline constexpr uint64_t SlowNs = 20000;
 
 namespace Detail {
@@ -69,7 +69,7 @@ inline std::mutex                 g_mutex;
 }
 
 [[nodiscard]] constexpr bool IsLight(std::string_view name) {
-	constexpr std::array<std::string_view, 35> names {
+	constexpr std::array<std::string_view, 40> names {
 	    "targets.clear-gpu.image", "targets.clear-gpu.buffer", "targets.clear-gpu.check",
 	    "targets.clear-gpu.begin", "targets.clear-gpu.keys", "targets.clear-gpu.draw",
 	    "targets.clear-gpu", "targets.clear-wait", "targets.clear-cpu",
@@ -80,7 +80,8 @@ inline std::mutex                 g_mutex;
 	    "img.allocate",     "img.format-check", "img.pool-flush",
 	    "dispatch.program", "dispatch.bind.pipeline", "dispatch.bind.prepare",
 	    "dispatch.bind.find-buffers", "dispatch.bind.images", "dispatch.bind.buffers",
-	    "dispatch.bind.commit",   "buf.create", "buf.upload", "tex.upload"};
+	    "dispatch.bind.commit",   "buf.create", "buf.upload", "tex.upload",
+	    "tex.detile", "copy.guest-memory", "gc.textures", "gc.buffers", "gc.finish-write-backs"};
 	for (const auto light: names) {
 		if (light == name) {
 			return true;

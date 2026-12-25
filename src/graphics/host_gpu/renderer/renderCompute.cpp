@@ -11,6 +11,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/freezeTrace.h"
 #include "common/flightRecorder.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -1191,7 +1192,19 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	auto& pipeline = FindComputePipeline(m_context, input_info);
 	auto& bindings = m_compute_bindings;
 	begin_step(prepare_step);
+	const bool trace_prepare = ::Common::FreezeTrace::Enabled();
+	const auto prepare_start = trace_prepare ? std::chrono::steady_clock::now()
+	                                         : std::chrono::steady_clock::time_point {};
 	PrepareBindings(input_info.stage, bindings);
+	if (trace_prepare) {
+		const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                    std::chrono::steady_clock::now() - prepare_start)
+		                    .count();
+		if (ns >= 1000000) {
+			::Common::FreezeTrace::NoteEvent("compute-prepare", static_cast<uint64_t>(ns), 0,
+			                                 program.shader_hash);
+		}
+	}
 	if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
 		std::copy(std::begin(input_info.dispatch_threads_num), std::end(input_info.dispatch_threads_num),
 		          bindings.shader_data.begin() + program.bindings.dispatch_thread_dword);

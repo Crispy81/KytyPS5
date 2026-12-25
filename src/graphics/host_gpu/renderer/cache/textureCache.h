@@ -308,7 +308,9 @@ private:
 		}
 	}
 
-	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info, const char* path = "other");
+	// `overwritten`: the caller writes every texel next, so a pooled image needs no clear.
+	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info, const char* path = "other",
+	                                      bool overwritten = false);
 	// Diagnostics: the request behind the next image this thread creates.
 	static void NoteImageOrigin(const char* kind, const uint32_t* words, uint32_t count) noexcept;
 	void                      RegisterImage(ImageId id);
@@ -368,6 +370,9 @@ private:
 	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	                                                uint32_t metadata_base_layer);
 	void                        InitializeImage(ImageId id);
+	// False when the whole image has to be loaded.
+	[[nodiscard]] bool          UploadUnclearedLevels(ImageId                          id,
+	                                                  const vk::ImageSubresourceRange& range);
 	// Uploads only the layers CPU writes reached, keeping GPU-written layers.
 	[[nodiscard]] bool          UploadCpuDirtyLayers(ImageId id);
 	[[nodiscard]] bool          CanDownload(const Image& image) const;

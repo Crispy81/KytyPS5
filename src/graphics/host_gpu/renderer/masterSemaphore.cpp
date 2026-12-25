@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/freezeTrace.h"
 #include "common/hostProfile.h"
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -117,10 +118,11 @@ void MasterSemaphore::Wait(uint64_t tick, std::source_location where) {
 		EXIT("vkWaitSemaphores failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
 	}
 	if (Common::HostProfile::Enabled()) {
-		g_wait_profile.Add(where, static_cast<uint64_t>(
-		                              std::chrono::duration_cast<std::chrono::nanoseconds>(
-		                                  std::chrono::steady_clock::now() - start)
-		                                  .count()));
+		const auto ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                          std::chrono::steady_clock::now() - start)
+		                                          .count());
+		g_wait_profile.Add(where, ns);
+		Common::FreezeTrace::NoteWait(where, GuestGpu::IsGpuThread(), ns);
 	}
 	Refresh();
 }

@@ -5,6 +5,8 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 
 #include "common/liveSwitches.h"
+#include "common/copyPool.h"
+#include "common/freezeTrace.h"
 #include "common/flightRecorder.h"
 #include "common/faultProfile.h"
 #include "common/hostProfile.h"
@@ -737,7 +739,20 @@ ImageChurn& Churn() {
 }
 } // namespace
 
-ImageId TextureCache::InsertImage(const ImageInfo& info, const char* path) {
+// Read once at the start: set and not "0".
+static bool SwitchOn(const char* name) {
+	const char* text = std::getenv(name);
+	return text != nullptr && *text != '\0' && *text != '0';
+}
+
+// KYTY_SKIP_POOL_CLEAR=1: a pooled image that takes over a whole other image at once is not
+// cleared to zeros first.
+static bool SkipPoolClear() {
+	static const bool enabled = SwitchOn("KYTY_SKIP_POOL_CLEAR");
+	return enabled;
+}
+
+ImageId TextureCache::InsertImage(const ImageInfo& info, const char* path, bool overwritten) {
 	KYTY_HOST_SCOPE("tex.create-image");
 	if (ImageChurn::Enabled()) {
 		Churn().NoteCreate(info, path, m_gc_tick);
@@ -750,7 +765,9 @@ ImageId TextureCache::InsertImage(const ImageInfo& info, const char* path) {
 	                                    static_cast<uint32_t>(info.pixel_format),
 	                                id.index);
 	RegisterImage(id);
-	if (auto& backing = m_slot_images[id].backing; std::exchange(backing.recycled, false)) {
+	if (auto& backing = m_slot_images[id].backing;
+	    std::exchange(backing.recycled, false) &&
+	    !(overwritten && !(ImageAspectMask(backing.format) & vk::ImageAspectFlagBits::eStencil))) {
 		// A pooled image starts from zeros, like the new allocation it replaces.
 		auto&       image   = m_slot_images[id];
 		auto&       command = m_scheduler.Current();
@@ -1450,7 +1467,15 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		info.stencil      = cached.info.stencil;
 	}
 	info.htile_initial_clear  = false;
-	const auto replacement_id = InsertImage(info, "replacement");
+	// CopyImage below then writes every texel.
+	const bool overwritten =
+	    SkipPoolClear() && cached.backing.image != nullptr && !cached.IsBufferModified() &&
+	    !cached.IsCpuDirty() && cached.backing.samples == 1 && info.samples == 1 &&
+	    info.extent == cached.info.extent && info.resources == cached.info.resources &&
+	    info.resources.levels == 1 && !info.IsVolume() && !cached.info.IsVolume() &&
+	    cached.backing.extent == cached.info.extent &&
+	    cached.backing.layers == cached.info.resources.layers;
+	const auto replacement_id = InsertImage(info, "replacement", overwritten);
 	auto&      replacement    = m_slot_images[replacement_id];
 	replacement.usage         = cached.usage;
 	if (grow_depth && cached.info.HasStencil()) {
@@ -1816,7 +1841,10 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 		     image.backing.samples != 1)) {
 			EXIT("TextureCache: invalid color-attachment upload\n");
 		}
-		const auto linear = m_tiler.Detile(source.Handle(), source_offset, info);
+		const auto linear = [&] {
+			KYTY_HOST_SCOPE("tex.detile");
+			return m_tiler.Detile(source.Handle(), source_offset, info);
+		}();
 		const auto copies = info.BufferCopies(linear.offset);
 		destination.Upload(copies, linear.buffer, linear.offset, linear.size);
 		if (kept != nullptr) {
@@ -2262,25 +2290,9 @@ bool TextureCache::UploadCpuDirtyLayers(ImageId id) {
 	}
 	static std::atomic<uint32_t> logged {0};
 	if (logged.fetch_add(1, std::memory_order_relaxed) < 1500u) {
-		// Each uploaded layer as layer:nonfinite/max |value| of its 16-bit float guest words.
 		std::string detail;
-		const bool  half = info.pixel_format == vk::Format::eR16G16B16A16Sfloat;
-		std::vector<uint16_t> words(half ? static_cast<size_t>(stride / 2u) : 0u);
 		for (const auto layer: upload_layers) {
-			uint32_t bad = 0;
-			uint32_t max = 0;
-			if (half && Libs::LibKernel::Memory::CopySparseMemory(info.data.address + layer * stride,
-			                                                      words.data(), stride)) {
-				for (const auto word: words) {
-					const uint32_t magnitude = word & 0x7fffu;
-					if (magnitude >= 0x7c00u) {
-						bad++;
-					} else {
-						max = std::max(max, magnitude);
-					}
-				}
-			}
-			detail += fmt::format(" {}:{}/{:04x}", layer, bad, max);
+			detail += fmt::format(" {}", layer);
 		}
 		LOGF("LayerUpload: frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " %s %ux%u layers=%u-%u of %u"
 		     " +%u changed, kept GPU layers;%s\n",
@@ -3529,6 +3541,55 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 	return true;
 }
 
+// KYTY_CLEAR_UPLOAD=1: a clear of an image's first levels loads only the smaller ones from guest
+// memory. Those lie together at the start of the range, as a texture of their own.
+bool TextureCache::UploadUnclearedLevels(ImageId id, const vk::ImageSubresourceRange& range) {
+	static const bool enabled = SwitchOn("KYTY_CLEAR_UPLOAD");
+	auto&             image   = m_slot_images[id];
+	ImageInfo         rest;
+	if (!enabled || range.aspectMask != vk::ImageAspectFlagBits::eColor || range.baseMipLevel != 0 ||
+	    range.baseArrayLayer != 0 || range.layerCount != image.backing.layers || image.depth_id ||
+	    image.zero_init || image.backing.samples != 1 || image.info.IsDepth() ||
+	    image.info.metadata.compression != VideoOutCompression::Uncompressed ||
+	    image.backing.mip_levels != image.info.resources.levels ||
+	    FindKeptTexels(image) != nullptr || !image.info.WithoutLevels(range.levelCount, rest)) {
+		return false;
+	}
+	KYTY_HOST_SCOPE("tex.upload");
+	if (TextureTrace::Active()) {
+		TextureTrace::Log("upload-uncleared-levels", "", m_gc_tick, id, image);
+	}
+	const auto [source, source_offset] =
+	    m_buffer_cache.ObtainBufferForImage(rest.data.address, rest.data.size);
+	if (source == nullptr) {
+		EXIT("TextureCache: failed to obtain image upload source\n");
+	}
+	m_buffer_cache.FlightImageLoad(rest.data.address, rest.data.size, *source);
+	const auto linear = m_tiler.Detile(source->Handle(), source_offset, rest);
+	auto       copies = rest.BufferCopies(linear.offset);
+	for (auto& copy: copies) {
+		copy.imageSubresource.mipLevel += range.levelCount;
+	}
+	image.Upload(copies, linear.buffer, linear.offset, linear.size);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
+	image.ClearBufferModified();
+	image.RefreshComplete();
+	static uint64_t count = 0; // Under m_lock.
+	static uint64_t saved = 0;
+	count++;
+	saved += image.info.data.size - rest.data.size;
+	if (count <= 32u || count % 1024u == 0) {
+		LOGF("ClearUpload: frame=%" PRIu64 " id=%u addr=0x%016" PRIx64 " %s %ux%u mips=%u: loaded %" PRIu64
+		     " of %" PRIu64 " KiB, %u cleared levels left out; since the start %" PRIu64 " times, %" PRIu64
+		     " MiB\n",
+		     m_gc_tick, id.index, image.info.data.address,
+		     vk::to_string(image.info.pixel_format).c_str(), image.info.extent.width,
+		     image.info.extent.height, image.info.resources.levels, rest.data.size >> 10u,
+		     image.info.data.size >> 10u, range.levelCount, count, saved >> 20u);
+	}
+	return true;
+}
+
 void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format format,
                               const vk::ImageSubresourceRange& range, const vk::ClearValue& clear) {
 	auto& image = m_slot_images[id];
@@ -3547,7 +3608,8 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 	                               range.baseArrayLayer == 0 && range.layerCount == layers;
 	const bool full_image = range.aspectMask == aspects && full_subresources;
 	TrackImage(id);
-	if (!full_image && (image.IsBufferModified() || image.IsCpuDirty())) {
+	if (!full_image && (image.IsBufferModified() || image.IsCpuDirty()) &&
+	    !UploadUnclearedLevels(id, range)) {
 		InitializeImage(id);
 		if (image.info.samples == 1 && (image.IsBufferModified() || image.IsCpuDirty())) {
 			EXIT("TextureCache: image clear retained guest ownership\n");
@@ -3911,8 +3973,14 @@ bool TextureCache::DownloadImageMemory(ImageId id, std::shared_ptr<Eviction> evi
 	                             image.gpu_write_serial, 0, eviction ? 1 : 0);
 	auto download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)
 	                    .MapDownload(range.size, std::max<uint64_t>(image.info.bytes_per_block, 4));
-	if (!LibKernel::Memory::TryReadBacking(range.address, download.mapped, range.size)) {
-		return false;
+	{
+		KYTY_HOST_SCOPE("copy.guest-memory");
+		if (!Common::CopyPool::Run(range.size, [&](uint64_t offset, uint64_t bytes) {
+			    return LibKernel::Memory::TryReadBacking(range.address + offset,
+			                                             download.mapped + offset, bytes);
+		    })) {
+			return false;
+		}
 	}
 	std::vector<uint8_t> before;
 	if (!eviction &&
@@ -4497,11 +4565,13 @@ bool TextureCache::IsSuperseded(const Image& owner) {
 // KYTY_LATE_GC: free nothing while there is room, then the least recently used images until enough
 // memory is on its way back. The driver's figure only drops once the GPU is done with an image, so
 // images already freed or being written back count as gone.
+// KYTY_GRADUAL_GC=1: while memory is only a little short, a frame frees less.
 void TextureCache::CollectLate(uint64_t tick, const GcLevels& levels) {
+	static const bool gradual = SwitchOn("KYTY_GRADUAL_GC");
 	struct Stats {
 		std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
 		uint64_t frames = 0, pressured = 0, critical = 0, short_of = 0, freed = 0, freed_bytes = 0,
-		         written_back = 0, superseded = 0, peak = 0;
+		         written_back = 0, superseded = 0, peak = 0, gentle = 0;
 	};
 	static Stats stats; // Under m_lock.
 	const auto   underway = m_pending_free_bytes + m_eviction_bytes;
@@ -4522,12 +4592,20 @@ void TextureCache::CollectLate(uint64_t tick, const GcLevels& levels) {
 		}
 		uint64_t gained = 0;
 		// Each image can cost a write-back, so one frame does not take them all.
-		size_t               deletions = critical ? 256 : 64;
+		// Halfway to the critical level, small amounts were not enough.
+		const bool gentle = gradual && !critical &&
+		                    used < levels.pressure +
+		                               (levels.critical - std::min(levels.critical, levels.pressure)) / 2;
+		stats.gentle += gentle ? 1u : 0u;
+		constexpr uint64_t   GentleFrees      = uint64_t {32} << 20u;
+		constexpr uint64_t   GentleWriteBacks = uint64_t {8} << 20u;
+		uint64_t             written          = 0;
+		size_t               deletions = critical ? 256 : gentle ? 16 : 64;
 		std::vector<ImageId> candidates;
 		m_lru_cache.ForEachItemBelow(tick - std::min<uint64_t>(2, tick),
 		                             [&](ImageId id) { candidates.push_back(id); });
 		for (const auto id: candidates) {
-			if (deletions == 0 || gained >= wanted) {
+			if (deletions == 0 || gained >= wanted || (gentle && gained >= GentleFrees)) {
 				break;
 			}
 			auto* owner = m_slot_images.try_get(id);
@@ -4558,11 +4636,17 @@ void TextureCache::CollectLate(uint64_t tick, const GcLevels& levels) {
 					    m_eviction_bytes + owner->info.data.size > MaxEvictionBytes) {
 						continue;
 					}
+					// One of any size, so that a large image goes too.
+					if (gentle && written != 0 &&
+					    written + owner->info.data.size > GentleWriteBacks) {
+						continue;
+					}
 					auto eviction           = std::make_shared<Eviction>();
 					eviction->range         = owner->info.data;
 					eviction->tick_accessed = owner->tick_accessed_last;
 					if (DownloadImageMemory(id, eviction)) {
 						// FinishEvictions frees it when the copy is there.
+						written += eviction->range.size;
 						m_eviction_bytes += eviction->range.size;
 						m_evictions.emplace(id, std::move(eviction));
 						--deletions;
@@ -4593,11 +4677,11 @@ void TextureCache::CollectLate(uint64_t tick, const GcLevels& levels) {
 	}
 	LOGF("LateGc: budget %" PRIu64 " MiB, used %" PRIu64 " (peak %" PRIu64 ", block space %" PRIu64
 	     "), frees from %" PRIu64 ", hard from %" PRIu64 ", on its way %" PRIu64 " MiB | frames %" PRIu64
-	     ": pressure %" PRIu64 ", hard %" PRIu64 ", not enough %" PRIu64
+	     ": pressure %" PRIu64 " (gentle %" PRIu64 "), hard %" PRIu64 ", not enough %" PRIu64
 	     " | freed %.1f/s %.1f MiB/s (superseded %.1f/s), written back first %.1f/s\n",
 	     levels.budget >> 20u, levels.used >> 20u, stats.peak >> 20u, levels.slack >> 20u,
 	     levels.pressure >> 20u, levels.critical >> 20u, underway >> 20u, stats.frames, stats.pressured,
-	     stats.critical, stats.short_of, static_cast<double>(stats.freed) / seconds,
+	     stats.gentle, stats.critical, stats.short_of, static_cast<double>(stats.freed) / seconds,
 	     static_cast<double>(stats.freed_bytes) / 1048576.0 / seconds,
 	     static_cast<double>(stats.superseded) / seconds,
 	     static_cast<double>(stats.written_back) / seconds);
@@ -4607,7 +4691,11 @@ void TextureCache::CollectLate(uint64_t tick, const GcLevels& levels) {
 void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;
-	FinishEvictions();
+	{
+		KYTY_HOST_SCOPE("gc.finish-write-backs");
+		FinishEvictions();
+	}
+	m_graphics.UpdateMemoryRoom();
 	if (!m_kept_texels.empty()) {
 		CollectKeptTexels();
 	}

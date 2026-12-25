@@ -6,6 +6,7 @@
 #include "common/common.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/freezeTrace.h"
 #include "common/flightRecorder.h"
 #include "common/liveSwitches.h"
 #include "common/logging/log.h"
@@ -39,6 +40,7 @@
 #include <atomic>
 #include "kernel/memory.h"
 
+#include <chrono>
 #include <cinttypes>
 #include <mutex>
 #include <unordered_set>
@@ -1203,6 +1205,8 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	prepared.samplers.clear();
 	prepared.shader_data.clear();
 	auto& resolve_cache = m_context.GetResolveCache();
+	// Compute only: a draw's slow parts are in its SlowDraw line.
+	const bool trace = &prepared == &m_compute_bindings && ::Common::FreezeTrace::Enabled();
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
 		auto& image = prepared.images[i];
 		if (program.info.images[i].heap) {
@@ -1215,7 +1219,18 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		    source.value != snapshot.images[i] ||
 		    !resolve_cache.Reuse(image.image_id, image.desc.stamp)) {
 			source       = {snapshot.images[i], runtime.module->id};
+			const auto start = trace ? std::chrono::steady_clock::now()
+			                         : std::chrono::steady_clock::time_point {};
 			auto binding = ResolveTexture(program.info.images[i], snapshot.images[i]);
+			if (trace) {
+				const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+				                    std::chrono::steady_clock::now() - start)
+				                    .count();
+				if (ns >= 1000000) {
+					::Common::FreezeTrace::NoteEvent("compute-image", static_cast<uint64_t>(ns), 0,
+					                                 binding.desc.info.data.address);
+				}
+			}
 			binding.mip_views.swap(image.mip_views);
 			binding.mip_views.clear();
 			image = std::move(binding);
