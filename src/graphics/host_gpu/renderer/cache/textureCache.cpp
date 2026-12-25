@@ -2449,6 +2449,24 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 					return BeginColorRendering(image, view.format, view.base_level, image_first, count,
 					                           nullptr, command);
 				}();
+				// KYTY_CLEAR_DRAW=1: targets of several slices, such as fog volumes, take one draw
+				// over all of them. Below, 64 slices of up to 5 keys each took 0.43 ms of CPU time.
+				constexpr uint32_t                     DrawSlices = 4;
+				static thread_local LiveSwitches::Flag clear_draw("KYTY_CLEAR_DRAW");
+				if (count >= DrawSlices && clear_draw.Value() &&
+				    BlitHelper::CanClearColorSlices(view.format)) {
+					KYTY_HOST_SCOPE("targets.clear-gpu.draw");
+					SlowTargets::g_clear = "gpu-draw";
+					std::array<vk::ClearColorValue, TileManager::ColorClearSlots> colors {};
+					for (uint32_t key = 0; key < colors.size(); key++) {
+						colors[key] = clears[key].clearValue.color;
+					}
+					m_blit_helper.ClearColorSlices(command, view.format, image.backing.samples,
+					                               area, count, predicates, colors);
+					command.endRendering();
+					CommitGpuWrite(image);
+					return;
+				}
 				KYTY_HOST_SCOPE("targets.clear-gpu.keys");
 				vk::ClearRect rect {.rect = area, .layerCount = 1};
 				for (uint32_t slice = 0; slice < count; slice++) {

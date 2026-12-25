@@ -423,6 +423,8 @@ add_gpu_blit_shader(gpu_bvh_walk gpu_bvh_mirror.comp -DWALK=1)
 add_gpu_blit_shader(gpu_spec_guard gpu_spec_guard.comp)
 add_gpu_blit_shader(gpu_htile_from_depth gpu_htile_from_depth.comp)
 add_gpu_blit_shader(gpu_depth_from_htile gpu_depth_from_htile.frag)
+add_gpu_blit_shader(gpu_color_clear_vertex gpu_color_clear.vert)
+add_gpu_blit_shader(gpu_color_clear_fragment gpu_color_clear.frag)
 # At SPIR-V 1.6 glslang declares a task shader's workgroup size with LocalSizeId, which needs maintenance4.
 add_gpu_blit_shader(gpu_mesh_indirect gpu_mesh_indirect.task --target-env spirv1.5)
 list(APPEND kyty_emulator_src ${gpu_blit_shader_headers})
