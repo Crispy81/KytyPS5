@@ -687,6 +687,17 @@ bool CopyImageRestoreEnabled() {
 	return enabled;
 }
 
+// KYTY_COPY_IMAGE_GUEST (default on; 0 for the old way): a copy into a GPU-written image also puts its
+// bytes in guest memory. The image alone is not enough: when the game reuses its memory, the image is
+// dropped and the next texture there loads from guest memory (Jedi: Fallen Order, jfo_flight1).
+bool CopyImageGuestEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_COPY_IMAGE_GUEST");
+		return text == nullptr || *text == '\0' || *text != '0';
+	}();
+	return enabled;
+}
+
 // GPU thread: its own reads of GPU-written memory (KYTY_DIRECT_READ).
 struct DirectReadStats {
 	uint64_t pages = 0, exact = 0, bytes = 0, ns = 0; // Made (or, at level 2, possible).
@@ -706,6 +717,8 @@ struct CopyBufferStats {
 	uint64_t                opened = 0, open_ns = 0, copy_ns = 0, pages = 0, faults = 0;
 	std::array<uint64_t, 4> counts {}, bytes {}; // Up to a page, 64 KiB, 1 MiB, larger.
 	uint64_t                alias = 0, alias_refused = 0;
+	// KYTY_COPY_IMAGE_GUEST.
+	uint64_t to_guest = 0, to_guest_bytes = 0, to_guest_ns = 0, to_guest_readbacks = 0;
 	uint64_t                fills = 0, fill_bytes = 0, fill_ns = 0, fill_alias = 0;
 	// Sampled copies are compared around the copy, which warms the caches: timed apart.
 	uint64_t sampled = 0, sampled_ns = 0, sampled_bytes = 0, same_bytes = 0;
@@ -3614,6 +3627,9 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	if (src_memory && dst_memory && !IsRegionRegistered(dst_vaddr, size) &&
 	    m_texture_cache.CopyToImage(dst_vaddr, src_vaddr, size)) {
 		g_copy_buffer_stats.to_image++;
+		if (CopyImageGuestEnabled()) {
+			CopyImageBytesToGuest(dst_vaddr, src_vaddr, size);
+		}
 		FlightCopy("copy-into-image", dst_vaddr, src_vaddr, size);
 		return;
 	}
@@ -3757,6 +3773,40 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 			FlightCardHash("copy-card-bytes", *dst, dst_vaddr, size, src_vaddr, hash, nullptr);
 			FlightRemember(dst_vaddr, src_vaddr, size, std::move(hash));
 		}
+	}
+}
+
+void BufferCache::CopyImageBytesToGuest(uint64_t dst, uint64_t src, uint64_t size) {
+	auto&      stats   = g_copy_buffer_stats;
+	auto&      context = m_scheduler.Context();
+	const auto start   = std::chrono::steady_clock::now();
+	// CopyToImage takes no source under a GPU-written image, but a buffer may hold newer bytes.
+	const bool readback = IsRegionGpuModified(src, size);
+	if (readback) {
+		ReadMemory(src, size, false, "copy-into-image");
+	}
+	// Bytes still on their way to either side land first: an older write-back of the image must not
+	// replace the copy.
+	(void)context.WaitWriteBacks(src, size);
+	WaitInflightPublished(src, size);
+	(void)context.WaitWriteBacks(dst, size);
+	WaitInflightPublished(dst, size);
+	// Through the alias, so that the image stays tracked and keeps what the GPU drew elsewhere in it.
+	const bool copied = LibKernel::Memory::TryCopyBacking(dst, src, size);
+	if (copied) {
+		stats.to_guest++;
+		stats.to_guest_bytes += size;
+		NoteCommandWrite(dst, size, nullptr);
+	}
+	stats.to_guest_readbacks += readback ? 1u : 0u;
+	stats.to_guest_ns += NsSince(start);
+	// The first copies, and separately the first refusals: those bytes are only in the image.
+	static uint32_t logged = 0, refused = 0;
+	if (copied ? logged < 64u : refused < 64u) {
+		(copied ? logged : refused)++;
+		LOGF("CopyIntoImage: dst=0x%016" PRIx64 " src=0x%016" PRIx64 " size=0x%" PRIx64
+		     " source newer on the card %d, guest memory %s\n",
+		     dst, src, size, readback ? 1 : 0, copied ? "written" : "NOT WRITTEN");
 	}
 }
 
@@ -4295,6 +4345,13 @@ void BufferCache::ReportCopyBuffer(double seconds) {
 	     rate(s.opened), rate(s.open_ns) / 1e6, rate(s.counts[0]), mib(s.bytes[0]), rate(s.counts[1]),
 	     mib(s.bytes[1]), rate(s.counts[2]), mib(s.bytes[2]), rate(s.counts[3]), mib(s.bytes[3]),
 	     rate(s.on_gpu), mib(s.gpu_bytes), rate(s.to_image));
+	if (s.to_image != 0) {
+		LOGF("CopyIntoImage: guest %d, copies %" PRIu64 ", also in guest memory %" PRIu64
+		     " (%.1f MiB) taking %.2f ms, source read back %" PRIu64 "\n",
+		     CopyImageGuestEnabled() ? 1 : 0, s.to_image, s.to_guest,
+		     static_cast<double>(s.to_guest_bytes) / 1048576.0,
+		     static_cast<double>(s.to_guest_ns) / 1e6, s.to_guest_readbacks);
+	}
 	const auto percent = [](uint64_t part, uint64_t whole) {
 		return whole == 0 ? 0.0 : 100.0 * static_cast<double>(part) / static_cast<double>(whole);
 	};
