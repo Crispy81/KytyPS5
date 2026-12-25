@@ -2426,18 +2426,30 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 					     desc.info.data.address, keys, count);
 				}
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::ColorMetadataChecks);
-				InitializeImage(id);
+				{
+					KYTY_HOST_SCOPE("targets.clear-gpu.image");
+					InitializeImage(id);
+				}
 				const bool expand = desc.type != BindingType::VideoOut;
-				const auto [buffer, offset] =
-				    m_buffer_cache.ObtainBuffer(viewed.address, viewed.size, expand);
-				const auto predicates = m_tiler.CheckColorClear(
-				    {buffer->Handle(), offset, viewed.size}, slice_size, count, keys, expand);
+				const auto [buffer, offset] = [&] {
+					KYTY_HOST_SCOPE("targets.clear-gpu.buffer");
+					return m_buffer_cache.ObtainBuffer(viewed.address, viewed.size, expand);
+				}();
+				const auto predicates = [&, metadata = buffer->Handle(), start = offset] {
+					KYTY_HOST_SCOPE("targets.clear-gpu.check");
+					return m_tiler.CheckColorClear({metadata, start, viewed.size}, slice_size, count,
+					                               keys, expand);
+				}();
 				for (uint32_t slice = 0; slice < count && expand; slice++) {
 					m_buffer_cache.MarkColorMetadataChecked(run(slice), mip.size, keys);
 				}
 				const auto command = m_scheduler.Current().Handle();
-				const auto area    = BeginColorRendering(image, view.format, view.base_level,
-				                                         image_first, count, nullptr, command);
+				const auto area    = [&] {
+					KYTY_HOST_SCOPE("targets.clear-gpu.begin");
+					return BeginColorRendering(image, view.format, view.base_level, image_first, count,
+					                           nullptr, command);
+				}();
+				KYTY_HOST_SCOPE("targets.clear-gpu.keys");
 				vk::ClearRect rect {.rect = area, .layerCount = 1};
 				for (uint32_t slice = 0; slice < count; slice++) {
 					rect.baseArrayLayer = slice;

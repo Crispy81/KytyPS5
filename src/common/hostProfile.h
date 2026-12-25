@@ -69,7 +69,9 @@ inline std::mutex                 g_mutex;
 }
 
 [[nodiscard]] constexpr bool IsLight(std::string_view name) {
-	constexpr std::array<std::string_view, 29> names {
+	constexpr std::array<std::string_view, 34> names {
+	    "targets.clear-gpu.image", "targets.clear-gpu.buffer", "targets.clear-gpu.check",
+	    "targets.clear-gpu.begin", "targets.clear-gpu.keys",
 	    "targets.clear-gpu", "targets.clear-wait", "targets.clear-cpu",
 	    "targets.color-miss", "targets.depth-miss",
 	    "gpu.process",      "draw",          "draw.execute", "draw.programs", "draw.targets",
