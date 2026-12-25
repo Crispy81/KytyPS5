@@ -68,6 +68,13 @@ struct State {
 	VkDevice                device = VK_NULL_HANDLE;
 	std::array<Kind, 32>    kinds {};
 	uint32_t                limit    = 0; // How many spares there is room for.
+	std::chrono::steady_clock::time_point short_since {}; // Zero while there is room for `limit`.
+	std::chrono::steady_clock::time_point dropped {};     // Zero until the first time.
+	std::chrono::seconds                  pause {0};      // From then until more are made.
+	std::chrono::steady_clock::time_point reported {};
+	uint64_t                              made   = 0;
+	uint64_t                              drops  = 0;
+	uint64_t                              lines  = 0; // `taken` + `missed` + `made` + `drops` reported.
 	bool                    stopping = false;
 	std::thread             helper;
 	// Blocks handed out that are mapped already, until the allocator maps or frees them.
@@ -168,6 +175,7 @@ void Help() {
 		}
 		lock.lock();
 		if (result == VK_SUCCESS) {
+			state.made++;
 			kind.spare       = memory;
 			kind.pointer     = pointer;
 			kind.spare_shape = shape;
@@ -312,26 +320,77 @@ void Stop() {
 	state.block_size = 0;
 }
 
-void Update(uint64_t room) {
+namespace {
+// Under the state's mutex: fewer spares from now on, and longer until there are more each time they
+// did not last a minute.
+void Drop(State& state, uint32_t limit, std::chrono::steady_clock::time_point now) {
+	using namespace std::chrono_literals;
+	if (limit >= state.limit) {
+		return;
+	}
+	const bool again  = state.dropped != std::chrono::steady_clock::time_point {} &&
+	                    now - state.dropped < state.pause + 60s;
+	state.pause       = again ? std::min<std::chrono::seconds>(state.pause * 2, 160s) : 10s;
+	state.dropped     = now;
+	state.short_since = {};
+	state.limit       = limit;
+	state.drops++;
+}
+} // namespace
+
+void Update(uint64_t room, uint64_t free) {
 	auto& state = GetState();
 	if (state.block_size == 0) {
 		return;
 	}
 	{
 		std::scoped_lock lock(state.mutex);
-		// Kept down to less than what it takes to get one, so that they do not come and go.
+		using namespace std::chrono_literals;
+		const auto now   = std::chrono::steady_clock::now();
+		const auto none  = std::chrono::steady_clock::time_point {};
 		const auto most  = static_cast<uint32_t>(std::popcount(state.type_mask));
-		auto       limit = state.limit;
-		while (limit < most && room >= (uint64_t {1} << 30u) + state.block_size * (limit + 1)) {
-			limit++;
+		const auto old   = state.limit;
+		auto       limit = old;
+		if (state.dropped == none || now - state.dropped >= state.pause) {
+			while (limit < most && free >= (uint64_t {1} << 30u) + state.block_size * (limit + 1)) {
+				limit++;
+			}
 		}
-		while (limit > 0 && room < (uint64_t {512} << 20u) + state.block_size * (limit - 1)) {
-			limit--;
+		if (limit > old) {
+			state.limit       = limit;
+			state.short_since = none;
+		} else {
+			// Kept down to far less than what it takes to get one, so that they do not come and go.
+			while (limit > 0 && room < (uint64_t {128} << 20u) + state.block_size * limit) {
+				limit--;
+			}
+			if (limit == old) {
+				state.short_since = none;
+			} else if (state.short_since == none) {
+				state.short_since = now;
+			} else if (now - state.short_since >= 2s) {
+				Drop(state, limit, now);
+			}
 		}
-		if (limit == state.limit) {
+		if (state.limit != old && state.logged < 400) {
+			state.logged++;
+			LOGF("SpareBlock: room for %u, was %u: %" PRIu64 " MiB of room, %" PRIu64
+			     " MiB of it free, pause %d s\n",
+			     state.limit, old, room >> 20u, free >> 20u, static_cast<int>(state.pause.count()));
+		}
+		const auto lines = state.taken + state.missed + state.made + state.drops;
+		if (now - state.reported >= 5s && lines != state.lines) {
+			state.reported = now;
+			state.lines    = lines;
+			LOGF("SpareBlock: so far %" PRIu64 " made, %" PRIu64 " taken, %" PRIu64
+			     " asked for without one, given up %" PRIu64 " times | room for %u, %" PRIu64
+			     " MiB of room, %" PRIu64 " MiB of it free\n",
+			     state.made, state.taken, state.missed, state.drops, state.limit, room >> 20u,
+			     free >> 20u);
+		}
+		if (state.limit == old) {
 			return;
 		}
-		state.limit = limit;
 	}
 	state.wake.notify_one();
 }
@@ -349,7 +408,7 @@ bool Release() {
 			}
 		}
 		device      = state.device;
-		state.limit = 0; // Until the next Update.
+		Drop(state, 0, std::chrono::steady_clock::now());
 	}
 	for (const auto memory: spares) {
 		state.free(device, memory, nullptr);

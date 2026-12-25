@@ -78,6 +78,10 @@ public:
 	KYTY_CLASS_NO_COPY(BufferCache);
 
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
+	// Whether the card may use any guest bytes themselves instead of a buffer's copy. Bytes that
+	// KYTY_BDA_READS=1 leaves out do not count: an unmap waits for them and a mapping points at the
+	// new ones. Any thread.
+	[[nodiscard]] bool     MayReadGuestMemory() const;
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false,
 	                                  const char* reason = "other");
 	// Ends the draw window, whose draws share the stream copies of CPU-written ranges.

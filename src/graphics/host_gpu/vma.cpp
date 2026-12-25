@@ -693,14 +693,15 @@ void GraphicContext::UpdateMemoryRoom() const {
 		const auto         most  = ImagePoolLimit(*this);
 		auto&              pool  = GetImagePool();
 		std::scoped_lock   lock(pool.mutex);
-		pool.limit = std::min(most, std::max(room, Least));
+		const auto         spares = SpareMemory::Bytes(); // They come out of the same room.
+		pool.limit = std::min(most, std::max(room - std::min(room, spares), Least));
 		for (uint32_t i = 0; i < 4u && pool.bytes > pool.limit && !pool.images.empty(); i++) {
 			FreeOldestPooled(allocator, pool);
 			pool.crowded++;
 		}
 		pooled = pool.bytes;
 	}
-	SpareMemory::Update(room - std::min(room, pooled));
+	SpareMemory::Update(room, room - std::min(room, pooled));
 }
 
 bool GraphicContext::FreePooledImages() const {

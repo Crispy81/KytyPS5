@@ -59,9 +59,14 @@ constexpr std::array Items {
     Item {Counter::GuestSyncNs, "game-sync-time", Unit::Ms},
     Item {Counter::GuestUnmaps, "unmaps", Unit::Count},
     Item {Counter::GuestUnmapNs, "unmap-time", Unit::Ms},
+    Item {Counter::GuestMapCalls, "map-calls", Unit::Count},
+    Item {Counter::GuestMapCallNs, "map-call-time", Unit::Ms},
+    Item {Counter::GuestLightMaps, "light-maps", Unit::Count},
     Item {Counter::GuestMapNs, "map-time", Unit::Ms},
     Item {Counter::HostMapNs, "host-map-time", Unit::Ms},
     Item {Counter::GuestFaultNs, "fault-time", Unit::Ms},
+    Item {Counter::LogLines, "log-lines", Unit::Count},
+    Item {Counter::LogNs, "log-time", Unit::Ms},
 };
 
 struct Totals {

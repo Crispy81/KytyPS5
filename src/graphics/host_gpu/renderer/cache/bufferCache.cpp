@@ -4475,6 +4475,10 @@ void BufferCache::QueueBdaFallback(uint64_t vaddr, uint64_t size) {
 	m_bda_fallback.Add(begin, end - begin);
 }
 
+bool BufferCache::MayReadGuestMemory() const {
+	return ZeroCopyEnabled() || BdaFallbackRequested();
+}
+
 bool BufferCache::ReadInPlace(uint64_t vaddr, uint64_t size) const {
 	return ZeroCopyEnabled() || BdaFallbackRequested() ||
 	       (BdaReadsLevel() == 1 && size != 0 &&

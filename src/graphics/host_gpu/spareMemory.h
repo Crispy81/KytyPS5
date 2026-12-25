@@ -25,9 +25,10 @@ struct Functions {
 [[nodiscard]] Functions Start(uint64_t block_size, uint32_t type_mask, uint32_t mapped_mask);
 // Before the allocator is destroyed: ends the helper and frees the spare blocks.
 void Stop();
-// Each frame, with the bytes left before the caches start to free memory. The spare blocks are
-// given up while there is little.
-void Update(uint64_t room);
+// Each frame, with the bytes left before the caches start to free memory, `free` of them in use for
+// nothing else. The spare blocks are made while `free` is ample and kept until `room` has been
+// short for a while: the driver reports a smaller budget for moments at a time.
+void Update(uint64_t room, uint64_t free);
 // Gives the spare blocks back to the driver at once. False when there were none.
 bool Release();
 // Bytes of the spare blocks, which the allocator does not know of.

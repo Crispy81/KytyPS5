@@ -2,6 +2,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/debugCounters.h"
 #include "common/flightRecorder.h"
 #include "common/freezeTrace.h"
 #include "common/hostException.h"
@@ -721,6 +722,10 @@ constexpr uint32_t UnmapInPlace   = 8;  // The card may read the range's guest b
 constexpr uint32_t UnmapWriteBack = 16; // An image is written back first.
 constexpr uint32_t UnmapWhole     = 32; // Waited for all work given to the card.
 
+// Fresh mappings that needed no GPU thread and those that did, by any thread.
+std::atomic<uint64_t> g_light_maps {0};
+std::atomic<uint64_t> g_full_maps {0};
+
 // The thread that runs the unmaps, since the last report.
 struct UnmapStats {
 	uint64_t unmaps = 0, bytes = 0;
@@ -744,17 +749,28 @@ struct UnmapStats {
 		LOGF("UnmapWait: %s, %.1f unmaps/s %.1f MiB/s | with a buffer %.1f/s, a texture %.1f/s, "
 		     "completions outstanding %.1f/s, read in place %.1f/s | waited for the whole card %.1f/s "
 		     "%.1f ms/s, for the range %.1f/s %.1f ms/s, not at all %.1f/s | image write-backs %.1f/s, "
-		     "buffer reads %.1f/s %.1f ms/s | longest %.1f ms\n",
+		     "buffer reads %.1f/s %.1f ms/s | longest %.1f ms | fresh mappings without a trip %" PRIu64
+		     ", with one %" PRIu64 "\n",
 		     RenderContext::UnmapLight() ? "light" : "full", rate(unmaps), rate(bytes) / 1048576.0,
 		     rate(buffers), rate(textures), rate(operations), rate(in_place), rate(whole),
 		     rate(whole_ns) / 1e6, rate(ranged), rate(ranged_ns) / 1e6, rate(none), rate(write_backs),
-		     rate(reads), rate(reads_ns) / 1e6, static_cast<double>(longest_ns) / 1e6);
+		     rate(reads), rate(reads_ns) / 1e6, static_cast<double>(longest_ns) / 1e6,
+		     g_light_maps.exchange(0, std::memory_order_relaxed),
+		     g_full_maps.exchange(0, std::memory_order_relaxed));
 		const auto lines = logged;
 		*this            = {};
 		logged           = lines;
 	}
 };
 UnmapStats g_unmap_stats;
+
+bool MapLight() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_MAP_LIGHT");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
 
 uint64_t NanosecondsSince(std::chrono::steady_clock::time_point start) {
 	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -857,6 +873,32 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		return;
 	}
 	m_gpu->SendCommandSync(unmap);
+}
+
+void RenderContext::PrepareMap(uint64_t vaddr, uint64_t size) {
+	// No memory was mapped here, so no work reads or writes the guest's bytes. Buffers and images
+	// can still reach over the range from mapped memory next to it: a buffer's pages only have to
+	// be uploaded again and a descriptor table's to be read again, as after a CPU write, but an
+	// image is freed.
+	if (!MapLight() || !UnmapLight() || m_buffer_cache.MayReadGuestMemory() ||
+	    m_buffer_cache.IsRegionGpuModified(vaddr, size) ||
+	    m_texture_cache.HoldsRange(vaddr, size)) {
+		g_full_maps.fetch_add(1, std::memory_order_relaxed);
+		UnmapMemory(vaddr, size);
+		return;
+	}
+	::Common::FlightRecorder::NoteOne("unmap-pages", vaddr, size,
+	                                  ::Common::FlightRecorder::Physical(vaddr));
+	WatchAddressLog("unmap", vaddr, size, 0);
+	LibKernel::Memory::NotePageHistory("unmap", vaddr, size);
+	m_buffer_cache.InvalidateMemory(vaddr, size);
+	m_image_heap.InvalidateMemory(vaddr, size);
+	{
+		std::lock_guard lock(m_mapped_ranges_mutex);
+		m_mapped_ranges.Subtract(vaddr, size);
+	}
+	g_light_maps.fetch_add(1, std::memory_order_relaxed);
+	::Common::DebugCounters::Add(::Common::DebugCounters::Counter::GuestLightMaps);
 }
 
 void RenderContext::PrepareBda() {

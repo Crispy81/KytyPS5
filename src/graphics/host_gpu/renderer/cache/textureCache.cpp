@@ -4496,6 +4496,29 @@ bool TextureCache::HasGpuImageInRegion(uint64_t address, uint64_t size, bool* an
 	return newer;
 }
 
+bool TextureCache::HoldsRange(uint64_t address, uint64_t size) {
+	std::scoped_lock lock {m_lock};
+	const auto       starts_inside = [&](const auto& map) {
+		const auto found = map.lower_bound(address);
+		return found != map.end() && found->first < address + size;
+	};
+	if (starts_inside(m_surface_metas) || starts_inside(m_htile_layouts) ||
+	    starts_inside(m_meta_fills) || starts_inside(m_meta_copies)) {
+		return true;
+	}
+	for (const auto& [kept_address, kept]: m_kept_texels) {
+		if (kept.source_watched && kept.source < address + size && address < kept.source + kept.size) {
+			return true;
+		}
+	}
+	bool registered = false;
+	ForEachImageInRegion(address, size, [&](ImageId, Image&) {
+		registered = true;
+		return true;
+	});
+	return registered;
+}
+
 bool TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	bool             written_back = false;
