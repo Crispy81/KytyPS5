@@ -1480,6 +1480,11 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		}
 		EXIT_IF(!(pipeline.push_stages & NativeShaderStage(program.stage)));
 	}
+	m_table_check.Begin(
+	    prepared_bindings.empty() ? 0 : prepared_bindings.front()->runtime->module->info.shader_hash,
+	    prepared_bindings.size() < 2
+	        ? 0
+	        : prepared_bindings.back()->runtime->module->info.shader_hash);
 	const auto bind_draw_pipeline = [&] {
 		if (pipeline_bind_point == vk::PipelineBindPoint::eGraphics &&
 		    PipelineFirstEnabled(PipelineFirstDraw) &&
@@ -1658,6 +1663,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			for (auto& write: writes) {
 				write.dstSet = set;
 			}
+			m_table_check.Set(m_context.GetCommandScheduler(), set, pipeline.part_sets[index],
+			                  pipeline_bind_point, writes);
 			m_context.GetGraphics().device.updateDescriptorSets(static_cast<uint32_t>(writes.size()),
 			                                                    writes.data(), 0, nullptr);
 			vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, index, 1,
@@ -1667,6 +1674,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	} else if (!m_descriptor_writes.empty()) {
 		KYTY_HOST_SCOPE("commit.push");
 		if (pipeline.uses_push_descriptors) {
+			m_table_check.Pushed(pipeline.descriptor_set_layout, m_descriptor_writes);
 			vk_buffer.pushDescriptorSetKHR(pipeline_bind_point, pipeline.pipeline_layout, 0,
 			                               static_cast<uint32_t>(m_descriptor_writes.size()),
 			                               m_descriptor_writes.data());
@@ -1675,13 +1683,18 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			for (auto& write: m_descriptor_writes) {
 				write.dstSet = set;
 			}
+			m_table_check.Set(m_context.GetCommandScheduler(), set, pipeline.descriptor_set_layout,
+			                  pipeline_bind_point, m_descriptor_writes);
 			m_context.GetGraphics().device.updateDescriptorSets(
 			    static_cast<uint32_t>(m_descriptor_writes.size()), m_descriptor_writes.data(), 0,
 			    nullptr);
 			vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, 0, 1, &set,
 			                             0, nullptr);
 		}
+	} else if (!pipeline.joined) {
+		m_table_check.None(pipeline.descriptor_set_layout);
 	}
+	m_table_check.Bound(m_context.GetCommandScheduler(), vk_buffer.Target(), pipeline.pipeline);
 }
 
 } // namespace Libs::Graphics

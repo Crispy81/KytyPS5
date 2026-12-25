@@ -20,6 +20,9 @@ public:
 	CommandStream(vk::CommandBuffer buffer, CommandRecorder* recorder)
 	    : m_buffer(buffer), m_recorder(recorder) {}
 
+	// The command buffer the commands end up in, to compare with; nothing is drained.
+	[[nodiscard]] vk::CommandBuffer Target() const noexcept { return m_buffer; }
+
 	void bindPipeline(vk::PipelineBindPoint point, vk::Pipeline pipeline) const {
 		Do([=](vk::CommandBuffer to) { to.bindPipeline(point, pipeline); });
 	}

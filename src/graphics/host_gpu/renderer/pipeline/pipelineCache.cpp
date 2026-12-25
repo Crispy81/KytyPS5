@@ -1482,6 +1482,7 @@ void PipelineCache::DestroyPipeline(const Pipeline& pipeline) const {
 	m_graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
 	if (pipeline.joined) return;
 	m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
+	TableCheck::ForgetLayout(pipeline.descriptor_set_layout);
 	m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
 }
 

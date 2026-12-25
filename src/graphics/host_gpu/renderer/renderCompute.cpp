@@ -1316,6 +1316,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	if (spec_guard != nullptr) {
 		spec_guard->BeginCondition(vk_buffer);
 	}
+	m_table_check.Work(m_context.GetCommandScheduler(), vk_buffer.Target(), pipeline.pipeline,
+	                   "a dispatch");
 	if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
 	    group_threads <= input_info.wave_size && !input_info.lds_storage) {
 		// A single guest wave per group can run in launch order without a device-wide
@@ -1489,6 +1491,8 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	if (spec_guard != nullptr) {
 		spec_guard->BeginCondition(vk_buffer);
 	}
+	m_table_check.Work(m_context.GetCommandScheduler(), vk_buffer.Target(), pipeline.pipeline,
+	                   "a dispatch");
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	if (spec_guard != nullptr) {
 		spec_guard->EndCondition(vk_buffer);

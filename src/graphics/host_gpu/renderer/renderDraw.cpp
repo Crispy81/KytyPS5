@@ -1751,19 +1751,22 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		task_params  = stream.BufferDeviceAddress() + stream.Copy(&params, sizeof(params), 8);
 	}
 
-	// Resource preparation above may synchronously finish and restart the scheduler. From this
-	// point onward, every operation targets the current command buffer and cannot touch guest
-	// memory.
-	const auto vk_buffer = buffer.Stream();
 	auto& dynamic_state = m_context.GetCommandScheduler().GetDynamicState();
 	static auto* const commit_slot = ::Common::HostProfile::Register("draw.rest.commit");
 	step.reset();
 	step.emplace(commit_slot);
-	if (!mesh_active) {
-		CommitVertexBuffers(vk_buffer, dynamic_state, vertex_bindings);
+	auto* spec_guard = m_context.GetBufferCache().GetSpecGuard();
+	if (spec_guard != nullptr && spec_guard->HasGuard()) {
+		// Before anything of the draw is bound: its upload can submit the command buffer too.
+		spec_guard->EmitGuard(buffer, m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream));
 	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eGraphics, pipeline, stages);
+	// Resource preparation above, the image heap's upload in CommitBindings included, may finish
+	// and restart the scheduler. From this point onward, every operation targets the current
+	// command buffer, which holds the draw's descriptors, and cannot touch guest memory.
+	const auto vk_buffer = buffer.Stream();
 	if (!mesh_active) {
+		CommitVertexBuffers(vk_buffer, dynamic_state, vertex_bindings);
 		CommitIndexBuffer(vk_buffer, dynamic_state, index_binding);
 	}
 	using ShaderRecompiler::IR::PushData;
@@ -1855,10 +1858,6 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		buffer.EndRendering();
 		DebugFullBarrier(vk_buffer);
 	}
-	auto* spec_guard = m_context.GetBufferCache().GetSpecGuard();
-	if (spec_guard != nullptr && spec_guard->HasGuard()) {
-		spec_guard->EmitGuard(buffer, m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream));
-	}
 	buffer.BeginRendering(rendering);
 	if (dynamic_state.TakePipelineBind(pipeline.pipeline) || !DrawReuse::Enabled()) {
 		vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
@@ -1917,6 +1916,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	    state.vertex_info[0].stage.module->info.shader_hash,
 	    state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0,
 	    draw.index_count, draw.instance_count, emit.indirect.address);
+	m_table_check.Work(m_context.GetCommandScheduler(), vk_buffer.Target(), pipeline.pipeline,
+	                   "a draw");
 	if (mesh_task) {
 		vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
 	} else if (mesh_active) {
