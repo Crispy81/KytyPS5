@@ -55,6 +55,16 @@ include(CTest)
 
 option(KYTY_ENABLE_CLANG_TIDY "Run clang-tidy checks during builds" OFF)
 
+# "generate" builds an emulator that records which code runs (slower; it writes
+# kyty_pgo_<process>.profraw to its working directory), "use" optimizes for the merged recording
+# in KYTY_PGO_PROFILE. Only kyty_emulator itself is affected, not its tests or the launcher.
+set(KYTY_PGO "off" CACHE STRING "Profile-guided optimization of the emulator: off, generate or use")
+set_property(CACHE KYTY_PGO PROPERTY STRINGS off generate use)
+set(KYTY_PGO_PROFILE "" CACHE FILEPATH "Merged profile (.profdata) for KYTY_PGO=use")
+if(NOT KYTY_PGO MATCHES "^(off|generate|use)$")
+	message(FATAL_ERROR "KYTY_PGO must be off, generate or use")
+endif()
+
 set(KYTY_BUILD_ORIGIN "Source" CACHE STRING "Build provenance shown in diagnostics")
 set_property(CACHE KYTY_BUILD_ORIGIN PROPERTY STRINGS Source Official Fork)
 if(NOT KYTY_BUILD_ORIGIN STREQUAL "Source" AND NOT KYTY_BUILD_ORIGIN STREQUAL "Official" AND
@@ -1101,6 +1111,42 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${kyty_shader_sto
 set_source_files_properties("${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/pipelineSerialization.cpp"
 	PROPERTIES COMPILE_DEFINITIONS "KYTY_SHADER_STORE_KEY=0x1${kyty_shader_store_hash}ull")
 configure_macos_guest_address_space(kyty_emulator)
+
+if(NOT KYTY_PGO STREQUAL "off")
+	if(NOT KYTY_CLANG_CL)
+		message(FATAL_ERROR "KYTY_PGO is only set up for clang-cl")
+	endif()
+	# Value profiling calls the profile runtime, which allocates, from inside the code it measures,
+	# and that includes the handlers of guest memory faults. Block counts are plain increments.
+	set(kyty_pgo_options "SHELL:-mllvm -disable-vp=true")
+	if(KYTY_PGO STREQUAL "generate")
+		list(APPEND kyty_pgo_options "/clang:-fprofile-generate")
+		target_compile_definitions(kyty_emulator PRIVATE KYTY_PGO_RECORD=1)
+		# The compiler asks for the runtime by name; CMake calls lld-link itself, so say where it is.
+		get_filename_component(kyty_llvm_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+		file(GLOB kyty_profile_runtime
+			"${kyty_llvm_dir}/../lib/clang/*/lib/windows/clang_rt.profile-x86_64.lib"
+			"${kyty_llvm_dir}/../lib/clang/*/lib/x86_64-pc-windows-msvc/clang_rt.profile.lib")
+		if(NOT kyty_profile_runtime)
+			message(FATAL_ERROR "No clang profile runtime under ${kyty_llvm_dir}/../lib/clang")
+		endif()
+		list(GET kyty_profile_runtime 0 kyty_profile_runtime)
+		get_filename_component(kyty_profile_runtime "${kyty_profile_runtime}" ABSOLUTE)
+		message(STATUS "Profile runtime: ${kyty_profile_runtime}")
+		target_link_libraries(kyty_emulator "${kyty_profile_runtime}")
+		get_filename_component(kyty_profile_runtime_dir "${kyty_profile_runtime}" DIRECTORY)
+		target_link_options(kyty_emulator PRIVATE "/LIBPATH:${kyty_profile_runtime_dir}")
+	else()
+		if(NOT EXISTS "${KYTY_PGO_PROFILE}")
+			message(FATAL_ERROR "KYTY_PGO=use needs KYTY_PGO_PROFILE")
+		endif()
+		# Code changed since the recording is compiled as usual.
+		list(APPEND kyty_pgo_options "/clang:-fprofile-use=${KYTY_PGO_PROFILE}"
+			-Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -Wno-backend-plugin)
+	endif()
+	target_compile_options(kyty_emulator PRIVATE "$<$<COMPILE_LANGUAGE:C,CXX>:${kyty_pgo_options}>")
+	message(STATUS "Profile-guided optimization: ${KYTY_PGO}")
+endif()
 
 set(KYTY_TROPHY_UNLOCK_SOUND "${CMAKE_CURRENT_SOURCE_DIR}/assets/sounds/trophy-unlock.wav")
 add_custom_target(kyty_trophy_sound

@@ -106,6 +106,20 @@ jobs:
           glslangValidator --version
           echo Qt6_DIR=%Qt6_DIR%
 
+      # tools/pgo/mode holds off, generate or use (KYTY_PGO in CMakeLists.txt).
+      - name: Read profile mode
+        id: pgo
+        shell: pwsh
+        run: |
+          $mode = (Get-Content tools/pgo/mode -Raw).Trim()
+          "mode=$mode" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          $bin = Split-Path (Get-Command clang-cl).Source
+          Write-Host "Profile mode: $mode; compiler: $bin"
+          Get-ChildItem $bin -Filter "llvm-prof*" | ForEach-Object { Write-Host "Found $($_.FullName)" }
+          Get-Command llvm-profdata -All -ErrorAction SilentlyContinue |
+            ForEach-Object { Write-Host "On the path: $($_.Source)"; & $_.Source --version }
+          exit 0
+
       - name: Configure
         shell: cmd
         run: |
@@ -113,6 +127,7 @@ jobs:
             -G Ninja ^
             -DCMAKE_BUILD_TYPE=Release ^
             -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON ^
+            -DKYTY_PGO=${{ steps.pgo.outputs.mode }} ^
             -DKYTY_BUILD_ORIGIN=%KYTY_BUILD_ORIGIN% ^
             -DKYTY_BUILD_REPOSITORY=%KYTY_BUILD_REPOSITORY% ^
             -DKYTY_RELEASE_TAG=${{ needs.metadata.outputs.release_tag }} ^
@@ -138,6 +153,29 @@ jobs:
         shell: cmd
         run: |
           ctest --test-dir _Build/windows --output-on-failure -R "^(audio_out2_port|ngs2_sampler|pad_haptics|controller_settings|host_input|ime_dialog|lru_cache|resource_tracking|scalar_provenance|resource_materialization|shader_vertex_metadata|archive_file|avplayer_file|virtual_memory_allocation|memory_tracker|page_manager|image_page_table|bit_array|build_flags|event_queue_lifetime|sync_on_address|save_data_memory|trophy_system|audio_out_timing|ajm_resample|png_enc|jpeg_dec|jpeg_enc|occlusion_queries|command_recorder|ces|save_data_dialog|psml|pkg_archive|shader_files)$"
+
+      # Without a game the emulator prints its usage and exits, which is enough to show that it
+      # writes a profile and which llvm-profdata reads it.
+      - name: Check the recording
+        if: steps.pgo.outputs.mode == 'generate'
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path _Build/windows/kyty_emulator.exe
+          New-Item -ItemType Directory -Force _Build/pgo_check | Out-Null
+          Push-Location _Build/pgo_check
+          $run = Start-Process $exe -NoNewWindow -PassThru
+          if (-not $run.WaitForExit(60000)) { $run.Kill(); Write-Host "Still running after a minute" }
+          Get-ChildItem | ForEach-Object { Write-Host "$($_.Name) $($_.Length) bytes" }
+          $raw = Get-ChildItem -Filter "*.profraw" | Select-Object -First 1
+          $tools = @(Get-Command llvm-profdata -All -ErrorAction SilentlyContinue | ForEach-Object Source)
+          foreach ($tool in $tools) {
+            Write-Host "--- $tool"
+            if ($raw) { & $tool show $raw.FullName }
+          }
+          Pop-Location
+          exit 0
 
       - name: Install
         shell: cmd

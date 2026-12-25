@@ -97,6 +97,22 @@ void ForgetEnded() {
 
 } // namespace
 
+std::string NameOf(uint32_t tid) {
+	std::string name;
+	if (HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
+	    thread != nullptr) {
+		name = Describe(thread);
+		CloseHandle(thread);
+	}
+	if (name.empty()) {
+		std::scoped_lock lock(g_names_mutex);
+		if (const auto named = g_names.find(tid); named != g_names.end()) {
+			name = named->second;
+		}
+	}
+	return name;
+}
+
 std::string OnFlip(bool describe) {
 	using Clock = std::chrono::steady_clock;
 	// Thread cycle times count at the rate of the time stamp counter.
@@ -225,6 +241,9 @@ void Log(double seconds) {
 
 void Log(double /*seconds*/) {}
 void NameCurrentThread(const char* /*name*/) {}
+std::string NameOf(uint32_t /*tid*/) {
+	return {};
+}
 std::string OnFlip(bool /*describe*/) {
 	return {};
 }

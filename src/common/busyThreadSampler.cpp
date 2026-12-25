@@ -5,6 +5,7 @@
 #include "common/frameTiming.h"
 #include "common/hostException.h"
 #include "common/logging/log.h"
+#include "common/threadUsage.h"
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h> // IWYU pragma: keep
@@ -41,12 +42,17 @@ namespace {
 constexpr size_t StackWords  = 256;
 constexpr size_t MaxThreads  = 16;
 constexpr size_t CodeBytes   = 96;
+constexpr size_t CodeBlock   = 256;
 constexpr size_t MaxCallers  = 3;
 constexpr size_t LoggedPlaces = 90;
 // KYTY_FREEZE_TRACE: fewer threads, so each is read often enough within one frame.
 constexpr size_t   FreezeThreads = 8;
 constexpr size_t   FreezePlaces  = 40;
-constexpr uint32_t FreezeReports = 100;
+constexpr uint32_t FreezeReports = 150;
+// Threads are read once a frame is FreezeStartNs late, and the reading is logged when that went on
+// for FreezeReportMs: frames of about 120 ms and more, far shorter than those the trace logs in full.
+constexpr uint64_t FreezeStartNs  = 60'000'000;
+constexpr double   FreezeReportMs = 60.0;
 
 using StackCopy = std::array<uint64_t, StackWords>;
 
@@ -251,6 +257,7 @@ void Run(DWORD gpu_thread) {
 	Targets targets(freezes ? FreezeThreads : MaxThreads, gpu_thread);
 	targets.Refresh();
 	bool     frozen  = false;
+	bool     early   = false; // Still reading the threads that were busy before the freeze.
 	uint32_t reports = 0;
 	HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
 	                                      TIMER_ALL_ACCESS);
@@ -261,6 +268,7 @@ void Run(DWORD gpu_thread) {
 	std::unordered_map<uint64_t, uint64_t>    guest_code;
 	std::unordered_map<DWORD, PerThread>      per_thread;
 	std::unordered_set<uint64_t>              dumped;
+	std::unordered_map<DWORD, std::string>    names_of;
 	uint64_t                                  total      = 0;
 	size_t                                    turn       = 0;
 	auto                                      refreshed  = std::chrono::steady_clock::now();
@@ -269,14 +277,12 @@ void Run(DWORD gpu_thread) {
 	for (;;) {
 		bool ended = false;
 		if (freezes) {
-			// The freeze trace logs frames of LongFrameNs; start a little earlier.
-			const bool late = ::Common::FrameTiming::SinceFlipNs() >
-			                  ::Common::FreezeTrace::LongFrameNs / 5u * 3u;
+			const bool late = ::Common::FrameTiming::SinceFlipNs() > FreezeStartNs;
 			if (!late && !frozen) {
 				if (reports >= FreezeReports) {
 					return;
 				}
-				Sleep(50);
+				Sleep(10);
 				if (std::chrono::steady_clock::now() - refreshed >= std::chrono::seconds(2)) {
 					refreshed = std::chrono::steady_clock::now();
 					targets.Refresh();
@@ -288,6 +294,8 @@ void Run(DWORD gpu_thread) {
 				reported  = std::chrono::steady_clock::now();
 				refreshed = reported;
 				targets.Refresh();
+				names_of.clear();
+				early = true;
 			}
 			ended  = !late;
 			frozen = late;
@@ -301,12 +309,25 @@ void Run(DWORD gpu_thread) {
 			Sleep(1);
 		}
 		const auto now = std::chrono::steady_clock::now();
-		if (now - refreshed >= (freezes ? std::chrono::milliseconds(300) : std::chrono::milliseconds(2000))) {
+		// Soon after a freeze starts, the threads busy in the freeze itself take their place.
+		if (now - refreshed >= std::chrono::milliseconds(!freezes ? 2000 : early ? 40 : 300)) {
 			refreshed = now;
+			early     = false;
 			targets.Refresh();
 		}
 		if (!targets.Threads().empty()) {
 			const auto target = targets.Threads()[turn++ % targets.Threads().size()];
+			std::string* name = nullptr;
+			if (freezes) {
+				const auto [it, added] = names_of.try_emplace(target.tid);
+				if (added) {
+					it->second = target.tid == gpu_thread
+					                 ? "gpu"
+					                 : ::Common::ThreadUsage::NameOf(target.tid);
+					if (it->second.empty()) it->second = "tid " + std::to_string(target.tid);
+				}
+				name = &it->second;
+			}
 			// Until ResumeThread this thread may take no lock, the heap's included: the
 			// suspended thread can hold it.
 			if (SuspendThread(target.handle) != static_cast<DWORD>(-1)) {
@@ -320,13 +341,17 @@ void Run(DWORD gpu_thread) {
 					total++;
 					auto& thread = per_thread[target.tid];
 					thread.samples++;
-					auto       place = names.Describe(context.Rip);
+					// Within one short frame no guest address repeats: count the blocks they are in.
+					const bool block = freezes && !names.InExe(context.Rip) &&
+					                   names.IsLooseCode(context.Rip);
+					const auto rip   = block ? context.Rip & ~uint64_t {CodeBlock - 1} : context.Rip;
+					auto       place = names.Describe(rip);
 					const bool loose = place.starts_with("guest");
 					if (names.InExe(context.Rip)) {
 						thread.exe++;
 					} else if (loose) {
 						thread.guest++;
-						guest_code[context.Rip]++;
+						guest_code[rip]++;
 					} else {
 						thread.system++;
 					}
@@ -356,7 +381,7 @@ void Run(DWORD gpu_thread) {
 						}
 					}
 					if (freezes) {
-						place.insert(0, target.tid == gpu_thread ? "[gpu] " : "[other] ");
+						place.insert(0, "[" + *name + "] ");
 					}
 					places[place]++;
 				}
@@ -366,8 +391,8 @@ void Run(DWORD gpu_thread) {
 		const auto window = std::chrono::duration<double, std::milli>(now - reported).count();
 		reported          = now;
 		if (freezes) {
-			if (ended && window < static_cast<double>(::Common::FreezeTrace::LongFrameNs) / 1e6 / 5.0 * 2.0) {
-				// Late, but shorter than the frames the trace is about.
+			if (ended && window < FreezeReportMs) {
+				// Late, but not by enough to say anything.
 				places.clear();
 				guest_code.clear();
 				per_thread.clear();
@@ -379,10 +404,12 @@ void Run(DWORD gpu_thread) {
 		LOGF("%s: %" PRIu64 " samples of %zu threads in %zu places over %.0f ms\n", label, total,
 		     per_thread.size(), places.size(), window);
 		for (const auto& [tid, thread]: per_thread) {
-			LOGF("%s:   tid=%lu %" PRIu64 " samples: guest %" PRIu64 ", emulator %" PRIu64
+			const auto named = names_of.find(tid);
+			LOGF("%s:   tid=%lu %s %" PRIu64 " samples: guest %" PRIu64 ", emulator %" PRIu64
 			     ", system %" PRIu64 "\n",
-			     label, static_cast<unsigned long>(tid), thread.samples, thread.guest, thread.exe,
-			     thread.system);
+			     label, static_cast<unsigned long>(tid),
+			     named != names_of.end() ? named->second.c_str() : "", thread.samples,
+			     thread.guest, thread.exe, thread.system);
 		}
 		std::vector<std::pair<uint64_t, const std::string*>> sorted;
 		sorted.reserve(places.size());
@@ -393,20 +420,20 @@ void Run(DWORD gpu_thread) {
 		}
 		// A thread spinning on a value sits on a handful of addresses: keep their code to read.
 		for (const auto& [address, count]: guest_code) {
-			if (freezes) break;
-			if (count * 200 < total || dumped.size() >= 200 || !dumped.insert(address).second) {
+			if (count * (freezes ? 50 : 200) < total || dumped.size() >= 200 ||
+			    !dumped.insert(address).second) {
 				continue;
 			}
-			std::array<uint8_t, CodeBytes> code {};
-			const auto start = address - CodeBytes / 2;
-			const auto size  = Copy(start, code.data(), code.size());
+			std::array<uint8_t, CodeBlock> code {};
+			const auto start = freezes ? address : address - CodeBytes / 2;
+			const auto size  = Copy(start, code.data(), freezes ? CodeBlock : CodeBytes);
 			std::string bytes;
 			for (size_t i = 0; i < size; i++) {
 				char text[4];
 				std::snprintf(text, sizeof(text), "%02x", code[i]);
 				bytes += text;
 			}
-			LOGF("BusySampler: code at 0x%" PRIx64 " from 0x%" PRIx64 ": %s\n", address, start,
+			LOGF("%s: code at 0x%" PRIx64 " from 0x%" PRIx64 ": %s\n", label, address, start,
 			     bytes.c_str());
 		}
 		places.clear();
