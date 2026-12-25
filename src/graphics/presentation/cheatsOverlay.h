@@ -5,6 +5,7 @@
 
 #include <cstdint>
 
+struct ImFont;
 struct ImGuiIO;
 
 namespace Libs::Graphics {
@@ -24,8 +25,14 @@ bool CheatsPanelGamepadButton(int button, bool down) noexcept;
 int CheatsPanelPoll() noexcept;
 // Changes when the panel needs a repaint.
 [[nodiscard]] uint64_t CheatsPanelRevision() noexcept;
-// Between ImGui::NewFrame() and ImGui::Render(), on the present thread.
-void DrawCheatsPanel(vk::Extent2D extent);
+// The rest runs between ImGui::NewFrame() and ImGui::Render(), on the present thread.
+// The panels' font; ImGui's own when the system has none of the expected ones.
+[[nodiscard]] ImFont* OverlayFont(bool bold);
+// Puts the font's basic letters of a size into the font texture.
+void PrepareGlyphs(ImFont* font, float size);
+void PrepareCheatsGlyphs(vk::Extent2D extent);
+// `min_top`: where a bar along the top of the window ends.
+void DrawCheatsPanel(vk::Extent2D extent, float min_top);
 
 } // namespace Libs::Graphics
 

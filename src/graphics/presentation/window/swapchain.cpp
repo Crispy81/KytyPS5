@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/openxrHeadset.h"
+#include "graphics/presentation/overlayCheck.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/systemOverlay.h"
@@ -250,6 +251,7 @@ public:
 	                               bool draw_record_border = false);
 	uint64_t Submit(CommandScheduler& scheduler);
 	[[nodiscard]] Status Present();
+	void CollectOverlayCheck(CommandScheduler& scheduler) { m_overlay_check.Collect(scheduler); }
 
 	[[nodiscard]] uint32_t ImageCount() const noexcept {
 		return static_cast<uint32_t>(m_images.size());
@@ -284,6 +286,7 @@ private:
 	std::vector<uint64_t>          m_image_acquired_ticks;
 	std::vector<vk::Semaphore>     m_render_complete;
 	std::unique_ptr<SystemOverlay> m_system_overlay;
+	OverlayCheck                   m_overlay_check {m_window.graphic_ctx};
 	vk::DescriptorSetLayout        m_overlay_descriptors = nullptr;
 	vk::PipelineLayout             m_overlay_layout      = nullptr;
 	vk::Pipeline                   m_overlay_pipeline    = nullptr;
@@ -439,6 +442,15 @@ void Swapchain::Create() {
 	create_info.imageArrayLayers = 1;
 	create_info.imageUsage =
 	    vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferDst;
+	const bool readable =
+	    OverlayCheck::Enabled() &&
+	    static_cast<bool>(surface.capabilities.supportedUsageFlags &
+	                      vk::ImageUsageFlagBits::eTransferSrc) &&
+	    static_cast<bool>(swapchain_features & vk::FormatFeatureFlagBits::eTransferSrc);
+	if (readable) {
+		create_info.imageUsage |= vk::ImageUsageFlagBits::eTransferSrc;
+	}
+	m_overlay_check.SetReadable(readable);
 	create_info.imageSharingMode = vk::SharingMode::eExclusive;
 	create_info.preTransform     = transform;
 	create_info.compositeAlpha   = composite;
@@ -517,6 +529,7 @@ void Swapchain::Destroy() {
 		Common::LockGuard queue_lock(graphics.queue_mutex);
 		RequireVulkanSuccess(graphics.queue.waitIdle(), "wait for swapchain queue");
 	}
+	m_overlay_check.Release();
 	if (m_system_overlay != nullptr) {
 		m_system_overlay->ReleaseVulkan();
 	}
@@ -814,6 +827,7 @@ void Swapchain::RecordPresentCommands(CommandScheduler& scheduler, CommandBuffer
 	    source != nullptr && VideoOutSourceNeedsDraw(source->source_flags, m_hdr_active);
 	const bool blit_source     = source != nullptr && !convert_source;
 	const bool draw_overlay    = overlay.frame != nullptr;
+	const bool check_overlay   = m_overlay_check.Take(draw_system_overlay);
 	const bool draw_attachment =
 	    convert_source || draw_overlay || draw_system_overlay || draw_record_border;
 	if (blit_source) {
@@ -933,7 +947,15 @@ void Swapchain::RecordPresentCommands(CommandScheduler& scheduler, CommandBuffer
 			}
 		}
 		if (draw_system_overlay) {
+			const auto image = m_images[m_image_index];
+			if (check_overlay) {
+				m_overlay_check.Copy(vk_command, image, m_extent, m_format, false);
+			}
 			m_system_overlay->Record(vk_command, m_image_views[m_image_index]);
+			if (check_overlay) {
+				m_overlay_check.Copy(vk_command, image, m_extent, m_format, true);
+				m_overlay_check.Describe(m_system_overlay->Summary());
+			}
 		}
 		if (draw_record_border) {
 			if (convert_source || draw_overlay || draw_system_overlay) {
@@ -956,6 +978,7 @@ uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
 	submit.AddSignal(m_render_complete[m_image_index]);
 	const auto tick                       = scheduler.Submit(submit);
 	m_image_acquired_ticks[m_frame_index] = tick;
+	m_overlay_check.Submitted(tick);
 	return tick;
 }
 
@@ -1119,6 +1142,7 @@ void Presenter::Impl::Present() {
 		RecoverSwapchain(Swapchain::Status::Recreate);
 	}
 	recorder.Update();
+	swapchain.CollectOverlayCheck(present_scheduler);
 	for (uint32_t attempt = 0; attempt < 2; attempt++) {
 		if (swapchain.ImageCount() == 0) {
 			return;
