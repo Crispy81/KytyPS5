@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/guestSync.h"
 #include "common/busyThreadSampler.h"
 #include "common/hostProfile.h"
+#include "common/liveSwitches.h"
 #include "common/threadSampler.h"
 #include "common/threadUsage.h"
 #include "common/writeWatch.h"
@@ -258,6 +259,7 @@ struct DeferStats {
 	uint64_t                              direct = 0, patched = 0, most_left = 0;
 	std::array<uint64_t, Reasons>         waits {};
 	std::array<uint64_t, Reasons>         wait_ns {};
+	uint64_t                              passed = 0, resets = 0;
 	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
 
 	void Log() {
@@ -282,10 +284,36 @@ struct DeferStats {
 		     ", early submits %.0f/s, patched %.0f/s, written at once %.0f/s | waited for:%s\n",
 		     rate(dumps), rate(labels), rate(batches), most_left, rate(flushes), rate(patched),
 		     rate(direct), text.empty() ? " nothing" : text.c_str());
+		LOGF("LabelPass: waits passed on a queued label %.0f/s, label resets queued %.0f/s, buffer "
+		     "reads over counters still queued %.0f/s\n",
+		     rate(passed), rate(resets), rate(std::exchange(g_queued_counter_reads, 0)));
 		*this = {};
 	}
 };
 DeferStats g_defer_stats; // GPU thread.
+
+// KYTY_LABEL_PASS=1, with KYTY_OCCLUSION_DEFER: a WAIT_REG_MEM on a label that this command
+// processor already queued goes on when the queued value satisfies it. The work before the label
+// is ahead of all later work on the host queue, and the wait's guest barrier orders the two, so
+// only the guest's own reads need the store itself. A small WRITE_DATA over a queued label, which
+// readies it for its next use, is queued behind it. Off by default; follows the switches file.
+bool LabelPassEnabled() {
+	static thread_local LiveSwitches::Flag enabled("KYTY_LABEL_PASS");
+	return enabled.Value();
+}
+
+// The first waits per label, to name what the game waits for.
+void LogLabelWait(uint64_t vaddr, uint32_t func, uint64_t ref, uint64_t mask, bool known,
+                  uint64_t queued, bool passed, uint64_t batches) {
+	static std::array<uint32_t, 2> logged {}; // GPU thread.
+	if (auto& count = logged[passed ? 1 : 0]; count < 128) {
+		count++;
+		LOGF("LabelWait: 0x%010" PRIx64 " func %u ref 0x%" PRIx64 " mask 0x%" PRIx64
+		     " queued %s 0x%" PRIx64 ", %s, batches left %" PRIu64 "\n",
+		     vaddr, func, ref, mask, known ? "label" : "other", queued,
+		     passed ? "passed" : "waited", batches);
+	}
+}
 } // namespace
 
 void CommandProcessor::PublishOcclusion() {
@@ -495,7 +523,28 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		EXIT("unsupported wait_reg_mem operation: 0x%08" PRIx32 "\n", wait_op);
 	}
 
-	SyncGuestWrites(reinterpret_cast<uint64_t>(addr), sizeof(T), GuestAccess::WaitMemory);
+	const auto vaddr = reinterpret_cast<uint64_t>(addr);
+	if (OcclusionQueries::DeferEnabled()) {
+		ApplyGuestWrites();
+		auto& queries = m_renderer.GetOcclusionQueries();
+		auto& writes  = queries.Writes();
+		if (writes.Overlaps(vaddr, sizeof(T))) {
+			// Dumps not queued yet would come after the label.
+			const bool dumped = std::ranges::any_of(queries.Dumps(), [&](const auto& dump) {
+				return dump.address < vaddr + sizeof(T) && vaddr < dump.address + dump.Size();
+			});
+			uint64_t   queued = 0;
+			const bool known  = !dumped && writes.NewestLabel(vaddr, sizeof(T), &queued);
+			const bool pass   = known && LabelPassEnabled() &&
+			                    TestWaitRegMemValue(queued, ref, mask, func);
+			LogLabelWait(vaddr, func, ref, mask, known, queued, pass, writes.BatchesLeft());
+			if (pass) {
+				g_defer_stats.passed++;
+				return;
+			}
+		}
+	}
+	SyncGuestWrites(vaddr, sizeof(T), GuestAccess::WaitMemory);
 	const T value = *addr;
 	if (!TestWaitRegMemValue(value, ref, mask, func)) {
 		SuspendPm4();
@@ -544,6 +593,20 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		return;
 	}
 
+	const auto write_size = uint64_t {dw_num} * sizeof(uint32_t);
+	if (!write_one_address && (write_size == 4 || write_size == 8) && dst % write_size == 0 &&
+	    OcclusionQueries::DeferEnabled() && LabelPassEnabled()) {
+		ApplyGuestWrites();
+		uint64_t queued = 0;
+		if (m_renderer.GetOcclusionQueries().Writes().NewestLabel(dst, write_size, &queued)) {
+			GuestLabel label {.address = dst, .size = write_size};
+			std::memcpy(&label.value, src, write_size);
+			if (DeferGuestWrites(&label)) {
+				g_defer_stats.resets++;
+				return;
+			}
+		}
+	}
 	SyncGuestWrites(dst, write_one_address ? sizeof(uint32_t) : uint64_t {dw_num} * sizeof(uint32_t),
 	                GuestAccess::WriteData);
 	WatchAddressLog("cp-write-data", dst, uint64_t {dw_num} * 4u, src[0]);

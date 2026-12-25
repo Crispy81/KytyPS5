@@ -3039,6 +3039,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
                                                        bool is_written, bool is_texel_buffer,
                                                        BufferId id) {
 	KYTY_HOST_SCOPE("buf.obtain");
+	if (m_scheduler.Context().GetOcclusionQueries().Writes().MayOverlapCounters(vaddr, size)) {
+		g_queued_counter_reads++;
+	}
 	const auto level = DrawReuse::ObtainMemoLevel();
 	if (level == 0 || m_bda_sampling || TextureCacheTraceActive()) {
 		return ObtainBufferFull(vaddr, size, is_written, is_texel_buffer, id);

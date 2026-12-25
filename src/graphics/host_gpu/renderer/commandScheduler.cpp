@@ -476,8 +476,10 @@ void PerfLog(CommandRecorder* recorder) {
 		     rate(stats.index_bound), rate(stats.uploads_kept), rate(stats.uploads));
 	}
 	if (::Common::HostProfile::Enabled()) {
-		::Common::HostProfile::Report(seconds, [](const char* name, double ms, double count) {
-			LOGF("HostProfile: %-28s %8.1f ms/s %9.0f/s\n", name, ms, count);
+		::Common::HostProfile::Report(seconds, [](const char* name, double ms, double count,
+		                                              double slow_ms, double slow) {
+			LOGF("HostProfile: %-28s %8.1f ms/s %9.0f/s, 20 us and over %8.1f ms/s %7.0f/s\n",
+			     name, ms, count, slow_ms, slow);
 		});
 		::Common::SleepStats::Report(
 		    seconds,
@@ -549,12 +551,24 @@ void CommandScheduler::GpuTimeCollect() {
 }
 
 namespace {
-bool GpuProfileEnabled() {
-	static const bool enabled = [] {
+// 1 marks every draw. 2 marks a run of draws to the same targets once, as "pass" with the first
+// color and the depth address in place of the shaders, so it costs little.
+uint32_t GpuProfileLevel() {
+	static const uint32_t level = [] {
 		const char* text = std::getenv("KYTY_GPU_PROFILE");
-		return text != nullptr && *text != '\0' && *text != '0';
+		return text == nullptr || *text == '\0' || *text == '0' ? 0u : *text == '2' ? 2u : 1u;
 	}();
-	return enabled;
+	return level;
+}
+// The same number of queries in all; level 2 needs few per command buffer, of many of them.
+uint32_t ProfileBlockCount() {
+	return GpuProfileLevel() == 2 ? 512u : 64u;
+}
+uint32_t ProfileQueries() {
+	return GpuProfileLevel() == 2 ? 512u : 4096u;
+}
+bool GpuProfileEnabled() {
+	return GpuProfileLevel() != 0;
 }
 } // namespace
 
@@ -566,45 +580,62 @@ void CommandScheduler::ProfileBegin() {
 	if (m_profile_pool == nullptr) {
 		vk::QueryPoolCreateInfo info {};
 		info.queryType  = vk::QueryType::eTimestamp;
-		info.queryCount = ProfileBlocks * ProfileBlockQueries;
+		info.queryCount = ProfileBlockCount() * ProfileQueries();
 		if (m_graphics.device.createQueryPool(&info, nullptr, &m_profile_pool) !=
 		    vk::Result::eSuccess) {
 			m_profile_pool = nullptr;
 			return;
 		}
-		m_profile_blocks.resize(ProfileBlocks);
+		m_profile_blocks.resize(ProfileBlockCount());
 	}
-	const auto index = m_profile_next % ProfileBlocks;
+	const auto index = m_profile_next % ProfileBlockCount();
 	auto&      block = m_profile_blocks[index];
 	if (block.tick != 0) {
 		// Every block still waits for its results; leave this command buffer unprofiled.
 		return;
 	}
-	m_command.Handle().resetQueryPool(m_profile_pool, index * ProfileBlockQueries,
-	                                  ProfileBlockQueries);
+	m_command.Handle().resetQueryPool(m_profile_pool, index * ProfileQueries(),
+	                                  ProfileQueries());
 	block.labels.clear();
 	block.used        = 0;
 	block.tick        = UINT64_MAX;
 	m_profile_current = static_cast<int32_t>(index);
 	m_command.Handle().writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, m_profile_pool,
-	                                  index * ProfileBlockQueries);
+	                                  index * ProfileQueries());
 	block.labels.push_back({"(command start)", 0, 0});
 	block.used = 1;
 }
 
 void CommandScheduler::ProfileMark(const char* kind, uint64_t shader, uint64_t secondary,
                                    uint64_t groups) {
+	if (std::exchange(m_profile_skip, false)) {
+		return;
+	}
 	if (m_profile_current < 0 || m_command.IsInvalid()) {
 		return;
 	}
 	auto& block = m_profile_blocks[m_profile_current];
-	if (block.used + 1 >= ProfileBlockQueries) {
+	if (block.used + 1 >= ProfileQueries()) {
 		return;
 	}
 	m_command.Handle().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_profile_pool,
-	                                  m_profile_current * ProfileBlockQueries + block.used);
+	                                  m_profile_current * ProfileQueries() + block.used);
 	block.labels.push_back({kind, shader, secondary, groups, g_guest_compute_queue});
 	block.used++;
+}
+
+void CommandScheduler::ProfilePass(uint64_t color, uint64_t depth) {
+	if (GpuProfileLevel() != 2) {
+		return;
+	}
+	if (m_profile_current >= 0) {
+		const auto& last = m_profile_blocks[m_profile_current].labels.back();
+		if (std::string_view {last.kind} != "pass" || last.shader != color ||
+		    last.secondary != depth) {
+			ProfileMark("pass", color, depth);
+		}
+	}
+	m_profile_skip = true;
 }
 
 void CommandScheduler::ProfileEnd() {
@@ -613,7 +644,7 @@ void CommandScheduler::ProfileEnd() {
 	}
 	auto& block = m_profile_blocks[m_profile_current];
 	m_command.Handle().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_profile_pool,
-	                                  m_profile_current * ProfileBlockQueries + block.used);
+	                                  m_profile_current * ProfileQueries() + block.used);
 	block.used++;
 }
 
@@ -632,7 +663,7 @@ void CommandScheduler::ProfileCollect(uint64_t known) {
 	}
 	std::vector<uint64_t> stamps;
 	const double          period = m_graphics.physical_device_properties.limits.timestampPeriod;
-	for (uint32_t index = 0; index < ProfileBlocks; index++) {
+	for (uint32_t index = 0; index < ProfileBlockCount(); index++) {
 		auto& block = m_profile_blocks[index];
 		if (block.tick == 0 || block.tick == UINT64_MAX || block.tick > known) {
 			continue;
@@ -640,7 +671,7 @@ void CommandScheduler::ProfileCollect(uint64_t known) {
 		stamps.assign(block.used, 0);
 		if (block.used >= 2 &&
 		    m_graphics.device.getQueryPoolResults(
-		        m_profile_pool, index * ProfileBlockQueries, block.used,
+		        m_profile_pool, index * ProfileQueries(), block.used,
 		        stamps.size() * sizeof(uint64_t), stamps.data(), sizeof(uint64_t),
 		        vk::QueryResultFlagBits::e64) == vk::Result::eSuccess) {
 			for (uint32_t i = 0; i + 1 < block.used && i < block.labels.size(); i++) {

@@ -22,15 +22,21 @@ struct Slot {
 	std::atomic<uint64_t> count {0};
 	bool                  light   = false; // Also timed at level 2.
 	bool                  sampled = false; // Timed at level 2 in one draw of SampleEvery.
+	// Of the sums, the calls of SlowNs or more: few dear calls or many cheap ones.
+	std::atomic<uint64_t> slow_ns {0};
+	std::atomic<uint64_t> slow_count {0};
 	// The part of the sums already reported.
-	uint64_t reported_ns    = 0;
-	uint64_t reported_count = 0;
+	uint64_t reported_ns         = 0;
+	uint64_t reported_count      = 0;
+	uint64_t reported_slow_ns    = 0;
+	uint64_t reported_slow_count = 0;
 };
 
 // A prime, so a repeating pattern of draws does not always give the same ones.
 inline constexpr uint32_t SampleEvery = 17;
 
 inline constexpr size_t MaxSlots = 128;
+inline constexpr uint64_t SlowNs = 20000;
 
 namespace Detail {
 inline std::array<Slot, MaxSlots> g_slots {};
@@ -61,7 +67,8 @@ inline std::mutex                 g_mutex;
 }
 
 [[nodiscard]] constexpr bool IsLight(std::string_view name) {
-	constexpr std::array<std::string_view, 24> names {
+	constexpr std::array<std::string_view, 26> names {
+	    "targets.color-miss", "targets.depth-miss",
 	    "gpu.process",      "draw",          "draw.execute", "draw.programs", "draw.targets",
 	    "dispatch",         "dispatch.bind", "bda.sync",     "sched.submit",  "sched.wait",
 	    "tex.create-image", "tex.delete-image", "copy.buffer", "readback.on-gpu-thread",
@@ -79,7 +86,8 @@ inline std::mutex                 g_mutex;
 
 // The parts of a draw: too many to time each one of all draws.
 [[nodiscard]] constexpr bool IsSampled(std::string_view name) {
-	constexpr std::array<std::string_view, 20> names {
+	constexpr std::array<std::string_view, 23> names {
+	    "targets.colors",        "targets.depth",        "targets.tile-clears",
 	    "draw.execute.bindings", "draw.execute.vertex",  "draw.execute.pipeline",
 	    "draw.execute.rest",     "draw.rest.targets",    "draw.rest.commit",
 	    "draw.rest.state",       "draw.rest.emit",       "commit.transit",
@@ -139,13 +147,16 @@ public:
 		if (m_slot != nullptr) {
 			// A sampled time stands for the draws left out.
 			const uint64_t weight = Level() == 2 && !m_slot->light ? SampleEvery : 1u;
-			m_slot->ns.fetch_add(static_cast<uint64_t>(
-			                         std::chrono::duration_cast<std::chrono::nanoseconds>(
-			                             std::chrono::steady_clock::now() - m_start)
-			                             .count()) *
-			                         weight,
-			                     std::memory_order_relaxed);
+			const auto ns = static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(
+			        std::chrono::steady_clock::now() - m_start)
+			        .count());
+			m_slot->ns.fetch_add(ns * weight, std::memory_order_relaxed);
 			m_slot->count.fetch_add(weight, std::memory_order_relaxed);
+			if (ns >= SlowNs) {
+				m_slot->slow_ns.fetch_add(ns * weight, std::memory_order_relaxed);
+				m_slot->slow_count.fetch_add(weight, std::memory_order_relaxed);
+			}
 		}
 	}
 	Scope(const Scope&)            = delete;
@@ -162,7 +173,8 @@ private:
 	std::chrono::steady_clock::time_point m_start {};
 };
 
-// Calls log(name, ms_per_s, count_per_s) for each slot, for the time since the last call. The sums
+// Calls log(name, ms_per_s, count_per_s, slow_ms_per_s, slow_count_per_s) for each slot, for the
+// time since the last call; slow: the calls of SlowNs or more. The sums
 // themselves only grow. One thread.
 template <typename Log>
 void Report(double seconds, Log&& log) {
@@ -176,7 +188,13 @@ void Report(double seconds, Log&& log) {
 		const auto total_count = slot.count.load(std::memory_order_relaxed);
 		const auto ns          = total_ns - std::exchange(slot.reported_ns, total_ns);
 		const auto n           = total_count - std::exchange(slot.reported_count, total_count);
-		log(slot.name, static_cast<double>(ns) / 1e6 / seconds, static_cast<double>(n) / seconds);
+		const auto total_slow_ns    = slot.slow_ns.load(std::memory_order_relaxed);
+		const auto total_slow_count = slot.slow_count.load(std::memory_order_relaxed);
+		const auto slow_ns = total_slow_ns - std::exchange(slot.reported_slow_ns, total_slow_ns);
+		const auto slow_n =
+		    total_slow_count - std::exchange(slot.reported_slow_count, total_slow_count);
+		log(slot.name, static_cast<double>(ns) / 1e6 / seconds, static_cast<double>(n) / seconds,
+		    static_cast<double>(slow_ns) / 1e6 / seconds, static_cast<double>(slow_n) / seconds);
 	}
 }
 

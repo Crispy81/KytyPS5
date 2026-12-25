@@ -1195,16 +1195,25 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	}
 	auto& targets       = m_targets;
 	targets.color_count = 0;
-	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
-		if ((state.mrt_mask & (1u << slot)) != 0) {
-			ResolveRenderColorTarget(buffer, targets.colors[targets.color_count], slot);
-			if (targets.colors[targets.color_count].image_id) {
-				targets.color_count++;
+	{
+		KYTY_HOST_SCOPE("targets.colors");
+		for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
+			if ((state.mrt_mask & (1u << slot)) != 0) {
+				ResolveRenderColorTarget(buffer, targets.colors[targets.color_count], slot);
+				if (targets.colors[targets.color_count].image_id) {
+					targets.color_count++;
+				}
 			}
 		}
 	}
-	ResolveRenderDepthTarget(buffer, targets.depth);
-	ApplyPendingTileClears(buffer, targets.depth);
+	{
+		KYTY_HOST_SCOPE("targets.depth");
+		ResolveRenderDepthTarget(buffer, targets.depth);
+	}
+	{
+		KYTY_HOST_SCOPE("targets.tile-clears");
+		ApplyPendingTileClears(buffer, targets.depth);
+	}
 	// KYTY_SKIP_DEPTH_RANGE=<hex addr>+<hex size>[,...]: diagnostic, drops depth-only draws whose
 	// depth target lies in a range (for example a shadow atlas) to see what they contribute.
 	if (targets.color_count == 0 && targets.depth.image_id &&
@@ -1911,6 +1920,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	m_context.GetCommandScheduler().NoteGpuPipeline(pipeline.pipeline, pipeline.joined,
 	                                                pipeline.uses_push_descriptors);
+	m_context.GetCommandScheduler().ProfilePass(
+	    m_targets.color_count != 0 ? m_targets.colors[0].desc.info.data.address : 0,
+	    m_targets.depth.image_id ? m_targets.depth.desc.info.data.address : 0);
 	m_context.GetCommandScheduler().TraceGpuWork(
 	    mesh_task ? "mesh-task" : mesh_active ? "mesh" : draw.Name(),
 	    state.vertex_info[0].stage.module->info.shader_hash,

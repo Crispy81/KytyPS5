@@ -10,6 +10,9 @@
 
 namespace Libs::Graphics {
 
+// Buffer reads over counters still queued, for the KYTY_LABEL_PASS log: they get the old bytes.
+inline uint64_t g_queued_counter_reads = 0; // GPU thread.
+
 // The guest-memory writes that wait for the host GPU: occlusion counters and the labels after them
 // (KYTY_OCCLUSION_DEFER). The GPU thread issues them in batches, the priority thread stores each
 // batch in order and completes it, and the GPU thread then applies it, telling the caches of the
@@ -32,6 +35,10 @@ public:
 			m_writes.push_back({m_issued, write});
 			auto& range = m_ranges[write.address];
 			range       = {std::max(range.end, write.address + write.size), m_issued};
+			if (!write.label) {
+				m_counters_begin = std::min(m_counters_begin, write.address);
+				m_counters_end   = std::max(m_counters_end, write.address + write.size);
+			}
 		}
 		return m_issued;
 	}
@@ -58,6 +65,34 @@ public:
 		return false;
 	}
 
+	// The value the bytes get from the newest unapplied write over them, when that is a label over
+	// all of them.
+	[[nodiscard]] bool NewestLabel(uint64_t address, uint64_t size, uint64_t* value) const {
+		for (auto it = m_writes.rbegin(); it != m_writes.rend(); ++it) {
+			const auto& write = it->write;
+			if (write.address >= address + size || address >= write.address + write.size) {
+				continue;
+			}
+			if (!write.label || write.address > address ||
+			    write.address + write.size < address + size || write.size > sizeof(uint64_t)) {
+				return false;
+			}
+			const auto shifted = write.value >> ((address - write.address) * 8u);
+			*value = size >= sizeof(uint64_t) ? shifted : shifted & ((1ull << (size * 8u)) - 1u);
+			return true;
+		}
+		return false;
+	}
+
+	// Whether unapplied counters may cover a byte of the range; cheap when they are elsewhere.
+	[[nodiscard]] bool MayOverlapCounters(uint64_t address, uint64_t size) const {
+		return address < m_counters_end && m_counters_begin < address + size &&
+		       std::ranges::any_of(m_writes, [&](const Entry& entry) {
+			       return !entry.write.label && entry.write.address < address + size &&
+			              address < entry.write.address + entry.write.size;
+		       });
+	}
+
 	// Blocks until every issued batch is stored. The work it waits for must be submitted.
 	void Wait() const {
 		for (auto completed = Completed(); completed != m_issued; completed = Completed()) {
@@ -79,6 +114,10 @@ public:
 			}
 			func(entry.write);
 		}
+		if (m_writes.empty()) {
+			m_counters_begin = UINT64_MAX;
+			m_counters_end   = 0;
+		}
 	}
 
 private:
@@ -95,6 +134,8 @@ private:
 
 	std::deque<Entry>         m_writes;
 	std::map<uint64_t, Range> m_ranges;
+	uint64_t                  m_counters_begin = UINT64_MAX; // Around all unapplied counters.
+	uint64_t                  m_counters_end   = 0;
 	uint64_t                  m_issued = 0;
 	uint64_t                  m_tick   = 0;
 	std::atomic<uint64_t>     m_completed {0};

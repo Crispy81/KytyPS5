@@ -74,6 +74,15 @@ void TestDeferredWrites() {
 	CHECK(writes.Overlaps(0x2004, 4) && !writes.Overlaps(0x2008, 4));
 	CHECK(writes.Overlaps(0, UINT64_MAX));
 
+	// The newest label's bytes, unless the newest write there is a counter or covers only a part.
+	uint64_t value = 0;
+	CHECK(writes.NewestLabel(0x2000, 4, &value) && value == 3);
+	CHECK(writes.NewestLabel(0x2000, 8, &value) && value == 3);
+	CHECK(writes.NewestLabel(0x2004, 4, &value) && value == 0);
+	CHECK(!writes.NewestLabel(0x1000, 4, &value) && !writes.NewestLabel(0x3000, 4, &value));
+	CHECK(!writes.NewestLabel(0x2004, 8, &value));
+	CHECK(writes.MayOverlapCounters(0x10ff, 1) && !writes.MayOverlapCounters(0x1100, 0x2000));
+
 	// Nothing is applied before it is stored, and then once and in order.
 	CHECK(Applied(writes).empty());
 	writes.Complete(a);
@@ -85,6 +94,7 @@ void TestDeferredWrites() {
 	CHECK(!writes.Outstanding() && !writes.Empty());
 	CHECK((Applied(writes) == std::vector<uint64_t> {3}));
 	CHECK(writes.Empty() && !writes.Overlaps(0x2000, 4));
+	CHECK(!writes.NewestLabel(0x2000, 4, &value) && !writes.MayOverlapCounters(0x1000, 256));
 
 	// Two threads: a wait returns with every batch stored.
 	constexpr uint64_t count = 20000;

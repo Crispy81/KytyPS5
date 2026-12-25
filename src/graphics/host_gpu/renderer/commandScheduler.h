@@ -85,6 +85,8 @@ public:
 	// Charges the GPU time from here to the next mark to `kind` (KYTY_GPU_PROFILE=1).
 	void ProfileMark(const char* kind, uint64_t shader = 0, uint64_t secondary = 0,
 	                 uint64_t groups = 0);
+	// KYTY_GPU_PROFILE=2: before the mark of a draw to these targets, which it replaces.
+	void ProfilePass(uint64_t color, uint64_t depth);
 	void TraceGpuWork(const char* kind, uint64_t shader, uint64_t secondary,
 	                  uint64_t a, uint64_t b, uint64_t c);
 	// Records work for the device-loss dump. The emulator's own passes call it directly, guest
@@ -230,14 +232,13 @@ private:
 		uint32_t                  used = 0;
 		std::vector<ProfileLabel> labels;
 	};
-	static constexpr uint32_t ProfileBlocks      = 64;
-	static constexpr uint32_t ProfileBlockQueries = 4096;
 	void                      ProfileBegin();
 	void                      ProfileEnd();
 	void                      ProfileSubmitted(uint64_t tick);
 	void                      ProfileCollect(uint64_t known);
 	vk::QueryPool             m_profile_pool    = nullptr;
 	int32_t                   m_profile_current = -1;
+	bool                      m_profile_skip    = false; // The next mark belongs to a pass.
 	uint32_t                  m_profile_next    = 0;
 	std::vector<ProfileBlock> m_profile_blocks;
 	struct ProfileTotal {

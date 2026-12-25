@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+#include "common/hostProfile.h"
 #include <cinttypes>
 #include <cstdlib>
 #include <mutex>
@@ -75,6 +76,7 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 		BindRenderTarget(r.image_id);
 		return;
 	}
+	KYTY_HOST_SCOPE("targets.color-miss");
 	const auto samples = render_sample_count(rt.attrib.num_fragments);
 	// TODO(PPSA24156): Replace this 2x MSAA approximation with proper 4-coverage/2-fragment EQAA.
 	const bool approximate_eqaa = rt.attrib.num_samples == 2 && rt.attrib.num_fragments == 1;
