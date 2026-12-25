@@ -16980,7 +16980,7 @@ public:
               "compressed atlas aliases reloaded stale CPU bytes over GPU-written blocks");
 
       // A CP copy of a mip-tail block into one layer of a GPU-written array writes that layer's
-      // tail levels on the GPU and keeps every other texel.
+      // tail levels on the GPU, keeps every other texel, and writes the block to guest memory.
       {
         auto &buffer_cache = resources.GetBufferCache();
         constexpr uint64_t atlas_address = base + 0xe40000;
@@ -17025,6 +17025,18 @@ public:
         texture_cache.MarkGpuWritten(atlas.image_id);
         LibKernel::Memory::InstallGpuResources(&resources);
         buffer_cache.CopyBuffer(atlas_address + slice_size, source_address, 0x1000, false, false);
+        // Guest memory has the copy at once, for a texture that replaces the image, and nothing else
+        // of the image, which stays GPU-written.
+        std::vector<uint32_t> guest_words(2 * slice_words);
+        Require(name, "mip-tail copy guest bytes",
+                LibKernel::Memory::TryReadBacking(atlas_address, guest_words.data(),
+                                                  2 * slice_size) &&
+                    std::equal(source_words, source_words + tail_words,
+                               guest_words.begin() + slice_words) &&
+                    std::count(guest_words.begin(), guest_words.end(), guest_value) ==
+                        static_cast<ptrdiff_t>(2 * slice_words - tail_words) &&
+                    texture_cache.GetImage(atlas.image_id).SafeToDownload(),
+                "a copy into a GPU-written image skipped guest memory or untracked the image");
         // A stencil plane has no native image, so a copy into all of it stays on the CPU.
         auto depth = MakeLinearDesc(
             base + 0xd00000, 0, vk::Format::eD32SfloatS8Uint, Prospero::BufferFormat::k32Float,
@@ -17053,7 +17065,7 @@ public:
           const bool texel = words[word] == gpu_value;
           const auto copied = words[slice_words + word];
           tail &= (texel || words[word] == guest_value) &&
-                  copied == (texel ? source_words[word] : guest_value);
+                  copied == source_words[word];
           texel_words += texel;
         }
         for (uint64_t word = tail_words; word < slice_words; ++word) {
@@ -17068,6 +17080,25 @@ public:
                                                   stencil.size) &&
                     std::equal(stencil_words.begin(), stencil_words.end(), source_words),
                 "a copy into a stencil plane lost its bytes");
+        // A source the GPU wrote through a buffer is newer than guest memory: both the image and
+        // guest memory get the GPU's bytes.
+        {
+          constexpr uint64_t gpu_source = base + 0xe90000;
+          constexpr uint32_t buffer_value = 0x3c3c3c3cu;
+          std::fill_n(reinterpret_cast<uint32_t *>(gpu_source), tail_words, guest_value);
+          LibKernel::Memory::InstallGpuResources(&resources);
+          texture_cache.MarkGpuWritten(atlas.image_id);
+          auto [written, written_offset] =
+              buffer_cache.ObtainBuffer(gpu_source, 0x1000, true, false);
+          written->Fill(written_offset, 0x1000, buffer_value);
+          buffer_cache.CopyBuffer(atlas_address, gpu_source, 0x1000, false, false);
+          LibKernel::Memory::InstallGpuResources(nullptr);
+          Require(name, "copy of GPU-written bytes into an image",
+                  LibKernel::Memory::TryReadBacking(atlas_address, words.data(), 0x1000) &&
+                      std::all_of(words.begin(), words.begin() + tail_words,
+                                  [](uint32_t word) { return word == buffer_value; }),
+                  "guest memory got the source's stale guest bytes");
+        }
         // Copies that end or start inside a level, or land in a CPU-dirty image or in a range a
         // buffer holds, keep the CPU path.
         LibKernel::Memory::InstallGpuResources(&resources);

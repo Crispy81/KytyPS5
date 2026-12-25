@@ -606,6 +606,8 @@ private:
 	void ReportReadOrigins();
 	// KYTY_COPY_SKIP: false, with nothing written, when the plain copy has to do it. GPU thread.
 	[[nodiscard]] bool CopyChangedParts(uint64_t dst, uint64_t src, uint64_t size);
+	// KYTY_COPY_IMAGE_GUEST: puts the bytes of a copy that went into an image in guest memory too.
+	void CopyImageBytesToGuest(uint64_t dst, uint64_t src, uint64_t size);
 	void ReportBda();
 	static bool                   DirtyOriginEnabled();
 	void                          LogDirtyOrigin(const char* reason, uint64_t vaddr);
