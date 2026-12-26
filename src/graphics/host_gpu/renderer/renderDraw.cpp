@@ -25,6 +25,7 @@
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/drawFeatures.h"
 #include "graphics/host_gpu/renderer/drawReuse.h"
+#include "graphics/host_gpu/renderer/meshDrawParts.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -450,6 +451,7 @@ struct DrawCallInfo {
 	uint32_t index_count    = 0;
 	uint32_t instance_count = 0;
 	uint64_t index_address  = 0; // For KYTY_DROP_LOG.
+	bool     from_memory    = false; // The counts were read from an indirect record.
 
 	[[nodiscard]] const char* Name() const { return indexed ? "DrawIndex" : "DrawIndexAuto"; }
 };
@@ -1648,6 +1650,30 @@ static void NoteDrawForBreakdown(const CommandBuffer& buffer, const DrawCallInfo
 	Breakdown::Note(note);
 }
 
+// A mesh draw past what the host launches at once: the first 32, then every doubling.
+static void NoteLongMeshDraw(const DrawCallInfo& draw, const DrawRenderState& state,
+                             const DrawEmitInfo& emit, const DrawIndexBufferSource& index_source,
+                             uint32_t groups, uint32_t instances, uint32_t per_launch,
+                             const char* note) {
+	static uint64_t seen = 0;
+	seen++;
+	if (seen > 32 && !std::has_single_bit(seen)) {
+		return;
+	}
+	const auto& mesh = state.vertex_info[0].mesh;
+	LOGF("MeshDrawParts: draw %" PRIu64 " past the host's launch limit: groups=%u instances=%u "
+	     "launched in parts of %u, %u instances%s | %s count=%u from_memory=%d first_vertex=%d "
+	     "index_size=%u index_addr=0x%010" PRIx64 " primitive=%u per_group=%u/%u fast_launch=%d "
+	     "primitive_id=%d vs=%016" PRIx64 " ps=%016" PRIx64 "\n",
+	     seen, groups, draw.instance_count, per_launch, instances,
+	     note, draw.Name(), draw.index_count, draw.from_memory ? 1 : 0,
+	     emit.vertex_offset, index_source.guest_element_size, index_source.address,
+	     mesh.input_primitive, mesh.primitives_per_group, mesh.vertices_per_group,
+	     mesh.fast_launch ? 1 : 0, mesh.input_primitive_id ? 1 : 0,
+	     state.vertex_info[0].stage.module->info.shader_hash,
+	     state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0);
+}
+
 void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
                                          const DrawRenderState& state, const DrawEmitInfo& emit,
                                          const DrawIndexBufferSource& index_source) {
@@ -1661,7 +1687,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	const bool  mesh_task     = state.vertex_info[0].stage.module->mesh_task;
 	const auto& mesh          = state.vertex_info[0].mesh;
 	const auto& limits        = m_context.GetGraphics().mesh_shader_properties;
-	uint32_t    mesh_groups   = 0;
+	uint32_t    mesh_groups    = 0; // Of the draw, along x, and of each launch.
+	uint32_t    launch_groups  = 0;
+	uint32_t    mesh_instances = 0;
 	if (mesh_active) {
 		EXIT_NOT_IMPLEMENTED(mesh.fast_launch && (draw.indexed || primitive_restart_enable));
 		static std::atomic_bool restart_warned = false;
@@ -1684,12 +1712,29 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			return;
 		}
 		mesh_groups = (primitives - 1u) / mesh.primitives_per_group + 1u;
-		if (mesh_groups > limits.maxMeshWorkGroupCount[0] ||
-		    draw.instance_count > limits.maxMeshWorkGroupCount[1] ||
-		    static_cast<uint64_t>(mesh_groups) * draw.instance_count >
-		        limits.maxMeshWorkGroupTotalCount) {
-			EXIT("mesh draw exceeds host workgroup limits: %ux%u\n", mesh_groups,
-			     draw.instance_count);
+		const MeshLaunchLimits launch {.groups    = limits.maxMeshWorkGroupCount[0],
+		                               .instances = limits.maxMeshWorkGroupCount[1],
+		                               .total     = limits.maxMeshWorkGroupTotalCount};
+		mesh_instances = MeshInstancesPerLaunch(draw.instance_count, launch);
+		launch_groups  = MeshGroupsPerLaunch(mesh_groups, mesh_instances, launch);
+		if (launch_groups < mesh_groups || mesh_instances < draw.instance_count) {
+			// Later parts cannot reach a fan's center or tell the shader their first primitive.
+			// The fan ends after its first part; primitive IDs start over in every part.
+			const bool fan = mesh.input_primitive ==
+			                 static_cast<uint32_t>(Prospero::PrimitiveType::kTriFan);
+			const bool exact = mesh_instances == draw.instance_count && !fan &&
+			                   !mesh.input_primitive_id;
+			// No real draw is this long: a wrong count must not hang the host GPU.
+			constexpr uint32_t MaxLaunches = 64;
+			const bool drop = launch_groups == 0 || mesh_groups / launch_groups >= MaxLaunches;
+			NoteLongMeshDraw(draw, state, emit, index_source, mesh_groups, mesh_instances,
+			                 launch_groups, drop ? ", DROPPED" : exact ? "" : ", NOT EXACT");
+			if (drop) {
+				return;
+			}
+			if (fan) {
+				mesh_groups = launch_groups;
+			}
 		}
 	}
 
@@ -1833,8 +1878,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		CommitIndexBuffer(vk_buffer, dynamic_state, index_binding);
 	}
 	using ShaderRecompiler::IR::PushData;
+	static_assert(std::tuple_size_v<MeshDrawData> == PushData::MeshDrawDwordCount);
+	MeshDrawData draw_data {};
 	if (mesh_active) {
-		std::array<uint32_t, PushData::MeshDrawDwordCount> draw_data {};
 		if (mesh_task) {
 			draw_data[0] = static_cast<uint32_t>(task_params);
 			draw_data[1] = static_cast<uint32_t>(task_params >> 32u);
@@ -1987,7 +2033,16 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	if (mesh_task) {
 		vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
 	} else if (mesh_active) {
-		vk_buffer.drawMeshTasksEXT(mesh_groups, draw.instance_count, 1);
+		vk_buffer.drawMeshTasksEXT(launch_groups, mesh_instances, 1);
+		for (uint32_t first = launch_groups; first < mesh_groups;) {
+			const auto groups = std::min(launch_groups, mesh_groups - first);
+			const auto part   = MeshDrawFrom(
+			    draw_data, first * mesh.primitives_per_group * mesh.InputPrimitiveStep());
+			vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
+			                        sizeof(part), part.data());
+			vk_buffer.drawMeshTasksEXT(groups, mesh_instances, 1);
+			first += groups;
+		}
 	} else if (args_buffer.first == nullptr) {
 		EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
 	} else if (draw.indexed) {
@@ -2168,7 +2223,8 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 	}
 
 	const DrawCallInfo draw {true, args.index_count, args.instance_count,
-	                         reinterpret_cast<uint64_t>(args.index_addr)};
+	                         reinterpret_cast<uint64_t>(args.index_addr),
+	                         args.offset_source == DrawOffsetSource::IndirectArgs};
 	if (!PrepareDrawRenderState(buffer, draw, state)) {
 		ResetBindings();
 		return true;
@@ -2232,7 +2288,8 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 
 	hw_check(buffer);
 
-	const DrawCallInfo draw {false, args.vertex_count, args.instance_count};
+	const DrawCallInfo draw {false, args.vertex_count, args.instance_count, 0,
+	                         args.offset_source == DrawOffsetSource::IndirectArgs};
 
 	auto& state = NextDrawState(ucfg, args.indirect);
 	if (!GetDrawTopology(ucfg, state.topology)) {
