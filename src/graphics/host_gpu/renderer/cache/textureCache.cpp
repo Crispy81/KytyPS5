@@ -457,6 +457,28 @@ constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
 	return max;
 }
 
+// KYTY_SNORM_CLEAR (default on; 0 for the old way): DCC fast clears of signed normalized colors.
+[[nodiscard]] bool SnormClearEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_SNORM_CLEAR");
+		return text == nullptr || *text == '\0' || *text != '0';
+	}();
+	return enabled;
+}
+
+[[nodiscard]] bool IsSnormColor(vk::Format format) {
+	switch (format) {
+		case vk::Format::eR8Snorm:
+		case vk::Format::eR8G8Snorm:
+		case vk::Format::eR8G8B8A8Snorm:
+		case vk::Format::eB8G8R8A8Snorm:
+		case vk::Format::eR16Snorm:
+		case vk::Format::eR16G16Snorm:
+		case vk::Format::eR16G16B16A16Snorm: return true;
+		default: return false;
+	}
+}
+
 [[nodiscard]] bool DecodeColorClear(const TextureCache::ImageDesc& desc, uint8_t code,
                                   vk::ClearColorValue& clear) {
 	const auto& metadata = desc.info.metadata;
@@ -506,7 +528,13 @@ constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
 		case vk::Format::eR32G32Sfloat:
 		case vk::Format::eR32G32B32A32Sfloat:
 		case vk::Format::eB10G11R11UfloatPack32: break;
-		default: return false;
+		default:
+			// The keys mean 0 and 1 here too. Jedi: Fallen Order clears its 1024x1024 R8G8B8A8Snorm
+			// map of the ground around the player to alpha 1 this way every frame.
+			if (IsSnormColor(format) && SnormClearEnabled()) {
+				break;
+			}
+			return false;
 	}
 	const float          rgb   = (code & 0x80u) != 0 ? 1.0f : 0.0f;
 	const float          alpha = (code & 0x40u) != 0 ? 1.0f : 0.0f;
@@ -524,6 +552,7 @@ constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
 	switch (format) {
 		case vk::Format::eB8G8R8A8Unorm:
 		case vk::Format::eB8G8R8A8Srgb:
+		case vk::Format::eB8G8R8A8Snorm:
 		case vk::Format::eA2R10G10B10UnormPack32:
 		case vk::Format::eA1R5G5B5UnormPack16:
 		case vk::Format::eR5G6B5UnormPack16: std::swap(channels[0], channels[2]); break;
@@ -534,6 +563,30 @@ constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
 	}
 	clear.float32 = channels;
 	return true;
+}
+
+// Names each format and key of a fast clear once: decoded signed ones, and any that is dropped, which
+// leaves old memory in the image. certain is false where only the GPU sees the metadata.
+void NoteColorClear(const TextureCache::ImageDesc& desc, uint8_t code, bool decoded, bool certain) {
+	const auto format = desc.view_info.format;
+	if (decoded ? !IsSnormColor(format) : (code & 0x1fu) != 0) {
+		return;
+	}
+	static std::mutex                   mutex;
+	static std::unordered_set<uint64_t> seen;
+	const uint64_t key = (static_cast<uint64_t>(format) << 16u) | (uint64_t {code} << 8u) |
+	                     (static_cast<uint64_t>(desc.type) << 2u) | (decoded ? 2u : 0u) |
+	                     (certain ? 1u : 0u);
+	std::scoped_lock lock {mutex};
+	if (seen.size() < 256u && seen.insert(key).second) {
+		LOGF("ColorClearKey: %s code=0x%02x %s addr=0x%016" PRIx64 " %ux%u binding=%u meta=0x%016" PRIx64
+		     " word=0x%016" PRIx64 "\n",
+		     vk::to_string(format).c_str(), code,
+		     decoded ? "cleared" : (certain ? "NOT DECODED" : "cannot be decoded if used"),
+		     desc.info.data.address, desc.info.extent.width, desc.info.extent.height,
+		     static_cast<uint32_t>(desc.type), desc.info.metadata.range.address,
+		     desc.info.metadata.clear_word);
+	}
 }
 
 } // namespace
@@ -2418,6 +2471,10 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			}
 			return;
 		}
+		if (desc.info.metadata.kind == ImageMetadataKind::Dcc) {
+			constexpr uint32_t OpaqueBlack = 0x40u >> 5u;
+			NoteColorClear(desc, 0x40, (keys & (1u << OpaqueBlack)) != 0, false);
+		}
 		{
 			std::scoped_lock lock {m_lock};
 			auto&            image = m_slot_images[id];
@@ -2522,6 +2579,9 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		}
 		vk::ClearValue clear {};
 		if (!DecodeColorClear(desc, code, clear.color)) {
+			if (desc.info.metadata.kind == ImageMetadataKind::Dcc) {
+				NoteColorClear(desc, code, false, true);
+			}
 			continue;
 		}
 		std::array<uint8_t, MetadataBlockSize> block;
@@ -2543,6 +2603,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		if (!uniform) {
 			continue;
 		}
+		NoteColorClear(desc, code, true, true);
 		{
 			std::scoped_lock lock {m_lock};
 			const auto& image = m_slot_images[id];
