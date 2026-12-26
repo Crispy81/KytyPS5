@@ -709,6 +709,7 @@ target_include_directories(occlusion_queries_tests PRIVATE ${inc_headers})
 add_executable(command_recorder_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/CommandRecorderTests.cpp"
 	"${KYTY_TESTS_DIR}/MeshDrawPartsTests.cpp"
+	"${KYTY_TESTS_DIR}/CheatWritesTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/commandRecorder.cpp")
 target_link_libraries(command_recorder_tests common fmt::fmt Vulkan::Headers kyty_test_gtest)
 target_include_directories(command_recorder_tests PRIVATE ${inc_headers})
