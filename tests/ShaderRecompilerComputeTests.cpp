@@ -15567,6 +15567,56 @@ public:
       context.ShutdownGpu();
       LibKernel::Memory::InstallGpuResources(nullptr);
     }
+    {
+      // PPSA02199's 1024x1024 R8G8B8A8Snorm map of the ground around the player.
+      constexpr uint64_t snorm_dcc = base + 0x400000;
+      constexpr uint64_t snorm_dcc_size = 0x4000;
+      std::memset(mapped, 0x5a, 0x400000);
+      std::memset(reinterpret_cast<void *>(snorm_dcc), 0xff, snorm_dcc_size);
+      RenderContext context(m_runtime_context);
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, allocation_size);
+      auto &cache = context.GetTextureCache();
+      auto &executor = context.GetRenderExecutor();
+      const ShaderTextureResource descriptor{{static_cast<uint32_t>(base >> 8u),
+          0xc3900000u, 0x00ffc0ffu, 0x91b00facu, 0, 0x00700000u,
+          0x006b0000u | (static_cast<uint32_t>(snorm_dcc >> 8u) << 24u),
+          static_cast<uint32_t>(snorm_dcc >> 16u)}};
+      ShaderRecompiler::IR::DescriptorValue value{};
+      value.dword_count = 8;
+      std::copy_n(descriptor.fields, 8, value.dwords.begin());
+      ShaderRecompiler::IR::ImageResource resource{};
+      resource.resource_class = ShaderRecompiler::IR::ImageResourceClass::Sampled;
+      resource.numeric_class = Prospero::TextureNumericClass::Float;
+      resource.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+      resource.read = true;
+      struct SnormClear {
+        u32 fill, texel;
+      };
+      for (const auto clear : {SnormClear{0x40404040u, 0x7f000000u},
+                               SnormClear{0x80808080u, 0x007f7f7fu},
+                               SnormClear{0xc0c0c0c0u, 0x7f7f7f7fu}, SnormClear{0u, 0u}}) {
+        WriteMetadata(context, snorm_dcc, snorm_dcc_size, clear.fill);
+        auto binding = RenderExecutorTestAccess::ResolveTexture(executor, resource, value);
+        (void)cache.FindTexture(binding.image_id, binding.desc);
+        Require(name, "signed DCC clear",
+                binding.desc.view_info.format == vk::Format::eR8G8B8A8Snorm &&
+                    binding.desc.info.metadata.range == GuestRange{snorm_dcc, snorm_dcc_size} &&
+                    ReadCachedTexel(name, context, binding.image_id, {1023, 1023, 0}) ==
+                        std::vector<u32>{clear.texel},
+                "a DCC clear of a signed normalized image was dropped");
+      }
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+      context.ShutdownGpu();
+      LibKernel::Memory::InstallGpuResources(nullptr);
+    }
     Require(name, "unmap",
             Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
             "captured scene mapping release failed");
