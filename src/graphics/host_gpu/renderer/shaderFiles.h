@@ -8,6 +8,7 @@
 #include <functional>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 // Finds the shaders a game ships, without running it. Every size and offset comes from the game's
@@ -41,6 +42,17 @@ struct Stats {
 	std::vector<std::string> notes;
 };
 
+// Geometry shaders come as a front and a back piece that the game fuses when it runs. Which belong
+// together is in the library's shader maps; all pieces of a small library go with each other.
+struct Pairs {
+	struct Pair {
+		uint32_t front = 0; // Of the binaries.
+		uint32_t back  = 0;
+	};
+	std::vector<Pair>            list;
+	std::unordered_set<uint64_t> seen;
+};
+
 // Reads size bytes at offset, or returns false.
 using Reader = std::function<bool(uint64_t offset, void* data, uint64_t size)>;
 
@@ -61,10 +73,11 @@ const char* ReadPakIndex(const Reader& read, uint64_t file_size, std::string_vie
 uint32_t ParseBinaries(std::span<const uint8_t> entry, std::vector<Binary>& binaries);
 // Appends the shaders of an Unreal Engine shader library not seen before. Returns why not.
 const char* ReadLibrary(std::span<const uint8_t> library, std::vector<Binary>& binaries,
-                        Stats& stats);
+                        Stats& stats, Pairs* pairs = nullptr);
 
 // Every different shader below `root`: one per code and settings.
-std::vector<Binary> Scan(const std::filesystem::path& root, Stats& stats);
+std::vector<Binary> Scan(const std::filesystem::path& root, Stats& stats,
+                         Pairs* pairs = nullptr);
 
 } // namespace Libs::Graphics::ShaderFiles
 

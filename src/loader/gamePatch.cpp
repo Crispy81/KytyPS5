@@ -4,6 +4,7 @@
 #include "common/stringUtils.h"
 #include "common/virtualMemory.h"
 #include "kernel/memory.h"
+#include "loader/cheatWrites.h"
 #include "loader/elf.h"
 #include "loader/runtimeLinker.h"
 #include "loader/systemContent.h"
@@ -35,27 +36,6 @@ namespace Loader::GamePatch {
 namespace {
 
 constexpr uint64_t kPageSize = 0x4000;
-
-struct Write {
-	uint64_t             source_address = 0;
-	uint64_t             target_address = 0;
-	std::vector<uint8_t> off;
-	std::vector<uint8_t> on;
-
-	bool operator==(const Write& other) const {
-		return source_address == other.source_address && off == other.off && on == other.on;
-	}
-};
-
-// One cheat. Writes inside the matched module switch between their off and on bytes; writes
-// outside it fill code caves, which stay in place while the cheat is off.
-struct Mod {
-	std::string        name;
-	std::string        process; // The executable it is for; the file's own by default.
-	bool               enabled = false;
-	bool               usable  = true; // False when its bytes no longer match the game.
-	std::vector<Write> writes;
-};
 
 struct Plan {
 	std::string           title_id;
@@ -133,6 +113,7 @@ bool LoadPlan(const std::filesystem::path& path, Plan* plan, std::string* error)
 	} catch (const std::exception& e) {
 		return Fail(error, std::string("invalid cheat file: ") + e.what());
 	}
+	FindBases(&plan->mods);
 	return true;
 }
 
@@ -180,16 +161,6 @@ bool IsInsideProgram(const Program& program, uint64_t address, size_t size) {
 	       address + size <= program.base_vaddr + program.mapped_size;
 }
 
-bool IsZero(const std::vector<uint8_t>& bytes) {
-	return std::all_of(bytes.begin(), bytes.end(), [](uint8_t byte) { return byte == 0; });
-}
-
-// Cheat files describe a code cave either with zero off bytes or with the same bytes for on and
-// off. Neither says what the module holds, so neither can be matched against it.
-bool IsCaveWrite(const Write& write) {
-	return IsZero(write.off) || write.off == write.on;
-}
-
 bool Equals(uint64_t address, const std::vector<uint8_t>& bytes) {
 	return std::memcmp(reinterpret_cast<const void*>(address), bytes.data(), bytes.size()) == 0;
 }
@@ -198,6 +169,9 @@ bool Equals(uint64_t address, const std::vector<uint8_t>& bytes) {
 bool TranslateMod(Mod* mod, const Program& program, uint64_t source_base) {
 	for (auto& write: mod->writes) {
 		write.target_address = Translate(program, source_base, write.source_address);
+		if (write.in_base) {
+			continue; // Matched against its base cheat when the file was read.
+		}
 		const bool inside = IsInsideProgram(program, write.target_address, write.off.size());
 		if (!inside && IsCaveWrite(write)) {
 			continue;
@@ -229,7 +203,7 @@ bool Matches(Plan* plan, const Program& program, uint64_t* source_base) {
 				continue;
 			}
 			for (const auto& write: mod.writes) {
-				if (anchor == nullptr && !IsCaveWrite(write)) {
+				if (anchor == nullptr && !write.in_base && !IsCaveWrite(write)) {
 					anchor = &write;
 				}
 			}
@@ -241,7 +215,10 @@ bool Matches(Plan* plan, const Program& program, uint64_t* source_base) {
 
 	// The anchor's bytes can occur many times in the module (a common instruction), so every
 	// placement is tried, plus offsets taken as relative to the module base, and the one where
-	// the most cheats find their bytes wins. Enabled cheats must all match.
+	// the most cheats find their bytes wins. Enabled cheats must all match. A cheat that edits
+	// another's code says nothing about the module, so it does not count.
+	const auto total = static_cast<size_t>(std::count_if(
+	    plan->mods.begin(), plan->mods.end(), [](const Mod& mod) { return mod.base.empty(); }));
 	bool     found_any  = false;
 	uint64_t best_base  = 0;
 	size_t   best_score = 0;
@@ -249,7 +226,7 @@ bool Matches(Plan* plan, const Program& program, uint64_t* source_base) {
 		size_t score = 0;
 		for (auto& mod: plan->mods) {
 			if (TranslateMod(&mod, program, base)) {
-				score++;
+				score += mod.base.empty() ? 1 : 0;
 			} else if (mod.enabled) {
 				return;
 			}
@@ -263,7 +240,7 @@ bool Matches(Plan* plan, const Program& program, uint64_t* source_base) {
 	consider(0);
 	const auto* ehdr = program.elf->GetEhdr();
 	const auto* phdr = program.elf->GetPhdr();
-	for (Elf64_Half index = 0; index < ehdr->e_phnum && best_score < plan->mods.size(); index++) {
+	for (Elf64_Half index = 0; index < ehdr->e_phnum && best_score < total; index++) {
 		const auto& segment = phdr[index];
 		if ((segment.p_type != PT_LOAD && segment.p_type != PT_OS_RELRO) ||
 		    segment.p_filesz < anchor->off.size()) {
@@ -272,7 +249,7 @@ bool Matches(Plan* plan, const Program& program, uint64_t* source_base) {
 
 		const auto* begin = reinterpret_cast<const uint8_t*>(program.base_vaddr + segment.p_vaddr);
 		const auto* end   = begin + segment.p_filesz;
-		for (const auto* current = begin; current < end && best_score < plan->mods.size();) {
+		for (const auto* current = begin; current < end && best_score < total;) {
 			const auto* found = std::search(current, end, anchor->off.begin(), anchor->off.end());
 			if (found == end) {
 				break;
@@ -302,7 +279,7 @@ void ReleaseCaves(std::vector<uint64_t>* cave_pages) {
 bool AllocateCaves(const Mod& mod, const Program& program, std::vector<uint64_t>* cave_pages,
                    std::string* error) {
 	for (const auto& write: mod.writes) {
-		if (IsInsideProgram(program, write.target_address, write.off.size())) {
+		if (write.in_base || IsInsideProgram(program, write.target_address, write.off.size())) {
 			continue;
 		}
 		if (!IsCaveWrite(write)) {
@@ -355,7 +332,7 @@ bool WriteGuest(uint64_t address, const std::vector<uint8_t>& bytes) {
 
 bool WriteCaves(const Mod& mod, const Program& program) {
 	for (const auto& write: mod.writes) {
-		if (!IsInsideProgram(program, write.target_address, write.on.size()) &&
+		if (!write.in_base && !IsInsideProgram(program, write.target_address, write.on.size()) &&
 		    !WriteGuest(write.target_address, write.on)) {
 			return false;
 		}
@@ -363,15 +340,49 @@ bool WriteCaves(const Mod& mod, const Program& program) {
 	return true;
 }
 
-// Switches a cheat's in-module bytes; its caves are already written.
+// Switches a cheat's in-module bytes; its caves outside the module are already written. Code it
+// jumps to goes in before the jump, and stays when the cheat goes off: the game may be in it.
 bool SwitchMod(const Mod& mod, const Program& program, bool on) {
-	for (const auto& write: mod.writes) {
-		if (IsInsideProgram(program, write.target_address, write.on.size()) &&
-		    !WriteGuest(write.target_address, on ? write.on : write.off)) {
-			return false;
+	for (const bool added_code: {true, false}) {
+		for (const auto& write: mod.writes) {
+			if (IsJumpTarget(mod, write) != added_code || (added_code && !on)) {
+				continue;
+			}
+			if ((write.in_base ||
+			     IsInsideProgram(program, write.target_address, write.on.size())) &&
+			    !WriteGuest(write.target_address, on ? write.on : write.off)) {
+				return false;
+			}
 		}
 	}
 	return true;
+}
+
+Mod* FindMod(std::vector<Mod>* mods, const std::string& name) {
+	const auto mod = std::find_if(mods->begin(), mods->end(),
+	                              [&](const Mod& entry) { return entry.name == name; });
+	return mod == mods->end() ? nullptr : &*mod;
+}
+
+// A cheat that edits another's code is only usable while that one is.
+void DropWithoutBase(std::vector<Mod>* mods) {
+	for (auto& mod: *mods) {
+		if (!mod.base.empty()) {
+			const auto* base = FindMod(mods, mod.base);
+			mod.usable       = mod.usable && base != nullptr && base->usable;
+		}
+	}
+}
+
+// Placing a cheat's code also resets the edits other cheats made to it: this puts them back.
+bool ReapplyEdits(std::vector<Mod>* mods, const Program& program) {
+	bool ok = true;
+	for (const auto& mod: *mods) {
+		if (mod.usable && mod.enabled && !mod.base.empty()) {
+			ok = SwitchMod(mod, program, true) && ok;
+		}
+	}
+	return ok;
 }
 
 bool ApplyPlan(Plan* plan, const Program& program, std::string* error) {
@@ -387,6 +398,7 @@ bool ApplyPlan(Plan* plan, const Program& program, std::string* error) {
 			mod.usable = false;
 		}
 	}
+	DropWithoutBase(&plan->mods);
 	for (const auto& mod: plan->mods) {
 		if (mod.usable && !WriteCaves(mod, program)) {
 			return Fail(error, "could not write a code cave for " + mod.name);
@@ -396,6 +408,9 @@ bool ApplyPlan(Plan* plan, const Program& program, std::string* error) {
 		if (mod.usable && mod.enabled && !SwitchMod(mod, program, true)) {
 			return Fail(error, "could not apply " + mod.name);
 		}
+	}
+	if (!ReapplyEdits(&plan->mods, program)) {
+		return Fail(error, "could not apply a cheat that edits another");
 	}
 	return true;
 }
@@ -416,7 +431,8 @@ void ReloadUnlocked() {
 	for (auto& mod: plan.mods) {
 		auto existing = std::find_if(active.mods.begin(), active.mods.end(),
 		                             [&](const Mod& old) { return old.name == mod.name; });
-		if (existing != active.mods.end() && existing->writes == mod.writes) {
+		if (existing != active.mods.end() && existing->writes == mod.writes &&
+		    existing->base == mod.base) {
 			if (existing->usable && existing->enabled != mod.enabled) {
 				if (SwitchMod(*existing, program, mod.enabled)) {
 					existing->enabled = mod.enabled;
@@ -450,6 +466,8 @@ void ReloadUnlocked() {
 		}
 		::printf("Game cheat removed: %s\n", removed.name.c_str());
 	}
+	DropWithoutBase(&mods);
+	(void)ReapplyEdits(&mods, program);
 	active.mods = std::move(mods);
 	g_revision.fetch_add(1, std::memory_order_acq_rel);
 }
@@ -611,15 +629,36 @@ bool SetCheatEnabled(size_t index, bool enabled) {
 	if (g_active_plan == nullptr || index >= g_active_plan->mods.size()) {
 		return false;
 	}
-	auto& mod = g_active_plan->mods[index];
+	auto& mods = g_active_plan->mods;
+	auto& mod  = mods[index];
 	if (!mod.usable || mod.enabled == enabled) {
 		return mod.usable;
 	}
-	if (!SwitchMod(mod, *g_program, enabled)) {
+	const auto set = [&](Mod* entry) {
+		if (!SwitchMod(*entry, *g_program, enabled)) {
+			return false;
+		}
+		entry->enabled = enabled;
+		::printf("Game cheat %s: %s\n", enabled ? "on" : "off", entry->name.c_str());
+		return true;
+	};
+	// A cheat that edits another's code needs that one on, and goes off with it.
+	if (enabled) {
+		auto* base = mod.base.empty() ? nullptr : FindMod(&mods, mod.base);
+		if (base != nullptr && !base->enabled && !set(base)) {
+			return false;
+		}
+	} else {
+		for (auto& other: mods) {
+			if (other.base == mod.name && other.usable && other.enabled && !set(&other)) {
+				return false;
+			}
+		}
+	}
+	if (!set(&mod)) {
 		return false;
 	}
-	mod.enabled = enabled;
-	::printf("Game cheat %s: %s\n", enabled ? "on" : "off", mod.name.c_str());
+	(void)ReapplyEdits(&mods, *g_program);
 	SaveStatesUnlocked();
 	g_revision.fetch_add(1, std::memory_order_acq_rel);
 	return true;

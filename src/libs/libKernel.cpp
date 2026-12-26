@@ -2483,7 +2483,7 @@ static void FiberSetContextValid(FiberObject* fiber, bool valid) {
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
-[[gnu::naked,
+[[gnu::naked, gnu::no_profile_instrument_function,
   gnu::returns_twice]] static KYTY_SYSV_ABI int FiberSaveContext(FiberCpuContext* /*ctx*/) {
 	asm volatile("movq %rdi, %r10\n\t"
 	             "movq %rbx, 0(%r10)\n\t"
@@ -2504,7 +2504,7 @@ static void FiberSetContextValid(FiberObject* fiber, bool valid) {
 	             "retq\n");
 }
 
-[[gnu::naked, gnu::noreturn]] static KYTY_SYSV_ABI void
+[[gnu::naked, gnu::no_profile_instrument_function, gnu::noreturn]] static KYTY_SYSV_ABI void
 FiberRestoreContext(FiberCpuContext* /*ctx*/, uint64_t /*ret*/) {
 	asm volatile("movq %rdi, %r10\n\t"
 	             "movq %rsi, %rax\n\t"

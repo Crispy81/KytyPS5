@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/tableCheck.h"
 
 #include <algorithm>
 #include <array>
@@ -18,10 +19,13 @@ bool BoundTablesEnabled() {
 	return enabled;
 }
 
-void SetHelperDescriptors(CommandScheduler& scheduler, vk::CommandBuffer command,
+void SetHelperDescriptors(CommandScheduler& scheduler, const CommandStream& command,
                           vk::PipelineBindPoint point, vk::DescriptorSetLayout set_layout,
                           vk::PipelineLayout layout, uint32_t count,
                           const vk::WriteDescriptorSet* writes) {
+	if (TableCheck::Enabled() && command.Target() != scheduler.Current().Stream().Target()) {
+		EXIT("TableCheck: one of the emulator's own passes records in an earlier command buffer\n");
+	}
 	if (!BoundTablesEnabled()) {
 		command.pushDescriptorSetKHR(point, layout, 0, count, writes);
 		return;
@@ -37,7 +41,7 @@ void SetHelperDescriptors(CommandScheduler& scheduler, vk::CommandBuffer command
 	command.bindDescriptorSets(point, layout, 0, 1, &set, 0, nullptr);
 }
 
-void BindHelperPass(CommandScheduler& scheduler, vk::CommandBuffer command,
+void BindHelperPass(CommandScheduler& scheduler, const CommandStream& command,
                     vk::PipelineBindPoint point, vk::Pipeline pipeline,
                     vk::DescriptorSetLayout set_layout, vk::PipelineLayout layout, uint32_t count,
                     const vk::WriteDescriptorSet* writes) {

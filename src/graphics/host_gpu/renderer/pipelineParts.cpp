@@ -141,20 +141,38 @@ int PreparedPipelines::Level(const GraphicContext& graphics) {
 	           : 0;
 }
 
+bool MeshPartsEnabled(const GraphicContext& graphics) {
+	static const bool off = [] {
+		const char* text = std::getenv("KYTY_HALVES_MESH");
+		return text != nullptr && *text == '0';
+	}();
+	return graphics.mesh_shader_enabled && !off;
+}
+
+vk::ShaderStageFlags PartPushStages(const GraphicContext& graphics) {
+	vk::ShaderStageFlags stages =
+	    vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment;
+	if (MeshPartsEnabled(graphics)) stages |= vk::ShaderStageFlagBits::eMeshEXT;
+	return stages;
+}
+
 PreparedPipelines::PreparedPipelines(GraphicContext& graphics, vk::PipelineCache driver_cache,
-                                     const std::string& title_id)
-    : m_graphics(graphics), m_driver_cache(driver_cache), m_next_report(Clock::now()) {
-	LOGF("Pipeline halves: requested %d, level %d (libraries %d, fast joining %d, cache control %d)\n",
+                                     const std::string&         title_id,
+                                     ShaderPrepare::ListModules modules)
+    : m_graphics(graphics), m_driver_cache(driver_cache), m_next_report(Clock::now()),
+      m_modules(std::move(modules)) {
+	LOGF("Pipeline halves: requested %d, level %d (libraries %d, fast joining %d, cache control %d, "
+	     "geometry %d)\n",
 	     RequestedLevel(), Level(graphics), graphics.pipeline_library_enabled ? 1 : 0,
 	     graphics.pipeline_library_fast_linking ? 1 : 0,
-	     graphics.pipeline_cache_control_enabled ? 1 : 0);
+	     graphics.pipeline_cache_control_enabled ? 1 : 0, MeshPartsEnabled(graphics) ? 1 : 0);
 	const auto path = PreparedCachePath(title_id);
 	if (title_id.empty() || !graphics.pipeline_cache_control_enabled ||
 	    !Common::File::IsFileExisting(path)) {
 		Log::WriteToConsoleAndLog("Prepared shaders: none for this game\n");
 		return;
 	}
-	m_loader = std::jthread([this, path] { Load(path); });
+	m_loader = std::jthread([this, path, title_id] { Load(path, title_id); });
 }
 
 PreparedPipelines::~PreparedPipelines() {
@@ -174,7 +192,7 @@ PreparedPipelines::~PreparedPipelines() {
 	device.destroyPipelineCache(vk::PipelineCache {m_prepared.load()}, nullptr);
 }
 
-void PreparedPipelines::Load(const std::filesystem::path& path) {
+void PreparedPipelines::Load(const std::filesystem::path& path, const std::string& title_id) {
 	const auto  start = Clock::now();
 	std::string problem;
 	const auto  bytes = ReadDriverCacheFile(m_graphics, path, problem);
@@ -193,6 +211,7 @@ void PreparedPipelines::Load(const std::filesystem::path& path) {
 		    fmt::format("Prepared shaders: rejected by the driver ({})\n", vk::to_string(result)));
 		return;
 	}
+	m_misses.Load(title_id); // Before anything can miss.
 	m_prepared.store(static_cast<VkPipelineCache>(cache), std::memory_order_release);
 	Log::WriteToConsoleAndLog(fmt::format("Prepared shaders: {:.0f} MB loaded in {:.1f} s\n",
 	                                      static_cast<double>(bytes.size()) / 1e6,
@@ -245,8 +264,22 @@ PreparedPipelines::Part* PreparedPipelines::GetPart(PipelinePart kind, const Gra
 	auto& counts = m_counts[index];
 	if (!part->missing) {
 		if (prepared) part->pipeline = create(prepared, true);
+		const bool miss = prepared && !part->pipeline;
 		// A worker may have built it in an earlier run.
 		if (!part->pipeline && m_driver_cache) part->pipeline = create(m_driver_cache, true);
+		if (miss) {
+			const auto& fixed = key.static_params;
+			m_misses.Add(*module,
+			             kind == PipelinePart::Pixel
+			                 ? fmt::format("samples={},{},{}", fixed.samples,
+			                               fixed.sample_shading_enable ? 1 : 0,
+			                               fixed.alpha_to_coverage_enable ? 1 : 0)
+			                 : fmt::format("raster={},{},{},{}", fixed.negative_one_to_one ? 1 : 0,
+			                               fixed.depth_clip_enable ? 1 : 0,
+			                               fixed.provoking_vtx_last ? 1 : 0,
+			                               static_cast<uint32_t>(fixed.polygon_mode)),
+			             static_cast<bool>(part->pipeline));
+		}
 		if (part->pipeline) {
 			counts.cached++;
 		} else {
@@ -273,8 +306,11 @@ vk::PipelineLayout PreparedPipelines::GetLayout(const Part& vertex, const Part& 
 
 bool PreparedPipelines::Join(PipelineCache::Pipeline& pipeline, const GraphicsPipelineKey& key,
                              const std::array<const ShaderModule*, 4>& stages, Compile compile) {
-	// Only plain vertex and pixel shaders are built apart.
-	if (stages[0] == nullptr || stages[0]->info.stage != ShaderType::Vertex ||
+	// Only plain vertex, geometry and pixel shaders are built apart.
+	if (stages[0] == nullptr) return false;
+	const bool mesh = stages[0]->info.stage == ShaderType::Mesh;
+	if ((mesh ? stages[0]->mesh_task || !MeshPartsEnabled(m_graphics)
+	          : stages[0]->info.stage != ShaderType::Vertex) ||
 	    stages[1] != nullptr || stages[2] != nullptr || key.static_params.patch_control_points != 0) {
 		return false;
 	}
@@ -286,19 +322,20 @@ bool PreparedPipelines::Join(PipelineCache::Pipeline& pipeline, const GraphicsPi
 	if (vertex == nullptr) return false;
 	const auto* pixel = get(PipelinePart::Pixel, stages[3], wait);
 	if (pixel == nullptr) return false;
-	const auto* input = get(PipelinePart::VertexInput, stages[0], true);
-	if (input == nullptr) return false;
+	const auto* input = mesh ? nullptr : get(PipelinePart::VertexInput, stages[0], true);
+	if (input == nullptr && !mesh) return false;
 	const auto* output = get(PipelinePart::Output, nullptr, true);
 	if (output == nullptr) return false;
 
 	const auto                        start = Clock::now();
 	const auto                        layout = GetLayout(*vertex, *pixel);
-	const std::array<vk::Pipeline, 4> parts {input->pipeline, vertex->pipeline, pixel->pipeline,
-	                                         output->pipeline};
+	const std::array<vk::Pipeline, 4> parts {mesh ? nullptr : input->pipeline, vertex->pipeline,
+	                                         pixel->pipeline, output->pipeline};
 	pipeline                 = {};
-	pipeline.pipeline        = JoinPipelineParts(m_graphics, parts, layout);
+	pipeline.pipeline        = JoinPipelineParts(
+	    m_graphics, std::span<const vk::Pipeline>(parts).subspan(mesh ? 1u : 0u), layout);
 	pipeline.pipeline_layout = layout;
-	pipeline.push_stages     = PartPushStages;
+	pipeline.push_stages     = PartPushStages(m_graphics);
 	pipeline.uses_image_heap =
 	    stages[0]->info.info.uses_image_heap ||
 	    (stages[3] != nullptr && stages[3]->info.info.uses_image_heap);
@@ -316,6 +353,7 @@ vk::Pipeline PreparedPipelines::Compute(vk::PipelineLayout layout, const ShaderM
 	    CreateComputePipeline(m_graphics, layout, ComputePipelineSource(module), prepared,
 	                          vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
 	(pipeline ? m_compute.cached : m_compute.missing)++;
+	if (!pipeline) m_misses.Add(module, "", false);
 	return pipeline;
 }
 
@@ -354,6 +392,7 @@ void PreparedPipelines::Alternate() {
 }
 
 void PreparedPipelines::Report() {
+	m_misses.Write(m_modules);
 	const auto part = [&](PipelinePart kind) {
 		const auto& counts = m_counts[static_cast<size_t>(kind)];
 		return fmt::format("{} cached {} missing {} built", counts.cached.load(),

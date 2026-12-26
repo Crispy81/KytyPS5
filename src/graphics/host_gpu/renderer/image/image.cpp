@@ -4,6 +4,7 @@
 #include "common/hostProfile.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "graphics/host_gpu/renderer/bindingMemo.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
@@ -288,6 +289,18 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 	    static_cast<bool>(destination_access & ~vk::AccessFlags2 {transfer_access})) {
 		destination_stage |=
 		    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
+	}
+	// Already there, all of it: GetBarriers would find no barrier and leave the same state, for a
+	// part of the image after listing every level and layer.
+	constexpr auto write_access = vk::AccessFlagBits2::eTransferWrite |
+	                              vk::AccessFlagBits2::eShaderWrite |
+	                              vk::AccessFlagBits2::eMemoryWrite;
+	if (BindingMemo::BindLevel() != 0 && backing.subresource_states.empty() &&
+	    backing.state.layout == destination_layout &&
+	    backing.state.access_mask == destination_access &&
+	    backing.state.pl_stage == destination_stage &&
+	    !static_cast<bool>(destination_access & write_access)) {
+		return;
 	}
 	const auto barriers =
 	    GetBarriers(destination_layout, destination_access, destination_stage, range);

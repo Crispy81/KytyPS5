@@ -6,10 +6,12 @@
 #include "common/stringUtils.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstring>
 #include <fmt/format.h>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 #include <xxhash.h>
 
@@ -30,6 +32,8 @@ constexpr uint32_t PakFooterSize = 221u;
 constexpr uint64_t PakRecordSize = 53u;
 constexpr uint64_t MaxIndexSize  = 1ull << 30u;
 constexpr uint64_t MaxEntrySize  = 1ull << 26u;
+// More pieces than this in one map or library do not all belong together.
+constexpr size_t   MaxPairs      = 256u;
 
 // Reads values in order; once one does not fit, every later read gives zero and ok stays false.
 struct Cursor {
@@ -363,8 +367,29 @@ uint32_t ParseBinaries(std::span<const uint8_t> entry, std::vector<Binary>& bina
 	return rejected;
 }
 
+// Pairs every front piece in `pieces` with every back piece, unless there are too many.
+static void AddPairs(std::vector<uint32_t>& pieces, const std::vector<Binary>& binaries,
+                     Pairs& pairs) {
+	std::ranges::sort(pieces);
+	pieces.erase(std::unique(pieces.begin(), pieces.end()), pieces.end());
+	std::vector<uint32_t> fronts;
+	std::vector<uint32_t> backs;
+	for (const auto piece: pieces) {
+		const bool front = binaries[piece].Type() == Prospero::ShaderBinaryType::kGsFront;
+		(front ? fronts : backs).push_back(piece);
+		if (fronts.size() * backs.size() > MaxPairs) return;
+	}
+	for (const auto front: fronts) {
+		for (const auto back: backs) {
+			if (pairs.seen.insert(uint64_t {front} << 32u | back).second) {
+				pairs.list.push_back({.front = front, .back = back});
+			}
+		}
+	}
+}
+
 const char* ReadLibrary(std::span<const uint8_t> library, std::vector<Binary>& binaries,
-                        Stats& stats) {
+                        Stats& stats, Pairs* pairs) {
 #pragma pack(push, 1)
 	struct CodeEntry {
 		uint64_t offset;
@@ -374,30 +399,39 @@ const char* ReadLibrary(std::span<const uint8_t> library, std::vector<Binary>& b
 	};
 #pragma pack(pop)
 	static_assert(sizeof(CodeEntry) == 17);
+	struct MapEntry {
+		uint32_t first; // Of the shader indices.
+		uint32_t count;
+		uint32_t first_preload;
+		uint32_t preloads;
+	};
 	Cursor cursor {.data = library};
 	if (cursor.Get<uint32_t>() != 2u) return "unsupported shader library version";
-	std::span<const uint8_t> entries;
-	constexpr uint32_t       item_sizes[] = {20, 20, 16, 17, 16, 4};
+	// Hashes of maps and of shaders, maps, shaders, preloads, shader indices.
+	constexpr uint32_t                                          item_sizes[] = {20, 20, 16, 17, 16, 4};
+	std::array<std::span<const uint8_t>, std::size(item_sizes)> items;
 	for (uint32_t i = 0; i < std::size(item_sizes); i++) {
 		const auto count = cursor.Get<int32_t>();
-		const auto items =
-		    cursor.Take(count < 0 ? UINT64_MAX : uint64_t(count) * item_sizes[i]);
-		if (i == 3) entries = items;
+		items[i] = cursor.Take(count < 0 ? UINT64_MAX : uint64_t(count) * item_sizes[i]);
 	}
 	if (!cursor.ok) return "damaged shader library";
+	const auto maps    = items[2];
+	const auto entries = items[3];
+	const auto indices = items[5];
 	const auto code  = library.subspan(cursor.at);
 	const auto count = entries.size() / sizeof(CodeEntry);
 
-	std::mutex                   mutex;
-	std::unordered_set<uint64_t> seen; // Code and settings.
-	std::unordered_set<uint64_t> codes;
-	const auto                   key = [](const Binary& binary) {
+	std::mutex                             mutex;
+	std::unordered_map<uint64_t, uint32_t> seen; // By code and settings: the binary.
+	std::unordered_set<uint64_t>           codes;
+	std::vector<std::vector<uint32_t>>     pieces(count); // The geometry pieces of each entry.
+	const auto                             key = [](const Binary& binary) {
         const uint64_t both[] = {binary.code_hash, binary.settings_hash};
         return XXH3_64bits(both, sizeof(both));
 	};
-	for (const auto& binary: binaries) {
-		seen.insert(key(binary));
-		codes.insert(binary.code_hash);
+	for (size_t i = 0; i < binaries.size(); i++) {
+		seen.emplace(key(binaries[i]), static_cast<uint32_t>(i));
+		codes.insert(binaries[i].code_hash);
 	}
 	Common::ParallelFor(count, [&](size_t i) {
 		CodeEntry item {};
@@ -425,18 +459,46 @@ const char* ReadLibrary(std::span<const uint8_t> library, std::vector<Binary>& b
 		stats.bad_headers += rejected;
 		stats.binaries += found.size();
 		for (auto& binary: found) {
-			if (!seen.insert(key(binary)).second) continue;
+			const auto [at, added] =
+			    seen.emplace(key(binary), static_cast<uint32_t>(binaries.size()));
+			if (binary.Type() == Prospero::ShaderBinaryType::kGsFront ||
+			    binary.Type() == Prospero::ShaderBinaryType::kGsBack) {
+				pieces[i].push_back(at->second);
+			}
+			if (!added) continue;
 			codes.insert(binary.code_hash);
 			stats.unique_bytes += binary.code.size() * 4u;
 			binaries.push_back(std::move(binary));
 		}
 	});
+	if (pairs != nullptr) {
+		std::vector<uint32_t> together;
+		for (size_t m = 0; m < maps.size() / sizeof(MapEntry); m++) {
+			MapEntry map {};
+			std::memcpy(&map, maps.data() + m * sizeof(map), sizeof(map));
+			const auto available = indices.size() / sizeof(uint32_t);
+			if (map.first > available || map.count > available - map.first) continue;
+			together.clear();
+			for (uint32_t i = 0; i < map.count; i++) {
+				uint32_t entry = 0;
+				std::memcpy(&entry, indices.data() + (size_t {map.first} + i) * sizeof(entry),
+				            sizeof(entry));
+				if (entry < count) {
+					together.insert(together.end(), pieces[entry].begin(), pieces[entry].end());
+				}
+			}
+			AddPairs(together, binaries, *pairs);
+		}
+		together.clear();
+		for (const auto& entry: pieces) together.insert(together.end(), entry.begin(), entry.end());
+		AddPairs(together, binaries, *pairs);
+	}
 	stats.libraries++;
 	stats.unique_code = codes.size();
 	return nullptr;
 }
 
-std::vector<Binary> Scan(const std::filesystem::path& root, Stats& stats) {
+std::vector<Binary> Scan(const std::filesystem::path& root, Stats& stats, Pairs* pairs) {
 	constexpr std::string_view         Suffix = ".ushaderbytecode";
 	std::vector<Binary>                binaries;
 	std::vector<std::filesystem::path> files;
@@ -445,7 +507,7 @@ std::vector<Binary> Scan(const std::filesystem::path& root, Stats& stats) {
 	                             const std::string& name) {
 		std::vector<uint8_t> bytes(size);
 		const char*          error = ReadFile(file, offset, bytes.data(), size)
-		                                 ? ReadLibrary(bytes, binaries, stats)
+		                                 ? ReadLibrary(bytes, binaries, stats, pairs)
 		                                 : "unreadable";
 		stats.notes.push_back(fmt::format("{}: {} MB{}{}", name, size >> 20u,
 		                                  error != nullptr ? ", " : "",

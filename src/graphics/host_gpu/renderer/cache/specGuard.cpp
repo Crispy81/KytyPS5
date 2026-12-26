@@ -148,6 +148,11 @@ void SpecGuard::EmitGuard(CommandBuffer& buffer, StreamBuffer& stream) {
 	for (auto& entry: m_entries) {
 		entry.slot = m_slot;
 	}
+	// First: the copy can submit the command buffer when its ring is full.
+	const auto bytes = m_entries.size() * sizeof(Entry);
+	const auto offset =
+	    stream.Copy(m_entries.data(), bytes,
+	                m_graphics.physical_device_properties.limits.minStorageBufferOffsetAlignment);
 	buffer.EndRendering();
 	const auto command = buffer.Handle();
 	command.fillBuffer(m_predicates->Handle(), uint64_t {m_slot} * sizeof(uint32_t),
@@ -163,10 +168,6 @@ void SpecGuard::EmitGuard(CommandBuffer& buffer, StreamBuffer& stream) {
 	dependency.pMemoryBarriers    = &before;
 	command.pipelineBarrier2(dependency);
 
-	const auto bytes = m_entries.size() * sizeof(Entry);
-	const auto offset =
-	    stream.Copy(m_entries.data(), bytes,
-	                m_graphics.physical_device_properties.limits.minStorageBufferOffsetAlignment);
 	const vk::DescriptorBufferInfo infos[] {
 	    {stream.Handle(), offset, bytes},
 	    {m_predicates->Handle(), 0, m_predicates->Size()},

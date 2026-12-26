@@ -63,6 +63,24 @@ TEST(CommandRecorder, KeepsCopiesUntilTheirCommandRan) {
 	EXPECT_EQ(items, expected);
 }
 
+// Each command gets the target pushed last before it, also when all of them are queued at once.
+TEST(CommandRecorder, ChangesTargetInTheQueue) {
+	CommandRecorder recorder;
+	const auto      target = [](uint64_t number) {
+		return vk::CommandBuffer(reinterpret_cast<VkCommandBuffer>(static_cast<uintptr_t>(number)));
+	};
+	uint32_t    wrong = 0;
+	auto* const out   = &wrong;
+	for (uint64_t i = 1; i <= 10000; i++) {
+		const auto wanted = target(i * 16u);
+		recorder.PushTarget(wanted);
+		recorder.Push([=](vk::CommandBuffer to) { *out += to != wanted ? 1u : 0u; });
+		recorder.Push([=](vk::CommandBuffer to) { *out += to != wanted ? 1u : 0u; });
+	}
+	recorder.Drain();
+	EXPECT_EQ(wrong, 0u);
+}
+
 TEST(CommandRecorder, WakesAfterSleeping) {
 	CommandRecorder recorder;
 	uint32_t        runs = 0;

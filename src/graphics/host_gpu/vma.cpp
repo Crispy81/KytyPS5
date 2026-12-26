@@ -16,10 +16,12 @@
 
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
+#include "common/freezeTrace.h"
 #include "common/hostProfile.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/spareMemory.h"
 
 #include <algorithm>
 #include <atomic>
@@ -63,9 +65,40 @@ bool GraphicContext::CreateAllocator() {
 		}
 	}
 
+	// On a card of its own: the memory types only the GPU sees, and those the CPU writes directly in
+	// the same memory (all of it, with a resizable BAR; a small window has a heap of its own).
+	uint32_t card_types   = 0;
+	uint32_t mapped_types = 0;
+	if (physical_device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
+		const auto& memory = physical_device_memory_properties;
+		for (uint32_t i = 0; i < memory.memoryTypeCount; i++) {
+			const auto flags = memory.memoryTypes[i].propertyFlags;
+			if ((flags & vk::MemoryPropertyFlagBits::eDeviceLocal) &&
+			    !(flags & vk::MemoryPropertyFlagBits::eHostVisible)) {
+				card_types |= 1u << i;
+				for (uint32_t j = 0; j < memory.memoryTypeCount; j++) {
+					if (memory.memoryTypes[j].heapIndex == memory.memoryTypes[i].heapIndex &&
+					    (memory.memoryTypes[j].propertyFlags &
+					     vk::MemoryPropertyFlagBits::eHostVisible)) {
+						mapped_types |= 1u << j;
+					}
+				}
+			}
+		}
+	}
+	// 256 MiB is the allocator's own choice for heaps over 1 GiB.
+	const auto spares = SpareMemory::Start(info.preferredLargeHeapBlockSize != 0
+	                                           ? info.preferredLargeHeapBlockSize
+	                                           : VkDeviceSize {256} << 20u,
+	                                       card_types, mapped_types);
+	functions.vkAllocateMemory = spares.allocate;
+	functions.vkFreeMemory     = spares.free;
+	functions.vkMapMemory      = spares.map;
+
 	const auto result = static_cast<vk::Result>(vmaCreateAllocator(&info, &allocator));
 	if (result != vk::Result::eSuccess) {
 		LOGF("vmaCreateAllocator failed: %s\n", vk::to_string(result).c_str());
+		SpareMemory::Stop();
 		return false;
 	}
 	return true;
@@ -75,6 +108,7 @@ void GraphicContext::DestroyAllocator() {
 	if (allocator == nullptr) {
 		return;
 	}
+	SpareMemory::Stop();
 	vmaDestroyAllocator(allocator);
 	allocator = nullptr;
 }
@@ -261,6 +295,8 @@ struct ImagePool {
 	std::mutex                                          mutex;
 	std::unordered_map<std::string, std::vector<PooledImage>> images;
 	uint64_t                                            bytes = 0;
+	// KYTY_IMAGE_POOL_KEEP: lower when card memory runs short, set by UpdateMemoryRoom.
+	uint64_t                                            limit = UINT64_MAX;
 	uint64_t                                            hits  = 0;
 	uint64_t                                            misses = 0;
 	// Why images are missing: destroyed after waiting too long, for room in the pool, or because an
@@ -464,10 +500,25 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	}
 
 	KYTY_HOST_SCOPE("img.allocate");
+	const bool trace       = ::Common::FreezeTrace::Enabled();
+	const auto trace_start = trace ? std::chrono::steady_clock::now()
+	                               : std::chrono::steady_clock::time_point {};
 	vk::Image::CType native_image = VK_NULL_HANDLE;
 	auto              result       = static_cast<vk::Result>(
 	    vmaCreateImage(allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
 	                   &alloc_info, &native_image, &image.allocation, nullptr));
+	if (trace) {
+		const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                    std::chrono::steady_clock::now() - trace_start)
+		                    .count();
+		if (ns >= 1000000) {
+			// Width, height and format, 16 bits each.
+			::Common::FreezeTrace::NoteEvent(
+			    "new-image", static_cast<uint64_t>(ns), 0,
+			    (uint64_t {image_info.extent.width} << 32u) | (uint64_t {image_info.extent.height} << 16u) |
+			        (static_cast<uint64_t>(image_info.format) & 0xffffu));
+		}
+	}
 	const bool refused = require_video_memory && result != vk::Result::eSuccess;
 	// Oldest first instead of emptying the pool.
 	const bool frees_gradually = PoolKeepEnabled() || require_video_memory;
@@ -600,7 +651,7 @@ GcLevels GraphicContext::GetGcLevels() const {
 	}
 	const auto usage = GetDeviceMemoryUsage();
 	levels.budget    = GetTotalMemoryBudget();
-	levels.used      = usage - std::min(usage, GetPooledImageBytes());
+	levels.used      = usage - std::min(usage, GetPooledImageBytes() + SpareMemory::Bytes());
 	VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
 	vmaGetHeapBudgets(allocator, budgets);
 	for (uint32_t heap = 0; heap < physical_device_memory_properties.memoryHeapCount; heap++) {
@@ -627,14 +678,41 @@ GcLevels GraphicContext::GetGcLevels() const {
 	return levels;
 }
 
+void GraphicContext::UpdateMemoryRoom() const {
+	const bool guards = PoolKeepEnabled() && (ImagePoolEnabled() || TargetPoolEnabled());
+	if ((!guards && !SpareMemory::Enabled()) || !CanReportMemoryUsage() || allocator == nullptr) {
+		return;
+	}
+	const auto levels = GetGcLevels();
+	const auto room   = levels.pressure - std::min(levels.pressure, levels.used);
+	uint64_t   pooled = 0;
+	if (guards) {
+		// Pooled images are not in levels.used, so the pool may only take what the caches leave.
+		// A little always stays: targets that are swapped many times a frame need few images.
+		constexpr uint64_t Least = uint64_t {128} << 20u;
+		const auto         most  = ImagePoolLimit(*this);
+		auto&              pool  = GetImagePool();
+		std::scoped_lock   lock(pool.mutex);
+		const auto         spares = SpareMemory::Bytes(); // They come out of the same room.
+		pool.limit = std::min(most, std::max(room - std::min(room, spares), Least));
+		for (uint32_t i = 0; i < 4u && pool.bytes > pool.limit && !pool.images.empty(); i++) {
+			FreeOldestPooled(allocator, pool);
+			pool.crowded++;
+		}
+		pooled = pool.bytes;
+	}
+	SpareMemory::Update(room, room - std::min(room, pooled));
+}
+
 bool GraphicContext::FreePooledImages() const {
+	const bool released = SpareMemory::Release();
 	if (!ImagePoolEnabled() && !TargetPoolEnabled()) {
-		return false;
+		return released;
 	}
 	auto&            pool = GetImagePool();
 	std::scoped_lock lock(pool.mutex);
 	if (pool.bytes == 0) {
-		return false;
+		return released;
 	}
 	KYTY_HOST_SCOPE("img.pool-flush");
 	TrimImagePool(allocator, pool, std::chrono::seconds(0), true);
@@ -674,7 +752,8 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 			pool.bytes += info.size;
 			m_pool_keys.erase(key_it);
 			TrimImagePool(allocator, pool, std::chrono::seconds(10), false);
-			while (pool.bytes > limit && !pool.images.empty()) {
+			const auto most = PoolKeepEnabled() ? std::min(limit, pool.limit) : limit;
+			while (pool.bytes > most && !pool.images.empty()) {
 				FreeOldestPooled(allocator, pool); // Over the limit.
 				pool.crowded++;
 			}
@@ -682,10 +761,12 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 			if (now - pool.reported > std::chrono::seconds(10)) {
 				pool.reported = now;
 				LOGF("ImagePool: %" PRIu64 " reused, %" PRIu64 " allocated, %" PRIu64
-				     " MiB pooled; allocated though the shape was pooled before %" PRIu64
+				     " MiB pooled of at most %" PRIu64
+				     "; allocated though the shape was pooled before %" PRIu64
 				     "; destroyed: waited too long %" PRIu64 ", pool full %" PRIu64
 				     ", memory needed %" PRIu64 ", not pooled again %" PRIu64 "\n",
-				     pool.hits, pool.misses, pool.bytes >> 20u, pool.known_misses, pool.expired,
+				     pool.hits, pool.misses, pool.bytes >> 20u, most >> 20u, pool.known_misses,
+				     pool.expired,
 				     pool.crowded, pool.flushed, pool.destroyed);
 				auto&            use = GetSystemMemoryUse();
 				std::scoped_lock use_lock(use.mutex);

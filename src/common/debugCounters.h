@@ -52,6 +52,22 @@ enum class Counter {
 	PresentNs, // Includes image acquire and overlay preparation.
 	PresentAcquireNs,
 	OverlayNs,
+	// What holds up the game's own threads, summed over them; the parts overlap.
+	GuestSyncs, // Waited for the GPU thread to run something.
+	GuestSyncNs,
+	GuestUnmaps,
+	GuestUnmapNs,
+	GuestMapNs,
+	GuestMapCalls, // The game's calls that map memory, everything they do included.
+	GuestMapCallNs,
+	GuestLightMaps, // Mapped fresh pages without a trip to the GPU thread.
+	HostMapNs, // The host's own part of mapping and unmapping.
+	GuestFaultNs,
+	StreamReads, // Finished direct file reads (AMPR).
+	StreamReadBytes,
+	StreamReadNs,
+	LogLines, // Texts written to the log, by any thread.
+	LogNs,
 	Count
 };
 

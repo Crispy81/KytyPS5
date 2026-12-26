@@ -11,6 +11,8 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/freezeTrace.h"
+#include "common/flightRecorder.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
@@ -1015,6 +1017,8 @@ static PipelineCache::Pipeline& FindComputePipeline(RenderContext&              
 		if ((tests & 4u) != 0) context.GetCommandScheduler().Finish();
 		DumpComputeIsa(context.GetGraphics(), pipeline.pipeline, input.stage.module->info.shader_hash);
 	}
+	context.GetCommandScheduler().WaitForNewPipeline(pipeline.pipeline,
+	                                                 CommandScheduler::NewPipeline::Dispatch);
 	return pipeline;
 }
 
@@ -1128,7 +1132,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		KYTY_HOST_SCOPE("dispatch.program");
 		program_found = m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info);
 	}
-	if (!program_found) return;
+	if (!program_found) {
+		::Common::FlightRecorder::Note("dropped-dispatch", cs_regs.cs_regs.data_addr, 4);
+		return;
+	}
 	if (SkippingWork(input_info.stage.module->info.shader_hash)) return;
 	if (InspectingShader(input_info.stage.module->info.shader_hash)) {
 		LOGF("Inspect: dispatch shader=%016" PRIx64 " groups=%ux%ux%u indirect=0x%012" PRIx64 "\n",
@@ -1139,6 +1146,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	ProbeComputeData(m_context, cs_regs.cs_regs, cs_regs.cs_user_sgpr,
 	                 input_info.stage.module->info.shader_hash);
 	m_context.GetBufferCache().NoteWork(input_info.stage.module->info.shader_hash);
+	::Common::FlightRecorder::SetWork(input_info.stage.module->info.shader_hash, true);
 	if (TextureCacheTraceActive()) {
 		TraceCapture::SetWorkShaders(input_info.stage.module->info.shader_hash, 0);
 	}
@@ -1154,6 +1162,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	    (TryConsumeComputeMetaClear(input_info, buffer, cs_regs.cs_user_sgpr.value) ||
 	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
 	                           thread_group_z, mode))) {
+		::Common::FlightRecorder::Note("replaced-dispatch", cs_regs.cs_regs.data_addr, 4);
 		ResetBindings();
 		return;
 	}
@@ -1183,7 +1192,19 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	auto& pipeline = FindComputePipeline(m_context, input_info);
 	auto& bindings = m_compute_bindings;
 	begin_step(prepare_step);
+	const bool trace_prepare = ::Common::FreezeTrace::Enabled();
+	const auto prepare_start = trace_prepare ? std::chrono::steady_clock::now()
+	                                         : std::chrono::steady_clock::time_point {};
 	PrepareBindings(input_info.stage, bindings);
+	if (trace_prepare) {
+		const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                    std::chrono::steady_clock::now() - prepare_start)
+		                    .count();
+		if (ns >= 1000000) {
+			::Common::FreezeTrace::NoteEvent("compute-prepare", static_cast<uint64_t>(ns), 0,
+			                                 program.shader_hash);
+		}
+	}
 	if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
 		std::copy(std::begin(input_info.dispatch_threads_num), std::end(input_info.dispatch_threads_num),
 		          bindings.shader_data.begin() + program.bindings.dispatch_thread_dword);
@@ -1314,6 +1335,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	if (spec_guard != nullptr) {
 		spec_guard->BeginCondition(vk_buffer);
 	}
+	m_table_check.Work(m_context.GetCommandScheduler(), vk_buffer.Target(), pipeline.pipeline,
+	                   "a dispatch");
 	if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
 	    group_threads <= input_info.wave_size && !input_info.lds_storage) {
 		// A single guest wave per group can run in launch order without a device-wide
@@ -1341,6 +1364,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	ResetBindings();
+	m_context.GetBufferCache().FlightDispatched();
 	NoteHtileTileClears(buffer, input_info.stage);
 	if (m_context.GetBufferCache().TakeEagerFlush()) {
 		m_context.GetCommandScheduler().Flush();
@@ -1365,6 +1389,8 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	if (indirect_skip && !m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
 	    LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args)) &&
 	    (args.x == 0 || args.y == 0 || args.z == 0)) {
+		::Common::FlightRecorder::Note("empty-dispatch", args_addr, sizeof(args),
+		                               buffer.GetShaders().GetCs().cs_regs.data_addr);
 		return;
 	}
 	const auto& cs_regs = buffer.GetShaders().GetCs();
@@ -1380,7 +1406,10 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		KYTY_HOST_SCOPE("dispatch.program");
 		program_found = m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info);
 	}
-	if (!program_found) return;
+	if (!program_found) {
+		::Common::FlightRecorder::Note("dropped-dispatch", cs_regs.cs_regs.data_addr, 4);
+		return;
+	}
 	if (SkippingWork(input_info.stage.module->info.shader_hash)) return;
 	if (InspectingShader(input_info.stage.module->info.shader_hash)) {
 		LOGF("Inspect: dispatch shader=%016" PRIx64 " groups=%ux%ux%u indirect=0x%012" PRIx64 "\n",
@@ -1391,6 +1420,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	ProbeComputeData(m_context, cs_regs.cs_regs, cs_regs.cs_user_sgpr,
 	                 input_info.stage.module->info.shader_hash);
 	m_context.GetBufferCache().NoteWork(input_info.stage.module->info.shader_hash);
+	::Common::FlightRecorder::SetWork(input_info.stage.module->info.shader_hash, true);
 	if (TextureCacheTraceActive()) {
 		TraceCapture::SetWorkShaders(input_info.stage.module->info.shader_hash, 0);
 	}
@@ -1487,6 +1517,8 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	if (spec_guard != nullptr) {
 		spec_guard->BeginCondition(vk_buffer);
 	}
+	m_table_check.Work(m_context.GetCommandScheduler(), vk_buffer.Target(), pipeline.pipeline,
+	                   "a dispatch");
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	if (spec_guard != nullptr) {
 		spec_guard->EndCondition(vk_buffer);
@@ -1496,6 +1528,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	ResetBindings();
+	m_context.GetBufferCache().FlightDispatched();
 	if (m_context.GetBufferCache().TakeEagerFlush()) {
 		m_context.GetCommandScheduler().Flush();
 	}

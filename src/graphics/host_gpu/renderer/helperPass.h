@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_HELPERPASS_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_HELPERPASS_H_
 
+#include "graphics/host_gpu/renderer/commandStream.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <cstdint>
@@ -39,13 +40,13 @@ inline vk::DescriptorSetLayoutCreateFlags HelperSetFlags() {
 
 // Gives one of the emulator's own passes the descriptors of its set 0. The command buffer is the
 // scheduler's current one, and set_layout was created with HelperSetFlags.
-void SetHelperDescriptors(CommandScheduler& scheduler, vk::CommandBuffer command,
+void SetHelperDescriptors(CommandScheduler& scheduler, const CommandStream& command,
                           vk::PipelineBindPoint point, vk::DescriptorSetLayout set_layout,
                           vk::PipelineLayout layout, uint32_t count,
                           const vk::WriteDescriptorSet* writes);
 
 // The same, and binds the pass's pipeline.
-void BindHelperPass(CommandScheduler& scheduler, vk::CommandBuffer command,
+void BindHelperPass(CommandScheduler& scheduler, const CommandStream& command,
                     vk::PipelineBindPoint point, vk::Pipeline pipeline,
                     vk::DescriptorSetLayout set_layout, vk::PipelineLayout layout, uint32_t count,
                     const vk::WriteDescriptorSet* writes);

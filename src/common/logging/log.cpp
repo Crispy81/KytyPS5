@@ -1,5 +1,6 @@
 #include "common/logging/log.h"
 
+#include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 
 #include <cstdio>
@@ -73,6 +74,8 @@ void Write(fmt::text_style style, std::string_view text) {
 	if (g_logger == nullptr) {
 		return;
 	}
+	const Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::LogLines,
+	                                               Common::DebugCounters::Counter::LogNs);
 	if (g_console && style != fmt::text_style {}) {
 		fmt::memory_buffer styled;
 		fmt::format_to(std::back_inserter(styled), style, "{}", text);

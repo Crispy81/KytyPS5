@@ -101,7 +101,9 @@ public:
 	void                        UpdateImage(ImageId id);
 	[[nodiscard]] ImageId       FindImageFromRange(uint64_t address, uint64_t size,
 	                                               bool ensure_valid = true);
-	[[nodiscard]] vk::ImageView FindTexture(ImageId id, const ImageDesc& desc);
+	// `known`: the view the image gave for this description before (KYTY_BIND_MEMO), or null.
+	[[nodiscard]] vk::ImageView FindTexture(ImageId id, const ImageDesc& desc,
+	                                        vk::ImageView known = nullptr);
 	[[nodiscard]] vk::ImageView FindRenderTarget(ImageId id, const ImageDesc& desc);
 	[[nodiscard]] vk::ImageView FindDepthTarget(ImageId id, const ImageDesc& desc);
 	[[nodiscard]] Image&        GetImage(ImageId id) {
@@ -119,7 +121,9 @@ public:
 	// uploading them. Otherwise the caller copies, and the next upload keeps its texels.
 	[[nodiscard]] bool RestoreCopy(uint64_t address, uint64_t source, uint64_t size);
 	void               ReportRestores(double seconds);
-	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size);
+	// GPU commands write [address, address + size) in the buffer cache. exact: they write every
+	// byte of it, as copies and fills do; a shader's range only bounds what it may write.
+	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size, bool exact = false);
 	// Writes a copy into whole levels of one layer of a GPU-written image straight into it, and
 	// returns false for any other copy.
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);
@@ -165,6 +169,8 @@ public:
 	// Returns true when GPU-written image data was queued for write-back: the caller must finish
 	// the GPU work and its priority operations before the range is unmapped.
 	[[nodiscard]] bool UnmapMemory(uint64_t address, uint64_t size);
+	// Whether UnmapMemory would find anything there. Any thread.
+	[[nodiscard]] bool HoldsRange(uint64_t address, uint64_t size);
 	void ProcessDownloadImages();
 	// With storage readback, a GL2 writeback makes GPU-written images visible to the CPU; returns
 	// whether a download was recorded.
@@ -304,7 +310,9 @@ private:
 		}
 	}
 
-	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info, const char* path = "other");
+	// `overwritten`: the caller writes every texel next, so a pooled image needs no clear.
+	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info, const char* path = "other",
+	                                      bool overwritten = false);
 	// Diagnostics: the request behind the next image this thread creates.
 	static void NoteImageOrigin(const char* kind, const uint32_t* words, uint32_t count) noexcept;
 	void                      RegisterImage(ImageId id);
@@ -364,6 +372,9 @@ private:
 	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	                                                uint32_t metadata_base_layer);
 	void                        InitializeImage(ImageId id);
+	// False when the whole image has to be loaded.
+	[[nodiscard]] bool          UploadUnclearedLevels(ImageId                          id,
+	                                                  const vk::ImageSubresourceRange& range);
 	// Uploads only the layers CPU writes reached, keeping GPU-written layers.
 	[[nodiscard]] bool          UploadCpuDirtyLayers(ImageId id);
 	[[nodiscard]] bool          CanDownload(const Image& image) const;
@@ -385,7 +396,7 @@ private:
 	// render area.
 	vk::Rect2D BeginColorRendering(Image& image, vk::Format format, uint32_t level,
 	                               uint32_t layer, uint32_t layers, const vk::ClearValue* clear,
-	                               vk::CommandBuffer command);
+	                               const CommandStream& command);
 	void RefreshCopySource(ImageId id);
 	[[nodiscard]] bool CopyD16(Image& destination, Image& source);
 	void               CopyImage(ImageId destination, ImageId source);

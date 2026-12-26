@@ -6,7 +6,9 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/vulkanCommon.h" // IWYU pragma: export
 
+#include <atomic>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <map>
 #include <mutex>
@@ -30,7 +32,7 @@ bool KeepsFreed(Freed kind);
 // hard at (critical), from the driver's current budget.
 struct GcLevels {
 	uint64_t budget   = 0;
-	uint64_t used     = 0; // Without pooled images.
+	uint64_t used     = 0; // Without pooled images and the spare block.
 	uint64_t slack    = 0; // Free space inside the allocator's blocks, part of used.
 	uint64_t pressure = 0;
 	uint64_t critical = 0;
@@ -83,6 +85,19 @@ struct GraphicContext {
 	Common::Mutex                      queue_mutex;
 	uint32_t                           queue_family = static_cast<uint32_t>(-1);
 	vk::Queue                          queue        = nullptr;
+	// KYTY_SUBMIT_THREAD: submissions of the rendering that were queued for the recording thread,
+	// and those of them that reached the driver.
+	std::atomic<uint64_t>              submissions_queued {0};
+	std::atomic<uint64_t>              submissions_done {0};
+
+	// Before any other use of the queue, and before taking queue_mutex, which the recording thread
+	// needs: everything submitted so far is in the queue, in its order.
+	void WaitForQueuedSubmissions() const {
+		const auto queued = submissions_queued.load(std::memory_order_acquire);
+		while (submissions_done.load(std::memory_order_acquire) < queued) {
+			std::this_thread::yield();
+		}
+	}
 
 	[[nodiscard]] const vk::PhysicalDeviceProperties& GetPhysicalDeviceProperties() const {
 		return physical_device_properties;
@@ -168,6 +183,8 @@ struct GraphicContext {
 	static void            NoteLargeRequest(uint64_t bytes);
 	[[nodiscard]] static uint64_t LargestRequest();
 	[[nodiscard]] GcLevels GetGcLevels() const;
+	// Each frame: how much memory pooled images and the spare block may take.
+	void                   UpdateMemoryRoom() const;
 	void                   DeleteImage(VulkanImage& image);
 
 	uint32_t screen_width  = 0;

@@ -6,6 +6,8 @@
 #include "common/common.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/freezeTrace.h"
+#include "common/flightRecorder.h"
 #include "common/liveSwitches.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -17,9 +19,11 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/bindingMemo.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/drawFeatures.h"
 #include "graphics/host_gpu/renderer/drawReuse.h"
 #include "graphics/host_gpu/renderer/helperPass.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
@@ -37,6 +41,7 @@
 #include <atomic>
 #include "kernel/memory.h"
 
+#include <chrono>
 #include <cinttypes>
 #include <mutex>
 #include <unordered_set>
@@ -122,6 +127,10 @@ static bool IsMultisampledTexture(Prospero::ImageType type) {
 	       type == Prospero::ImageType::kColor2DMsaaArray;
 }
 
+static bool ReadsTexels(const ShaderRecompiler::IR::BufferResource& resource) {
+	return resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled());
+}
+
 static vk::DescriptorBufferInfo
 NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
                     const ShaderRecompiler::IR::BufferResource& resource, uint32_t& buffer_offset) {
@@ -132,14 +141,25 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 		// Null descriptors read zero and drop writes, with or without shader bounds checks.
 		return {nullptr, 0, vk::WholeSize};
 	}
+	if (::Common::FlightRecorder::Enabled()) {
+		// Draws read far more buffers than anybody needs recorded.
+		if (resource.written) {
+			::Common::FlightRecorder::Note(resource.read ? "shader-read-write" : "shader-write",
+			                               address, size);
+		} else if (size >= 0x4000 && ::Common::FlightRecorder::InDispatch()) {
+			::Common::FlightRecorder::Note("shader-read", address, size);
+		}
+		if (::Common::FlightRecorder::InDispatch()) {
+			context.GetBufferCache().FlightBind(address, size, resource.written);
+		}
+	}
 	const auto& graphics  = context.GetGraphics();
 	const auto  alignment = graphics.StorageMinAlignment();
 	if (size > graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange) {
 		EXIT("storage buffer range is unsupported\n");
 	}
 	auto [buffer, offset] = context.GetBufferCache().ObtainBuffer(
-	    address, size, resource.written,
-	    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()), id);
+	    address, size, resource.written, ReadsTexels(resource), id);
 	const auto aligned_offset = Common::AlignDown(offset, alignment);
 	const auto adjustment     = offset - aligned_offset;
 	const auto max_range      = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
@@ -1100,13 +1120,14 @@ void RenderExecutor::InspectBindings(const ShaderStageRuntime& runtime,
 		}
 		const auto& image = m_context.GetTextureCache().GetImage(id);
 		LOGF("Inspect:   image[%u] %s id=%u addr=0x%010" PRIx64 " size=0x%" PRIx64
-		     " %s %ux%ux%u levels=%u layers=%u%s%s dwords:%s\n",
+		     " %s %ux%ux%u levels=%u layers=%u%s%s target=%d gpu-tick=%" PRIu64 " guest:%s dwords:%s\n",
 		     i, resource.written ? "rw" : "ro", static_cast<uint32_t>(id.index),
 		     image.info.data.address, image.info.data.size,
 		     vk::to_string(image.info.pixel_format).c_str(), image.info.extent.width,
 		     image.info.extent.height, image.info.extent.depth, image.info.resources.levels,
 		     image.info.resources.layers, image.IsGpuModified() ? " gpu" : "",
-		     image.IsCpuDirty() ? " cpu-dirty" : "", raw.c_str());
+		     image.IsCpuDirty() ? " cpu-dirty" : "", image.usage.render_target ? 1 : 0,
+		     image.tick_gpu_written, memory(image.info.data.address, 64).c_str(), raw.c_str());
 	}
 	for (uint32_t i = 0; i < program.info.samplers.size(); i++) {
 		const auto& value = snapshot.samplers[program.info.samplers[i].snapshot_index];
@@ -1158,6 +1179,32 @@ void RenderExecutor::RefreshBindings(const ShaderStageRuntime& runtime,
 	}
 }
 
+StageMemo* RenderExecutor::MemoOf(const PreparedBindings& prepared) {
+	constexpr uint32_t Bits  = 8;
+	size_t             stage = m_stage_memos.size();
+	for (size_t i = 0; i < m_graphics_bindings.vertex.size(); i++) {
+		if (&prepared == &m_graphics_bindings.vertex[i]) {
+			stage = i;
+		}
+	}
+	if (&prepared == &m_graphics_bindings.pixel) {
+		stage = 3;
+	} else if (&prepared == &m_compute_bindings) {
+		stage = 4;
+	}
+	if (stage == m_stage_memos.size()) {
+		return nullptr;
+	}
+	auto& memos = m_stage_memos[stage];
+	if (memos.empty()) {
+		memos.resize(size_t {1} << Bits);
+	}
+	// Slots name their shader, so two shaders may share a memo.
+	return DrawFeatures::On(DrawFeatures::ShaderMemos)
+	           ? &memos[(prepared.runtime->module->id * 0x9e3779b97f4a7c15ull) >> (64u - Bits)]
+	           : &memos.front();
+}
+
 void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
                                      PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
@@ -1174,6 +1221,8 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	prepared.samplers.clear();
 	prepared.shader_data.clear();
 	auto& resolve_cache = m_context.GetResolveCache();
+	// Compute only: a draw's slow parts are in its SlowDraw line.
+	const bool trace = &prepared == &m_compute_bindings && ::Common::FreezeTrace::Enabled();
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
 		auto& image = prepared.images[i];
 		if (program.info.images[i].heap) {
@@ -1186,7 +1235,18 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		    source.value != snapshot.images[i] ||
 		    !resolve_cache.Reuse(image.image_id, image.desc.stamp)) {
 			source       = {snapshot.images[i], runtime.module->id};
+			const auto start = trace ? std::chrono::steady_clock::now()
+			                         : std::chrono::steady_clock::time_point {};
 			auto binding = ResolveTexture(program.info.images[i], snapshot.images[i]);
+			if (trace) {
+				const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+				                    std::chrono::steady_clock::now() - start)
+				                    .count();
+				if (ns >= 1000000) {
+					::Common::FreezeTrace::NoteEvent("compute-image", static_cast<uint64_t>(ns), 0,
+					                                 binding.desc.info.data.address);
+				}
+			}
 			binding.mip_views.swap(image.mip_views);
 			binding.mip_views.clear();
 			image = std::move(binding);
@@ -1194,9 +1254,26 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		BindImage(image.image_id, image.desc.type == TextureCache::BindingType::Storage);
 	}
 	prepared.samplers.reserve(program.info.samplers.size());
+	const auto level = BindingMemo::BindLevel();
+	auto*      memo  = level != 0 ? MemoOf(prepared) : nullptr;
 	for (uint32_t i = 0; i < program.info.samplers.size(); i++) {
-		prepared.samplers.push_back(NativeSampler(
-		    m_context, program, i, snapshot.samplers[program.info.samplers[i].snapshot_index]));
+		const auto& value = snapshot.samplers[program.info.samplers[i].snapshot_index];
+		if (memo == nullptr) {
+			prepared.samplers.push_back(NativeSampler(m_context, program, i, value));
+			continue;
+		}
+		// The cache keeps every sampler it made.
+		auto&      slot = StageMemo::At(memo->samplers, i);
+		const bool same = slot.module == runtime.module->id && slot.value == value;
+		if (!same || level == 2) {
+			const auto sampler = NativeSampler(m_context, program, i, value);
+			if (same && slot.sampler != sampler) {
+				BindingMemo::g_stats.binds_wrong++;
+			}
+			slot = {runtime.module->id, value, sampler};
+		}
+		(same ? BindingMemo::g_stats.samplers_kept : BindingMemo::g_stats.samplers_full)++;
+		prepared.samplers.push_back(slot.sampler);
 	}
 	prepared.shader_data.reserve(program.bindings.ShaderDataDwords());
 	for (const auto reg: program.info.user_data_registers) {
@@ -1254,10 +1331,32 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 		if (layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)] == 0) {
 			continue;
 		}
+		const auto level = BindingMemo::BufferLevel();
+		auto*      memo  = level != 0 ? MemoOf(prepared) : nullptr;
 		for (uint32_t resource = 0; resource < program.info.buffers.size(); ++resource) {
 			const auto& metadata = program.info.buffers[resource];
 			if (metadata.descriptor_index == UINT32_MAX) continue;
 			auto& source = prepared.buffer_sources[metadata.descriptor_index];
+			auto* slot   = memo != nullptr ? &StageMemo::At(memo->buffers, resource) : nullptr;
+			const bool same = slot != nullptr && slot->module == prepared.runtime->module->id &&
+			                  slot->value == snapshot.buffers[resource];
+			if (same) {
+				BindingMemo::g_stats.ranges_kept++;
+				if (level == 1) {
+					if (slot->found == cache.BufferChanges()) {
+						BindingMemo::g_stats.finds_kept++;
+					} else {
+						slot->source.id = cache.EnsureBuffer(slot->source.address, slot->source.size);
+						slot->found     = cache.BufferChanges();
+					}
+					source = slot->source;
+					continue;
+				}
+			} else if (slot != nullptr) {
+				BindingMemo::g_stats.ranges_full++;
+				slot->module = 0; // Until the end of the loop, which not every buffer reaches.
+				slot->bound  = false;
+			}
 			const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[resource]);
 			const auto address = descriptor.Base48();
 			auto size = BufferBindingSize(metadata, descriptor);
@@ -1266,6 +1365,8 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 				continue;
 			}
 			const auto requested = size;
+			// Clamped sizes depend on what is mapped.
+			const bool clamped = descriptor.NumRecords() == UINT32_MAX || size >= (uint64_t {1} << 30u);
 			if (!GuestRange {address, 1}.Valid()) {
 				report_stray(prepared, resource, address, requested);
 				source = {};
@@ -1303,7 +1404,21 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 				source = {};
 				continue;
 			}
-			source = {address, size, cache.FindBuffer(address, size)};
+			if (slot == nullptr) {
+				source = {address, size, cache.FindBuffer(address, size)};
+				continue;
+			}
+			if (same && (slot->source.address != address || slot->source.size != size ||
+			             (slot->found == cache.BufferChanges() && !cache.HoldsRange(address, size)))) {
+				BindingMemo::g_stats.buffers_wrong++;
+			}
+			source = {address, size, cache.EnsureBuffer(address, size)};
+			if (!clamped) {
+				slot->module = prepared.runtime->module->id;
+				slot->value  = snapshot.buffers[resource];
+				slot->source = source;
+				slot->found  = cache.BufferChanges();
+			}
 		}
 	}
 }
@@ -1323,12 +1438,57 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		const auto shift = (index % 4u) * 8u;
 		prepared.shader_data[dword] |= offset << shift;
 	};
-	for (const auto& resource: program.info.buffers) {
-		const auto index = resource.descriptor_index;
+	const auto level = BindingMemo::BufferLevel();
+	auto*      memo  = level != 0 ? MemoOf(prepared) : nullptr;
+	auto&      cache = m_context.GetBufferCache();
+	auto       stamp = memo != nullptr ? cache.CurrentReadStamp() : BindingMemo::ReadStamp {};
+	// FindBuffers left the slot of each buffer whose descriptor gives its range.
+	const auto bind = [&](uint32_t i, uint32_t& buffer_offset) {
+		const auto& resource = program.info.buffers[i];
+		const auto& source   = prepared.buffer_sources[resource.descriptor_index];
+		auto*       slot     = memo != nullptr && i < memo->buffers.size() ? &memo->buffers[i] : nullptr;
+		if (slot == nullptr || !stamp.usable || resource.written || source.size == 0 ||
+		    slot->module != prepared.runtime->module->id || slot->source.address != source.address ||
+		    slot->source.size != source.size) {
+			const auto info = NativeStorageBuffer(m_context, source, resource, buffer_offset);
+			if (memo != nullptr) {
+				BindingMemo::g_stats.buffers_full++;
+				stamp = cache.CurrentReadStamp();
+			}
+			return info;
+		}
+		const bool same = slot->bound && slot->stamp == stamp && cache.RepeatRead(slot->answer);
+		if (same && level == 1) {
+			BindingMemo::g_stats.buffers_kept++;
+			buffer_offset = slot->offset;
+			return slot->info;
+		}
+		const auto info = NativeStorageBuffer(m_context, source, resource, buffer_offset);
+		// The stamp first: the answer is checked against what holds now, at or after the stamp.
+		stamp             = cache.CurrentReadStamp();
+		const auto answer = cache.RepeatableRead(source.address, source.size, ReadsTexels(resource));
+		if (!same) {
+			BindingMemo::g_stats.buffers_full++;
+		} else if (slot->info.buffer == info.buffer && slot->info.offset == info.offset &&
+		           slot->info.range == info.range && slot->offset == buffer_offset) {
+			BindingMemo::g_stats.buffers_kept++;
+		} else if (slot->answer.copy && answer.copy) {
+			BindingMemo::g_stats.copied_again++;
+		} else {
+			BindingMemo::g_stats.buffers_wrong++;
+		}
+		slot->bound  = answer.buffer != nullptr;
+		slot->stamp  = stamp;
+		slot->answer = answer;
+		slot->info   = info;
+		slot->offset = buffer_offset;
+		return info;
+	};
+	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+		const auto index = program.info.buffers[i].descriptor_index;
 		if (index == UINT32_MAX) continue;
-		uint32_t buffer_offset = 0;
-		prepared.buffers[index] = NativeStorageBuffer(m_context, prepared.buffer_sources[index],
-		                                              resource, buffer_offset);
+		uint32_t buffer_offset  = 0;
+		prepared.buffers[index] = bind(i, buffer_offset);
 		pack_memory_offset(index, buffer_offset);
 		// Null bindings allow 0 bytes, not the shared null buffer's 16, so no store reaches it.
 		prepared.shader_data[layout.MemorySizeDword() + index] =
@@ -1348,6 +1508,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 	const auto& snapshot      = *prepared.runtime->resources;
 	auto&       images        = prepared.images;
 	auto&       texture_cache = m_context.GetTextureCache();
+	auto*       memo          = BindingMemo::BindLevel() != 0 ? MemoOf(prepared) : nullptr;
 	// Acquire each view before a later overlapping descriptor can replace its image.
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
 		if (!images[i].image_id) continue;
@@ -1375,7 +1536,21 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 			}
 			binding.image_view = binding.mip_views.front();
 		} else {
-			binding.image_view = texture_cache.FindTexture(binding.image_id, binding.desc);
+			vk::ImageView known = nullptr;
+			if (memo != nullptr) {
+				// Resolving the texture again clears the binding's view, so a view still there is the
+				// one found for this description.
+				const auto& slot = StageMemo::At(memo->views, i);
+				if (binding.image_view != nullptr && slot.view == binding.image_view &&
+				    slot.serial == texture_cache.m_slot_images[binding.image_id].serial) {
+					known = slot.view;
+				}
+			}
+			binding.image_view = texture_cache.FindTexture(binding.image_id, binding.desc, known);
+			if (memo != nullptr) {
+				memo->views[i] = {texture_cache.m_slot_images[binding.image_id].serial,
+				                  binding.image_view};
+			}
 		}
 	}
 }
@@ -1479,6 +1654,11 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		}
 		EXIT_IF(!(pipeline.push_stages & NativeShaderStage(program.stage)));
 	}
+	m_table_check.Begin(
+	    prepared_bindings.empty() ? 0 : prepared_bindings.front()->runtime->module->info.shader_hash,
+	    prepared_bindings.size() < 2
+	        ? 0
+	        : prepared_bindings.back()->runtime->module->info.shader_hash);
 	const auto bind_draw_pipeline = [&] {
 		if (pipeline_bind_point == vk::PipelineBindPoint::eGraphics &&
 		    PipelineFirstEnabled(PipelineFirstDraw) &&
@@ -1657,6 +1837,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			for (auto& write: writes) {
 				write.dstSet = set;
 			}
+			m_table_check.Set(m_context.GetCommandScheduler(), set, pipeline.part_sets[index],
+			                  pipeline_bind_point, writes);
 			m_context.GetGraphics().device.updateDescriptorSets(static_cast<uint32_t>(writes.size()),
 			                                                    writes.data(), 0, nullptr);
 			vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, index, 1,
@@ -1666,6 +1848,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	} else if (!m_descriptor_writes.empty()) {
 		KYTY_HOST_SCOPE("commit.push");
 		if (pipeline.uses_push_descriptors) {
+			m_table_check.Pushed(pipeline.descriptor_set_layout, m_descriptor_writes);
 			vk_buffer.pushDescriptorSetKHR(pipeline_bind_point, pipeline.pipeline_layout, 0,
 			                               static_cast<uint32_t>(m_descriptor_writes.size()),
 			                               m_descriptor_writes.data());
@@ -1674,13 +1857,18 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			for (auto& write: m_descriptor_writes) {
 				write.dstSet = set;
 			}
+			m_table_check.Set(m_context.GetCommandScheduler(), set, pipeline.descriptor_set_layout,
+			                  pipeline_bind_point, m_descriptor_writes);
 			m_context.GetGraphics().device.updateDescriptorSets(
 			    static_cast<uint32_t>(m_descriptor_writes.size()), m_descriptor_writes.data(), 0,
 			    nullptr);
 			vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, 0, 1, &set,
 			                             0, nullptr);
 		}
+	} else if (!pipeline.joined) {
+		m_table_check.None(pipeline.descriptor_set_layout);
 	}
+	m_table_check.Bound(m_context.GetCommandScheduler(), vk_buffer.Target(), pipeline.pipeline);
 }
 
 } // namespace Libs::Graphics

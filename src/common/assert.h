@@ -17,6 +17,9 @@ namespace Common {
 // instead of ending the process. Nothing is unwound: what the call held stays held, locks included.
 bool RunRecoverable(void (*function)(void*), void* context, std::string& message);
 
+// Called with the error's text, on the thread that raised it, before a fatal error ends the process.
+void SetExitReporter(void (*reporter)(std::string_view text));
+
 } // namespace Common
 
 #ifndef KYTY_FINAL

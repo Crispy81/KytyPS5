@@ -182,33 +182,47 @@ void CommandRecorder::ThreadRun() {
 	}
 }
 
-void CommandRecorder::Report(double seconds) {
+std::function<void()> CommandRecorder::TakeReport(double seconds) {
 	std::vector<std::pair<std::pair<const char*, uint32_t>, Waits>> waits(m_waits.begin(),
 	                                                                      m_waits.end());
 	m_waits.clear();
-	Waits total;
-	for (const auto& [where, wait]: waits) {
-		total.count += wait.count;
-		total.ns += wait.ns;
-	}
-	LOGF("RecordThread: %.0f commands/s, thread busy %.1f ms/s, slept %.0f/s | waited for it %.0f/s "
-	     "%.1f ms/s, ring full %.1f/s\n",
-	     static_cast<double>(std::exchange(m_commands, 0)) / seconds,
-	     static_cast<double>(m_busy_ns.exchange(0)) / 1e6 / seconds,
-	     static_cast<double>(m_sleeps.exchange(0)) / seconds,
-	     static_cast<double>(total.count) / seconds, static_cast<double>(total.ns) / 1e6 / seconds,
-	     static_cast<double>(std::exchange(m_full, 0)) / seconds);
-	std::ranges::sort(waits, [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
-	for (size_t i = 0; i < std::min<size_t>(waits.size(), 6); i++) {
-		const auto& [where, wait] = waits[i];
-		std::string_view file     = where.first;
-		if (const auto slash = file.find_last_of("/\\"); slash != std::string_view::npos) {
-			file.remove_prefix(slash + 1);
+	const auto commands = std::exchange(m_commands, 0);
+	const auto full     = std::exchange(m_full, 0);
+	const auto busy_ns  = m_busy_ns.exchange(0);
+	const auto sleeps   = m_sleeps.exchange(0);
+	const auto submits  = m_submissions.exchange(0);
+	const auto submit_ns = m_submit_ns.exchange(0);
+	return [seconds, commands, full, busy_ns, sleeps, submits, submit_ns,
+	        waits = std::move(waits)]() mutable {
+		Waits total;
+		for (const auto& [where, wait]: waits) {
+			total.count += wait.count;
+			total.ns += wait.ns;
 		}
-		LOGF("RecordThread: waited %.0f/s %.1f ms/s at %.*s:%u\n",
-		     static_cast<double>(wait.count) / seconds, static_cast<double>(wait.ns) / 1e6 / seconds,
-		     static_cast<int>(file.size()), file.data(), where.second);
-	}
+		LOGF("RecordThread: %.0f commands/s, thread busy %.1f ms/s, slept %.0f/s | waited for it %.0f/s "
+		     "%.1f ms/s, ring full %.1f/s\n",
+		     static_cast<double>(commands) / seconds,
+		     static_cast<double>(busy_ns) / 1e6 / seconds,
+		     static_cast<double>(sleeps) / seconds,
+		     static_cast<double>(total.count) / seconds, static_cast<double>(total.ns) / 1e6 / seconds,
+		     static_cast<double>(full) / seconds);
+		if (submits != 0) {
+			LOGF("RecordThread: submitted %.0f/s, %.1f ms/s of its time\n",
+			     static_cast<double>(submits) / seconds,
+			     static_cast<double>(submit_ns) / 1e6 / seconds);
+		}
+		std::ranges::sort(waits, [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
+		for (size_t i = 0; i < std::min<size_t>(waits.size(), 6); i++) {
+			const auto& [where, wait] = waits[i];
+			std::string_view file     = where.first;
+			if (const auto slash = file.find_last_of("/\\"); slash != std::string_view::npos) {
+				file.remove_prefix(slash + 1);
+			}
+			LOGF("RecordThread: waited %.0f/s %.1f ms/s at %.*s:%u\n",
+			     static_cast<double>(wait.count) / seconds, static_cast<double>(wait.ns) / 1e6 / seconds,
+			     static_cast<int>(file.size()), file.data(), where.second);
+		}
+	};
 }
 
 } // namespace Libs::Graphics

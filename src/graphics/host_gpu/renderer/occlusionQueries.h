@@ -3,9 +3,13 @@
 
 #include "common/common.h"
 #include "graphics/host_gpu/renderer/commandStream.h"
+#include "graphics/host_gpu/renderer/deferredGuestWrites.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <atomic>
 #include <cstdint>
+#include <span>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -36,6 +40,24 @@ public:
 	~OcclusionQueries();
 	KYTY_CLASS_NO_COPY(OcclusionQueries);
 
+	struct PendingDump {
+		uint64_t address   = 0;
+		uint64_t tick      = 0;
+		uint64_t queries   = 0;
+		uint64_t uncounted = 0;
+		uint64_t target    = 0; // Where WriteDumps stores the counters; the address by default.
+
+		[[nodiscard]] bool Begins() const { return (address & 8u) == 0; }
+		// The bytes from the address that the counters span.
+		[[nodiscard]] uint64_t Size() const {
+			return OCCLUSION_QUERY_DBS * 2u * sizeof(uint64_t) - (Begins() ? 0u : sizeof(uint64_t));
+		}
+	};
+
+	// KYTY_OCCLUSION_DEFER=1: the counters, and the labels after them, are written by the priority
+	// thread once the GPU has run the dumps, and the GPU thread goes on. Otherwise it waits.
+	[[nodiscard]] static bool DeferEnabled();
+
 	[[nodiscard]] bool Enabled() const { return m_pool != nullptr; }
 
 	// In the draw's rendering: the query that counts its samples, or -1.
@@ -57,15 +79,15 @@ public:
 			PublishDumps();
 		}
 	}
+	// The dumps not published yet, to write later with WriteDumps, in the order they were taken.
+	[[nodiscard]] std::vector<PendingDump>& Dumps() { return m_dumps; }
+	[[nodiscard]] std::vector<PendingDump>  TakeDumps() { return std::exchange(m_dumps, {}); }
+	// Reads the queries of dumps the GPU has run and writes their counters. One thread at a time.
+	void WriteDumps(std::span<const PendingDump> dumps);
+
+	[[nodiscard]] DeferredGuestWrites& Writes() { return m_writes; }
 
 private:
-	struct PendingDump {
-		uint64_t address;
-		uint64_t tick;
-		uint64_t queries;
-		uint64_t uncounted;
-	};
-
 	int32_t BeginQuery(const CommandStream& command);
 	void    PublishDumps();
 
@@ -75,9 +97,10 @@ private:
 	vk::QueryControlFlags    m_control;
 	std::vector<PendingDump> m_dumps;
 	std::vector<uint64_t>    m_results;
+	DeferredGuestWrites      m_writes;
 	uint32_t                 m_open      = 0;
 	uint64_t                 m_begun     = 0;
-	uint64_t                 m_read      = 0;
+	std::atomic<uint64_t>    m_read {0}; // Behind it the pool's queries are reset, free to begin.
 	uint64_t                 m_samples   = 0;
 	uint64_t                 m_uncounted = 0;
 	uint32_t                 m_unavailable_logged = 0;

@@ -5,6 +5,7 @@
 #include "gpu_blit_shaders/gpu_mesh_indirect_spv.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/computePipeline.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -152,6 +153,7 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 	create.pBindings    = bindings.data();
 	EXIT_IF(graphics.device.createDescriptorSetLayout(
 	            &create, nullptr, &pipeline.descriptor_set_layout) != vk::Result::eSuccess);
+	TableCheck::NoteLayout(pipeline.descriptor_set_layout, bindings);
 	const vk::PushConstantRange push_constants {pipeline.push_stages, 0,
 	                                            ShaderRecompiler::IR::NativePushConstantSize};
 	const std::array set_layouts {pipeline.descriptor_set_layout, graphics.image_heap_layout};
@@ -454,9 +456,20 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	pipeline_info.pDynamicState       = &state.dynamic;
 	pipeline_info.layout              = pipeline.pipeline_layout;
 
+	PipelineFeedback feedback;
+	pipeline_info.pNext = feedback.Chain(pipeline_info.pNext, shader_stage_count);
+
 	const auto result = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info,
 	                                                            nullptr, &pipeline.pipeline);
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	const auto origin = feedback.Origin();
+	if (!origin.empty()) {
+		LOGF("PipelineMade: 0x%" PRIx64 " vs=0x%016" PRIx64 " ps=0x%016" PRIx64 " %s %s\n",
+		     reinterpret_cast<uint64_t>(static_cast<VkPipeline>(pipeline.pipeline)),
+		     vertex.info.shader_hash, pixel != nullptr ? pixel->info.shader_hash : uint64_t {0},
+		     pipeline.uses_push_descriptors ? "pushed" : "bound", origin.c_str());
+	}
+	NotePipelineMade(pipeline.pipeline, origin);
 
 	graphics.device.destroyShaderModule(tess_control_shader_module, nullptr);
 	graphics.device.destroyShaderModule(tess_eval_shader_module, nullptr);
@@ -547,7 +560,7 @@ vk::DescriptorSetLayout CreatePartSetLayout(const GraphicContext& graphics,
 
 vk::PipelineLayout CreatePartLayout(const GraphicContext& graphics, vk::DescriptorSetLayout vertex,
                                     vk::DescriptorSetLayout pixel) {
-	const vk::PushConstantRange push {PartPushStages, 0,
+	const vk::PushConstantRange push {PartPushStages(graphics), 0,
 	                                  ShaderRecompiler::IR::NativePushConstantSize};
 	std::array<vk::DescriptorSetLayout, 3> sets {};
 	sets[PartVertexSet]    = vertex;
@@ -582,6 +595,8 @@ vk::Pipeline CreatePipelinePart(const GraphicContext& graphics, PipelinePart par
 	vk::PipelineShaderStageCreateInfo stage {};
 	stage.module = code;
 	stage.pName  = "main";
+	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo mesh_subgroup_size {};
+	mesh_subgroup_size.requiredSubgroupSize = 32u;
 	vk::GraphicsPipelineCreateInfo info {};
 	info.pNext = &library;
 	info.flags = vk::PipelineCreateFlagBits::eLibraryKHR;
@@ -597,6 +612,12 @@ vk::Pipeline CreatePipelinePart(const GraphicContext& graphics, PipelinePart par
 		case PipelinePart::Vertex:
 			library.flags = vk::GraphicsPipelineLibraryFlagBitsEXT::ePreRasterizationShaders;
 			stage.stage   = vk::ShaderStageFlagBits::eVertex;
+			if (module != nullptr && module->info.stage == ShaderType::Mesh) {
+				stage.stage = vk::ShaderStageFlagBits::eMeshEXT;
+				if (module->info.wave_size == 32u && MeshWave32Enabled(graphics)) {
+					stage.pNext = &mesh_subgroup_size;
+				}
+			}
 			info.stageCount          = 1;
 			info.pViewportState      = &state.viewport;
 			info.pRasterizationState = &state.rasterizer;
@@ -625,7 +646,7 @@ vk::Pipeline CreatePipelinePart(const GraphicContext& graphics, PipelinePart par
 }
 
 vk::Pipeline JoinPipelineParts(const GraphicContext& graphics,
-                               std::span<const vk::Pipeline, 4> parts, vk::PipelineLayout layout) {
+                               std::span<const vk::Pipeline> parts, vk::PipelineLayout layout) {
 	vk::PipelineLibraryCreateInfoKHR libraries {};
 	libraries.libraryCount = static_cast<uint32_t>(parts.size());
 	libraries.pLibraries   = parts.data();
@@ -636,6 +657,7 @@ vk::Pipeline JoinPipelineParts(const GraphicContext& graphics,
 	RequireVulkanSuccess(
 	    graphics.device.createGraphicsPipelines(nullptr, 1, &info, nullptr, &pipeline),
 	    "join pipeline parts");
+	NotePipelineMade(pipeline);
 	return pipeline;
 }
 
@@ -675,6 +697,9 @@ vk::Pipeline CreateComputePipeline(const GraphicContext& graphics, vk::PipelineL
 	info.stage  = comp_shader_stage_info;
 	info.layout = layout;
 
+	PipelineFeedback feedback;
+	info.pNext = feedback.Chain(info.pNext, 1);
+
 	vk::Pipeline pipeline = nullptr;
 	const auto   result =
 	    graphics.device.createComputePipelines(driver_cache, 1, &info, nullptr, &pipeline);
@@ -683,6 +708,7 @@ vk::Pipeline CreateComputePipeline(const GraphicContext& graphics, vk::PipelineL
 		return nullptr;
 	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	NotePipelineMade(pipeline, feedback.Origin());
 	return pipeline;
 }
 

@@ -3,7 +3,9 @@
 
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
+#include "common/flightRecorder.h"
 #include "common/hostException.h"
+#include "common/debugCounters.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -107,6 +109,7 @@ static void MapGpuRange(uint64_t vaddr, uint64_t size) {
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) {
 		return;
 	}
+	const Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GuestMapNs);
 	GetGpuResources().MapMemory(vaddr, size);
 }
 
@@ -117,7 +120,32 @@ static void UnmapGpuRange(uint64_t vaddr, uint64_t size) {
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) {
 		return;
 	}
+	const Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GuestUnmaps,
+	                                               Common::DebugCounters::Counter::GuestUnmapNs);
 	GetGpuResources().UnmapMemory(vaddr, size);
+}
+
+// Before mapping where nothing was mapped.
+static void PrepareGpuRange(uint64_t vaddr, uint64_t size) {
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+	if (g_test_gpu_range != nullptr) g_test_gpu_range(false, vaddr, size);
+#endif
+	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) {
+		return;
+	}
+	const Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GuestUnmaps,
+	                                               Common::DebugCounters::Counter::GuestUnmapNs);
+	GetGpuResources().PrepareMap(vaddr, size);
+}
+
+// KYTY_MAP_LOG=0: no text for each mapping, protection and unmapping that succeeds. Games that
+// stream textures make thousands of them in one frame.
+static bool MapLogEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_MAP_LOG");
+		return text == nullptr || *text != '0';
+	}();
+	return enabled;
 }
 
 static void RewatchGpuRange(uint64_t vaddr, uint64_t size) {
@@ -845,6 +873,10 @@ static uint64_t FindGuestFreeRange(uint64_t search_addr, uint64_t size, uint64_t
 
 bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
 	NotePageHistory("write-back", vaddr, size, data);
+	if (Common::FlightRecorder::Enabled()) {
+		Common::FlightRecorder::Note("memory-write", vaddr, size, 0,
+		                             Common::FlightRecorder::HashBytes(data, size));
+	}
 	Common::WriteWatch::Note(vaddr, size);
 	const bool written = g_guest_address_space->TryWriteBacking(vaddr, data, size);
 	Common::WriteWatch::Note(vaddr, size);
@@ -856,6 +888,7 @@ bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 }
 
 bool TryCopyBacking(uint64_t dst, uint64_t src, uint64_t size) {
+	Common::FlightRecorder::Note("memory-copy", dst, size, src);
 	Common::WriteWatch::Note(dst, size);
 	const bool copied = g_guest_address_space->TryCopyBacking(dst, src, size);
 	Common::WriteWatch::Note(dst, size);
@@ -863,6 +896,7 @@ bool TryCopyBacking(uint64_t dst, uint64_t src, uint64_t size) {
 }
 
 bool TryFillBacking(uint64_t vaddr, uint32_t value, uint64_t size) {
+	Common::FlightRecorder::Note("memory-fill", vaddr, size, value);
 	Common::WriteWatch::Note(vaddr, size);
 	const bool filled = g_guest_address_space->TryFillBacking(vaddr, value, size);
 	Common::WriteWatch::Note(vaddr, size);
@@ -1317,8 +1351,34 @@ void ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size) {
 uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes) {
 	// Backed pages lie in committed ranges, so a fully backed buffer needs no range walk. Up to
 	// 16 MiB (1024 pages) the page walk costs about as much as the locked range walk.
-	if (size <= (uint64_t {1} << 24u) && g_guest_address_space->IsBacked(vaddr, size)) {
-		return size;
+	if (size <= (uint64_t {1} << 24u)) {
+		// KYTY_BUFFER_ONCE: a larger range found backed stays so until the page table changes. The
+		// generation moves after a change, so one read before the walk never vouches for old pages.
+		static const bool remember = [] {
+			const char* text = std::getenv("KYTY_BUFFER_ONCE");
+			return text != nullptr && *text != '\0' && *text != '0';
+		}();
+		if (!remember || size < (uint64_t {1} << 18u)) {
+			if (g_guest_address_space->IsBacked(vaddr, size)) {
+				return size;
+			}
+		} else {
+			struct Backed {
+				uint64_t vaddr      = 0;
+				uint64_t size       = 0;
+				uint64_t generation = 0;
+			};
+			static thread_local std::array<Backed, 256> backed {};
+			auto& last = backed[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull) >> 56u];
+			const auto generation = g_guest_address_space->MapGeneration();
+			if (last.vaddr == vaddr && last.size == size && last.generation == generation) {
+				return size;
+			}
+			if (g_guest_address_space->IsBacked(vaddr, size)) {
+				last = {vaddr, size, generation};
+				return size;
+			}
+		}
 	}
 
 	std::shared_lock state(g_memory_state_mutex);
@@ -1665,6 +1725,11 @@ void InvalidateMemory(uint64_t vaddr, uint64_t size) {
 void InstallGpuResources(Graphics::RenderContext* resources) noexcept {
 	EXIT_IF(resources != nullptr && g_gpu_resources != nullptr);
 	g_gpu_resources = resources;
+	if (resources != nullptr) {
+		Common::FlightRecorder::Start({.read = &TryReadBacking, .physical = &PhysicalOffset});
+	} else {
+		Common::FlightRecorder::Stop();
+	}
 	if (HistoryRange().end != 0) {
 		Graphics::g_page_watch_note = [](const char* what, uint64_t vaddr, uint64_t size) noexcept {
 			NotePageHistory(what, vaddr, size);
@@ -1990,6 +2055,8 @@ void PhysicalMemory::ZeroReused(uint64_t start, uint64_t size) {
 			const auto last  = std::min(end, range->first + range->second);
 			if (first < last) {
 				NotePhysicalHistory("zero-direct", first, last - first);
+				// The address is a place in physical memory.
+				Common::FlightRecorder::NoteOne("physical-zero", first, last - first);
 				g_guest_address_space->ZeroBacking(first, last - first);
 			}
 		}
@@ -2186,6 +2253,7 @@ std::vector<FlexibleMemory::Mapping> FlexibleMemory::PrepareMap(uint64_t vaddr, 
 		                        : 0;
 		if (reused != 0) {
 			NotePhysicalHistory("zero-flexible", backing_offset, reused);
+			Common::FlightRecorder::NoteOne("physical-zero", backing_offset, reused);
 			g_guest_address_space->ZeroBacking(backing_offset, reused);
 		}
 		m_backing_high_water = std::max(m_backing_high_water, backing_offset + chunk);
@@ -2412,14 +2480,14 @@ static int MapFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags
 				return result;
 			}
 		}
-		UnmapGpuRange(in_addr, len);
+		PrepareGpuRange(in_addr, len);
 		reserved_target = true;
 		out_addr        = in_addr;
 	} else {
 		const auto search_addr = (in_addr != 0 ? in_addr : DEFAULT_PS5_BASE);
 		out_addr               = FindGuestFreeRange(search_addr, len, map_alignment);
 		if (out_addr != 0) {
-			UnmapGpuRange(out_addr, len);
+			PrepareGpuRange(out_addr, len);
 		}
 	}
 
@@ -2445,13 +2513,16 @@ static int MapFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags
 		EXIT_IF(!published);
 	}
 
-	LOGF("\t in_addr  = 0x%016" PRIx64 "\n"
-	     "\t out_addr = 0x%016" PRIx64 "\n"
-	     "\t size     = %" PRIu64 "\n"
-	     "\t mode     = %s\n"
-	     "\t flags    = 0x%08" PRIx32 "\n"
-	     "\t name     = %s\n",
-	     in_addr, out_addr, len, magic_enum::enum_name(mode), static_cast<uint32_t>(flags), name);
+	if (MapLogEnabled()) {
+		LOGF("\t in_addr  = 0x%016" PRIx64 "\n"
+		     "\t out_addr = 0x%016" PRIx64 "\n"
+		     "\t size     = %" PRIu64 "\n"
+		     "\t mode     = %s\n"
+		     "\t flags    = 0x%08" PRIx32 "\n"
+		     "\t name     = %s\n",
+		     in_addr, out_addr, len, magic_enum::enum_name(mode), static_cast<uint32_t>(flags),
+		     name);
+	}
 
 	MapGpuRange(out_addr, len);
 
@@ -2692,9 +2763,11 @@ static void UnmapMemoryOwners(const std::vector<VirtualRanges::Range>& ranges, C
 
 // The ABI entry point and batch operations hold g_memory_operation_mutex.
 static int UnmapMemory(uint64_t vaddr, size_t len) {
-	LOGF("\t start = 0x%016" PRIx64 "\n"
-	     "\t len   = 0x%016" PRIx64 "\n",
-	     vaddr, len);
+	if (MapLogEnabled()) {
+		LOGF("\t start = 0x%016" PRIx64 "\n"
+		     "\t len   = 0x%016" PRIx64 "\n",
+		     vaddr, len);
+	}
 
 	constexpr uint64_t page_size = 0x4000;
 	if (len == 0 || (vaddr & (page_size - 1)) != 0 || len > UINT64_MAX - vaddr - (page_size - 1)) {
@@ -3117,7 +3190,11 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 	CopyVirtualRangeName(range_name, name);
 	uint64_t out_addr = 0;
 	if (target != 0) {
-		UnmapGpuRange(target, len);
+		if (replaced_type == VirtualRangeType::Direct) {
+			UnmapGpuRange(target, len);
+		} else {
+			PrepareGpuRange(target, len);
+		}
 		std::lock_guard state(g_memory_state_mutex);
 		if (replaced_type == VirtualRangeType::Direct) {
 			for (const auto& old: replaced) {
@@ -3147,17 +3224,19 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 
 	*addr = reinterpret_cast<void*>(out_addr);
 
-	LOGF("\t in_addr  = 0x%016" PRIx64 "\n"
-	     "\t out_addr = 0x%016" PRIx64 "\n"
-	     "\t dmem     = 0x%016" PRIx64 "\n"
-	     "\t size     = 0x%016" PRIx64 "\n"
-	     "\t mode     = %s\n"
-	     "\t flags    = 0x%08" PRIx32 "\n"
-	     "\t align    = 0x%016" PRIx64 "\n"
-	     "\t reason   = %s\n",
-	     in_addr, out_addr, static_cast<uint64_t>(direct_memory_start), len,
-	     magic_enum::enum_name(mode), static_cast<uint32_t>(flags), alignment,
-	     GuestBackingStore::GetFailureReasonName(shared_failure));
+	if (MapLogEnabled() || out_addr == 0) {
+		LOGF("\t in_addr  = 0x%016" PRIx64 "\n"
+		     "\t out_addr = 0x%016" PRIx64 "\n"
+		     "\t dmem     = 0x%016" PRIx64 "\n"
+		     "\t size     = 0x%016" PRIx64 "\n"
+		     "\t mode     = %s\n"
+		     "\t flags    = 0x%08" PRIx32 "\n"
+		     "\t align    = 0x%016" PRIx64 "\n"
+		     "\t reason   = %s\n",
+		     in_addr, out_addr, static_cast<uint64_t>(direct_memory_start), len,
+		     magic_enum::enum_name(mode), static_cast<uint32_t>(flags), alignment,
+		     GuestBackingStore::GetFailureReasonName(shared_failure));
+	}
 
 	if (out_addr == 0) {
 		return KERNEL_ERROR_ENOMEM;
@@ -3175,7 +3254,9 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 		}
 	}
 
-	LOGF_COLOR(Log::Color::Green, "\t [Ok]\n");
+	if (MapLogEnabled()) {
+		LOGF_COLOR(Log::Color::Green, "\t [Ok]\n");
+	}
 
 	return OK;
 }
@@ -3184,6 +3265,8 @@ int KYTY_SYSV_ABI KernelMapDirectMemory(void** addr, size_t len, int prot, int f
                                         int64_t direct_memory_start, size_t alignment) {
 	PRINT_NAME();
 	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+	const Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GuestMapCalls,
+	                                               Common::DebugCounters::Counter::GuestMapCallNs);
 	return MapDirectMemory(addr, len, prot, flags, direct_memory_start, alignment, "");
 }
 
@@ -3191,6 +3274,8 @@ int KYTY_SYSV_ABI KernelMapDirectMemory2(void** addr, size_t len, int type, int 
                                          int64_t direct_memory_start, size_t alignment) {
 	PRINT_NAME();
 	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+	const Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GuestMapCalls,
+	                                               Common::DebugCounters::Counter::GuestMapCallNs);
 	return MapDirectMemory(addr, len, prot, flags, direct_memory_start, alignment, "", type);
 }
 
@@ -3314,6 +3399,8 @@ int KYTY_SYSV_ABI KernelMapNamedDirectMemory(void** addr, size_t len, int prot, 
 		return KERNEL_ERROR_ENAMETOOLONG;
 	}
 
+	const Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GuestMapCalls,
+	                                               Common::DebugCounters::Counter::GuestMapCallNs);
 	return MapDirectMemory(addr, len, prot, flags, direct_memory_start, alignment, name);
 }
 
@@ -3801,10 +3888,12 @@ bool FreeGuestMemory(uint64_t vaddr, uint64_t size) {
 static int ProtectMemory(const void* addr, size_t len, int prot) {
 	auto vaddr = reinterpret_cast<uint64_t>(addr);
 
-	LOGF("\t addr = 0x%016" PRIx64 "\n"
-	     "\t len  = 0x%016" PRIx64 "\n"
-	     "\t prot = 0x%08" PRIx32 "\n",
-	     vaddr, static_cast<uint64_t>(len), static_cast<uint32_t>(prot));
+	if (MapLogEnabled()) {
+		LOGF("\t addr = 0x%016" PRIx64 "\n"
+		     "\t len  = 0x%016" PRIx64 "\n"
+		     "\t prot = 0x%08" PRIx32 "\n",
+		     vaddr, static_cast<uint64_t>(len), static_cast<uint32_t>(prot));
+	}
 
 	constexpr uint64_t PAGE_SIZE    = 0x4000;
 	auto               aligned_addr = vaddr & ~(PAGE_SIZE - 1);
@@ -3868,15 +3957,19 @@ int KYTY_SYSV_ABI KernelMtypeprotect(const void* addr, size_t len, int type, int
 int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
                                   int* num_entries_out, int flags) {
 	PRINT_NAME();
+	const Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GuestMapCalls,
+	                                               Common::DebugCounters::Counter::GuestMapCallNs);
 
 	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
 
-	LOGF("\t entries         = %p\n"
-	     "\t num_entries     = %d\n"
-	     "\t num_entries_out = %p\n"
-	     "\t flags           = 0x%08" PRIx32 "\n",
-	     static_cast<void*>(entries), num_entries, static_cast<void*>(num_entries_out),
-	     static_cast<uint32_t>(flags));
+	if (MapLogEnabled()) {
+		LOGF("\t entries         = %p\n"
+		     "\t num_entries     = %d\n"
+		     "\t num_entries_out = %p\n"
+		     "\t flags           = 0x%08" PRIx32 "\n",
+		     static_cast<void*>(entries), num_entries, static_cast<void*>(num_entries_out),
+		     static_cast<uint32_t>(flags));
+	}
 
 	enum MemoryOpTypes {
 		MAP_OP_MAP_DIRECT   = 0,
@@ -3895,11 +3988,13 @@ int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
 	for (int i = 0; i < num_entries; i++, processed++) {
 		auto* entry = &entries[i];
 
-		LOGF("\t [%d] start = %p, offset = 0x%016" PRIx64 ", length = 0x%016" PRIx64
-		     ", prot = 0x%02" PRIx32 ", type = 0x%02" PRIx32 ", op = %d\n",
-		     i, entry->start, entry->offset, entry->length,
-		     static_cast<uint32_t>(entry->protection), static_cast<uint32_t>(entry->type),
-		     entry->operation);
+		if (MapLogEnabled()) {
+			LOGF("\t [%d] start = %p, offset = 0x%016" PRIx64 ", length = 0x%016" PRIx64
+			     ", prot = 0x%02" PRIx32 ", type = 0x%02" PRIx32 ", op = %d\n",
+			     i, entry->start, entry->offset, entry->length,
+			     static_cast<uint32_t>(entry->protection), static_cast<uint32_t>(entry->type),
+			     entry->operation);
+		}
 
 		if (entry->length == 0 || entry->operation < MAP_OP_MAP_DIRECT ||
 		    entry->operation > MAP_OP_TYPE_PROTECT) {

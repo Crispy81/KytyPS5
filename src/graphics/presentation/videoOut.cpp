@@ -5,6 +5,7 @@
 #include "common/common.h"
 #include "common/debugCounters.h"
 #include "common/frameTiming.h"
+#include "common/flightRecorder.h"
 #include "common/freezeTrace.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
@@ -904,6 +905,7 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 	pending.push_back(r);
 	request_id = r.id;
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::FlipsRequested);
+	Common::FlightRecorder::OnFlip();
 	Common::FreezeTrace::OnFlip(Common::FrameTiming::OnFlip());
 
 	cfg.flip_status.flipPendingNum++;

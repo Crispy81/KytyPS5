@@ -5,8 +5,10 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/copyPool.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/flightRecorder.h"
 #include "common/freezeTrace.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -15,6 +17,7 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/cache/traceCapture.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/drawFeatures.h"
 #include "graphics/host_gpu/renderer/drawReuse.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -525,6 +528,13 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	    bar_staging.empty() ? std::vector<vk::BufferCopy> {} : copies;
 	const uint8_t* publish_mapped = download.mapped;
 	const uint64_t publish_offset = download.offset;
+	std::vector<GuestRange> touched;
+	if constexpr (async) {
+		touched.reserve(copies.size());
+		for (const auto& copy: copies) {
+			touched.push_back({buffer_address + copy.srcOffset, copy.size});
+		}
+	}
 	auto publish = [total_size, buffer_address, unpublished, copies = std::move(copies),
 	                download = std::move(download)] {
 		download.buffer->Invalidate(download.offset, total_size);
@@ -536,7 +546,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	};
 	if constexpr (async) {
 		published.entry = nullptr;
-		m_scheduler.DeferPriorityOperation(std::move(publish));
+		m_scheduler.DeferPriorityOperation(std::move(publish), GuestTouch::Only(std::move(touched)));
 	} else {
 		const auto tick = m_scheduler.CurrentTick();
 		m_scheduler.Wait(tick);
@@ -686,6 +696,17 @@ bool CopyImageRestoreEnabled() {
 	return enabled;
 }
 
+// KYTY_COPY_IMAGE_GUEST (default on; 0 for the old way): a copy into a GPU-written image also puts its
+// bytes in guest memory. The image alone is not enough: when the game reuses its memory, the image is
+// dropped and the next texture there loads from guest memory (Jedi: Fallen Order, jfo_flight1).
+bool CopyImageGuestEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_COPY_IMAGE_GUEST");
+		return text == nullptr || *text == '\0' || *text != '0';
+	}();
+	return enabled;
+}
+
 // GPU thread: its own reads of GPU-written memory (KYTY_DIRECT_READ).
 struct DirectReadStats {
 	uint64_t pages = 0, exact = 0, bytes = 0, ns = 0; // Made (or, at level 2, possible).
@@ -705,6 +726,8 @@ struct CopyBufferStats {
 	uint64_t                opened = 0, open_ns = 0, copy_ns = 0, pages = 0, faults = 0;
 	std::array<uint64_t, 4> counts {}, bytes {}; // Up to a page, 64 KiB, 1 MiB, larger.
 	uint64_t                alias = 0, alias_refused = 0;
+	// KYTY_COPY_IMAGE_GUEST.
+	uint64_t to_guest = 0, to_guest_bytes = 0, to_guest_ns = 0, to_guest_readbacks = 0;
 	uint64_t                fills = 0, fill_bytes = 0, fill_ns = 0, fill_alias = 0;
 	// Sampled copies are compared around the copy, which warms the caches: timed apart.
 	uint64_t sampled = 0, sampled_ns = 0, sampled_bytes = 0, same_bytes = 0;
@@ -843,6 +866,7 @@ void WatchAddressSet(uint64_t vaddr, uint64_t size) {
 }
 
 void WatchAddressLog(const char* what, uint64_t vaddr, uint64_t size, uint64_t extra) {
+	::Common::FlightRecorder::Note(what, vaddr, size, extra);
 	// KYTY_WATCH_MAX=<n>: log lines kept (default 4000).
 	static const uint32_t max_lines = [] {
 		const char* text = std::getenv("KYTY_WATCH_MAX");
@@ -1774,7 +1798,8 @@ void BufferCache::CheckSpeculatedWords() {
 				    std::scoped_lock lock {m_spec_changed_mutex};
 				    m_spec_changed.insert(m_spec_changed.end(), changed.begin(), changed.end());
 			    }
-		    });
+		    },
+		    GuestTouch::None()); // Reads that find nothing where a page is gone.
 		addresses = {};
 	};
 	BufferId              current {};
@@ -2215,7 +2240,7 @@ BufferCache::CopyList BufferCache::StartCopies(const std::vector<CopyWindow>& wi
 	m_scheduler.ProfileMark("buffer-download");
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
-	const auto              native = command.Handle();
+	const auto              native = command.WorkStream();
 	const vk::MemoryBarrier before {
 	    .srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
 	    .dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite};
@@ -2238,6 +2263,12 @@ BufferCache::CopyList BufferCache::StartCopies(const std::vector<CopyWindow>& wi
 	if (WalkerMemoLevel() < 2) {
 		m_dirty_generation.fetch_add(1, std::memory_order_acq_rel);
 	}
+	std::vector<GuestRange> touched;
+	for (const auto& group: groups) {
+		for (const auto& copy: group.copies) {
+			touched.push_back({group.address + copy.srcOffset, copy.size});
+		}
+	}
 	m_scheduler.DeferPriorityOperation(
 	    [groups = std::move(groups), download = std::move(download), total, unpublished] {
 		    download.buffer->Invalidate(download.offset, total);
@@ -2250,7 +2281,8 @@ BufferCache::CopyList BufferCache::StartCopies(const std::vector<CopyWindow>& wi
 			    group.entry->promise.set_value();
 		    }
 		    unpublished->done.store(true, std::memory_order_release);
-	    });
+	    },
+	    GuestTouch::Only(std::move(touched)));
 	return entries;
 }
 
@@ -2770,6 +2802,9 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 		}
 	}
 	auto& buffer = m_slot_buffers[id];
+	::Common::FlightRecorder::NoteOne(
+	    "buf-create", overlap.begin, overlap.end - overlap.begin,
+	    static_cast<uint64_t>(std::distance(overlap.first, overlap.last)), 0, id.index);
 	if (WatchAddressHit(overlap.begin, overlap.end - overlap.begin)) {
 		WatchAddressLog("buf-create", overlap.begin, overlap.end - overlap.begin,
 		                static_cast<uint64_t>(std::distance(overlap.first, overlap.last)) |
@@ -2889,6 +2924,7 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	if (copies.empty()) {
 		return;
 	}
+	KYTY_HOST_SCOPE("buf.upload");
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferUploadBytes, total_size);
 
 	const auto source = UploadMemory(
@@ -2910,7 +2946,7 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	m_scheduler.ProfileMark("buffer-upload");
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
-	const auto              native = command.Handle();
+	const auto              native = command.WorkStream();
 	const vk::MemoryBarrier before {
 	    .srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
 		                 vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite,
@@ -2930,6 +2966,169 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
 	                       vk::PipelineStageFlagBits::eAllCommands,
 	                       vk::DependencyFlagBits::eByRegion, 1, &after, 0, nullptr, 0, nullptr);
+}
+
+Buffer* BufferCache::FlightBuffer(uint64_t vaddr, uint64_t size) {
+	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+	if (owner == nullptr || !*owner) {
+		return nullptr;
+	}
+	auto& buffer = m_slot_buffers[*owner];
+	return buffer.Handle() && !buffer.IsZeroCopy() && buffer.IsInBounds(vaddr, size) ? &buffer
+	                                                                                 : nullptr;
+}
+
+void BufferCache::FlightCardHash(const char* what, Buffer& buffer, uint64_t vaddr, uint64_t size,
+                                 uint64_t other, FlightHash result, FlightHash expected) {
+	namespace Flight    = ::Common::FlightRecorder;
+	const auto bytes    = Flight::SampledBytes(size);
+	auto       download = m_download_buffer.MapDownload(bytes, 64);
+	std::array<vk::BufferCopy, Flight::PartCount> parts {};
+	uint32_t                                      count = 1;
+	const auto                                    begin = buffer.Offset(vaddr);
+	if (size <= Flight::SampleSize) {
+		parts[0] = vk::BufferCopy {begin, download.offset, size};
+	} else {
+		count = static_cast<uint32_t>(Flight::PartCount);
+		for (uint32_t i = 0; i < count; i++) {
+			parts[i] = vk::BufferCopy {begin + Flight::PartOffset(size, i),
+			                           download.offset + i * Flight::PartSize, Flight::PartSize};
+		}
+	}
+	auto& command = m_scheduler.Current();
+	command.EndRendering();
+	const auto              native = command.Handle();
+	const vk::MemoryBarrier before {.srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+	                                .dstAccessMask = vk::AccessFlagBits::eTransferRead};
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlags {}, 1, &before,
+	                       0, nullptr, 0, nullptr);
+	native.copyBuffer(buffer.Handle(), download.buffer->Handle(), count, parts.data());
+	// Later writes wait for the copy too.
+	const vk::MemoryBarrier after {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+	                               .dstAccessMask = vk::AccessFlagBits::eHostRead};
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                       vk::PipelineStageFlagBits::eAllCommands |
+	                           vk::PipelineStageFlagBits::eHost,
+	                       vk::DependencyFlags {}, 1, &after, 0, nullptr, 0, nullptr);
+	m_scheduler.DeferPriorityOperation([what, vaddr, size, other, bytes, work = m_origin_work,
+	                                    result = std::move(result), expected = std::move(expected),
+	                                    download = std::move(download)] {
+		download.buffer->Invalidate(download.offset, bytes);
+		const auto hash = Flight::HashSample(download.mapped, bytes);
+		if (result) {
+			result->store(hash, std::memory_order_release);
+		}
+		const auto wanted = expected ? expected->load(std::memory_order_acquire) : 0;
+		Flight::SetWork(work);
+		// Info: 1 the same, 2 different, 0 nothing to compare.
+		Flight::NoteOne(what, vaddr, size, other, hash, wanted == 0 ? 0u : wanted == hash ? 1u : 2u);
+		Flight::SetWork(0);
+	});
+}
+
+void BufferCache::FlightRemember(uint64_t dst, uint64_t src, uint64_t size, FlightHash hash) {
+	if (m_flight_targets.size() >= 32768) {
+		m_flight_targets.clear();
+	}
+	m_flight_targets.insert_or_assign(dst, FlightTarget {size, src, std::move(hash)});
+}
+
+void BufferCache::FlightCopy(const char* what, uint64_t dst, uint64_t src, uint64_t size) {
+	namespace Flight = ::Common::FlightRecorder;
+	if (!Flight::Enabled()) {
+		return;
+	}
+	const auto hash = Flight::HashMemory(src, size);
+	if (size < TRACKER_PAGE_SIZE) {
+		Flight::Note(what, dst, size, src, hash);
+		return;
+	}
+	Flight::NoteOne(what, dst, size, src, hash);
+	FlightRemember(dst, src, size, std::make_shared<std::atomic<uint64_t>>(hash));
+}
+
+void BufferCache::FlightBind(uint64_t vaddr, uint64_t size, bool written) {
+	if (size >= 0x4000 && m_flight_bindings.size() < 64) {
+		m_flight_bindings.push_back({vaddr, size, written});
+	}
+}
+
+void BufferCache::FlightDispatched() {
+	if (m_flight_bindings.empty()) {
+		return;
+	}
+	const auto bindings = std::exchange(m_flight_bindings, {});
+	if (m_flight_writes.size() >= 65536) {
+		m_flight_writes.clear();
+	}
+	uint32_t taken = 0;
+	for (const auto& target: bindings) {
+		// What is written over and over is no copy into place, and each hash costs the card a copy.
+		if (!target.written || taken == 4 || m_flight_writes[target.address] >= 16) {
+			continue;
+		}
+		auto* buffer = FlightBuffer(target.address, target.size);
+		if (buffer == nullptr) {
+			continue;
+		}
+		m_flight_writes[target.address]++;
+		taken++;
+		uint64_t source = 0;
+		for (const auto& read: bindings) {
+			if (!read.written && read.size == target.size) {
+				source = read.address;
+				if (auto* from = FlightBuffer(read.address, read.size); from != nullptr) {
+					FlightCardHash("shader-input-bytes", *from, read.address, read.size,
+					               target.address, nullptr, nullptr);
+				}
+				break;
+			}
+		}
+		auto hash = std::make_shared<std::atomic<uint64_t>>(0);
+		FlightCardHash("shader-output-bytes", *buffer, target.address, target.size, source, hash,
+		               nullptr);
+		FlightRemember(target.address, source, target.size, std::move(hash));
+	}
+}
+
+void BufferCache::FlightImageLoad(uint64_t vaddr, uint64_t size, const Buffer& source) {
+	namespace Flight = ::Common::FlightRecorder;
+	if (!Flight::Enabled()) {
+		return;
+	}
+	auto*      cached  = FlightBuffer(vaddr, size);
+	const bool on_card = cached == &source;
+	Flight::Note("image-load", vaddr, size, on_card ? 1 : 0, Flight::HashMemory(vaddr, size),
+	             IsRegionGpuModified(vaddr, size) ? 1u : 0u);
+	if (m_flight_writes.size() >= 65536) {
+		m_flight_writes.clear();
+	}
+	const bool hash_card = on_card && m_flight_writes[vaddr] < 16;
+	if (hash_card) {
+		m_flight_writes[vaddr]++;
+		FlightCardHash("image-load-bytes", *cached, vaddr, size, 0, nullptr, nullptr);
+	}
+	uint32_t checked = 0;
+	for (auto it = m_flight_targets.lower_bound(vaddr);
+	     it != m_flight_targets.end() && it->first < vaddr + size && checked < 32; ++it) {
+		const auto& [address, target] = *it;
+		if (address + target.size > vaddr + size) {
+			continue;
+		}
+		checked++;
+		if (on_card) {
+			if (hash_card) {
+				FlightCardHash("copy-check", *cached, address, target.size, target.source, nullptr,
+				               target.hash);
+			}
+			continue;
+		}
+		const auto wanted = target.hash->load(std::memory_order_acquire);
+		const auto now    = Flight::HashMemory(address, target.size);
+		Flight::Note("copy-check", address, target.size, target.source, now,
+		             wanted == 0 || now == 0 ? 0u : wanted == now ? 1u : 2u);
+	}
 }
 
 // KYTY_TRACE_GPU_HASH=<max bytes>: during a trace, every bound buffer up to that size whose
@@ -3039,62 +3238,68 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
                                                        bool is_written, bool is_texel_buffer,
                                                        BufferId id) {
 	KYTY_HOST_SCOPE("buf.obtain");
+	if (m_scheduler.Context().GetOcclusionQueries().Writes().MayOverlapCounters(vaddr, size)) {
+		g_queued_counter_reads++;
+	}
 	const auto level = DrawReuse::ObtainMemoLevel();
 	if (level == 0 || m_bda_sampling || TextureCacheTraceActive()) {
 		return ObtainBufferFull(vaddr, size, is_written, is_texel_buffer, id);
 	}
 	auto& stats = DrawReuse::g_obtain;
-	// SynchronizeBuffer takes the bytes of an image for typed reads and for raw reads from
-	// KYTY_RAW_IMAGE_READ_MIN on, 64 KiB unless set lower.
-	static const uint64_t image_read_min = [] {
-		constexpr uint64_t standard = 0x10000;
-		const char*        text     = std::getenv("KYTY_RAW_IMAGE_READ_MIN");
-		return text == nullptr || *text == '\0'
-		           ? standard
-		           : std::min<uint64_t>(standard, std::strtoull(text, nullptr, 0));
-	}();
 	if (is_written) {
 		stats.written++;
 		return ObtainBufferFull(vaddr, size, is_written, is_texel_buffer, id);
 	}
-	const bool image_read = is_texel_buffer || size >= image_read_min;
+	const bool image_read = is_texel_buffer || size >= ImageReadMin();
 	if (image_read && level < 3) {
 		stats.images++;
 		return ObtainBufferFull(vaddr, size, is_written, is_texel_buffer, id);
 	}
 	// CPU bytes on their way into the buffers go there first, as on the full path.
 	ApplyCpuPatches();
-	if (m_obtained.empty()) {
-		m_obtained.resize(size_t {1} << OBTAINED_BITS);
-	}
-	auto& last = m_obtained[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull) >> (64u - OBTAINED_BITS)];
+	auto&      last  = ObtainedSlot(vaddr, size);
 	bool       known = false;
+	bool       later = false;
 	const bool same  = last.buffer != nullptr && last.vaddr == vaddr && last.size == size;
 	using Images     = Obtained::Images;
-	const auto registrations = m_texture_cache.Registrations();
+	const auto registrations = Low(m_texture_cache.Registrations());
+	const auto window        = Low(m_draw_window);
+	const auto guest_epoch   = Low(m_guest_epoch);
+	const auto host_tick     = Low(m_scheduler.CurrentTick());
 	if (same && image_read && last.images == Images::Some && last.registrations == registrations) {
 		stats.images++;
 		return ObtainBufferFull(vaddr, size, is_written, is_texel_buffer, id);
 	}
+	if (level >= 5 && same && last.buffer != &m_stream_buffer &&
+	    last.buffers == Low(m_buffer_changes) &&
+	    (last.window != window || last.guest_epoch != guest_epoch || last.tick != host_tick) &&
+	    // With no CPU bytes to upload, the full path finds the same buffer and leaves it alone.
+	    !m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
+		last.window      = window;
+		last.guest_epoch = guest_epoch;
+		last.tick        = host_tick;
+		later            = true;
+	}
 	if (!same) {
 		stats.fresh++;
-	} else if (last.window != m_draw_window || last.guest_epoch != m_guest_epoch) {
+	} else if (last.window != window || last.guest_epoch != guest_epoch) {
 		stats.window++;
-	} else if (last.tick != m_scheduler.CurrentTick()) {
+	} else if (last.tick != host_tick) {
 		stats.submit++;
 	} else if (image_read ? last.images != Images::None || last.registrations != registrations
 	                      : last.images == Images::Some) {
 		stats.images++;
-	} else if (last.buffers != m_buffer_changes ||
+	} else if (last.buffers != Low(m_buffer_changes) ||
 	           (last.buffer == &m_stream_buffer &&
 	            // A copy taken at bind time ends when the ring comes near it, or when a shader may
 	            // have written the range since.
 	            (m_stream_buffer.Position() - last.position > m_stream_buffer.Size() / 8 ||
-	             last.writes != DirtyGeneration()))) {
+	             last.writes != Low(DirtyGeneration())))) {
 		stats.buffers++;
 	} else {
 		known = true;
-		if (level == 1 || level == 3) {
+		stats.reused_later += later ? 1u : 0u;
+		if (level % 2 == 1) {
 			stats.reused++;
 			stats.reused_images += image_read ? 1u : 0u;
 			if (last.buffer != &m_stream_buffer) {
@@ -3109,27 +3314,122 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		(right ? stats.reused : stats.wrong)++;
 		stats.reused_images += right && image_read ? 1u : 0u;
 	}
+	if (((size | result.second) >> 32u) != 0) {
+		last = {};
+		return result;
+	}
 	auto       images     = Images::Unknown;
-	const auto registered = m_texture_cache.Registrations();
+	const auto registered = Low(m_texture_cache.Registrations());
 	if (same && last.registrations == registered && last.images != Images::Unknown) {
 		images = last.images;
 	} else if (image_read && !m_texture_cache.LockHeldByCurrentThread()) {
 		images = m_texture_cache.IsRegionRegistered(vaddr, size) ? Images::Some : Images::None;
 	}
+	const auto owned = result.first != &m_stream_buffer           ? Low(m_buffer_changes)
+	                   : last.vaddr == vaddr && last.size == size ? last.owned
+	                                                              : UINT32_MAX;
 	// The state after the lookup: it may have made a buffer or submitted.
-	last = {.vaddr       = vaddr,
-	        .size        = size,
-	        .buffer      = result.first,
-	        .offset      = result.second,
-	        .window      = m_draw_window,
-	        .guest_epoch = m_guest_epoch,
-	        .tick        = m_scheduler.CurrentTick(),
-	        .buffers     = m_buffer_changes,
-	        .position    = m_stream_buffer.Position(),
-	        .writes      = DirtyGeneration(),
-	        .images      = images,
-	        .registrations = registered};
+	last = {.vaddr         = vaddr,
+	        .buffer        = result.first,
+	        .position      = m_stream_buffer.Position(),
+	        .size          = Low(size),
+	        .offset        = Low(result.second),
+	        .window        = Low(m_draw_window),
+	        .guest_epoch   = Low(m_guest_epoch),
+	        .tick          = Low(m_scheduler.CurrentTick()),
+	        .buffers       = Low(m_buffer_changes),
+	        .writes        = Low(DirtyGeneration()),
+	        .registrations = registered,
+	        .owned         = owned,
+	        .images        = images};
 	return result;
+}
+
+// SynchronizeBuffer takes the bytes of an image for typed reads and for raw reads from
+// KYTY_RAW_IMAGE_READ_MIN on, 64 KiB unless set lower.
+uint64_t BufferCache::ImageReadMin() {
+	static const uint64_t image_read_min = [] {
+		constexpr uint64_t standard = 0x10000;
+		const char*        text     = std::getenv("KYTY_RAW_IMAGE_READ_MIN");
+		return text == nullptr || *text == '\0'
+		           ? standard
+		           : std::min<uint64_t>(standard, std::strtoull(text, nullptr, 0));
+	}();
+	return image_read_min;
+}
+
+BufferCache::Obtained& BufferCache::ObtainedSlot(uint64_t vaddr, uint64_t size) {
+	if (m_obtained.empty()) {
+		m_obtained.resize(size_t {1} << BIG_OBTAINED_BITS);
+	}
+	// An entry left by the other size answers for its own range only, and holds in the same state.
+	const auto bits = DrawFeatures::On(DrawFeatures::BigTable) ? BIG_OBTAINED_BITS : OBTAINED_BITS;
+	return m_obtained[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull) >> (64u - bits)];
+}
+
+BufferId BufferCache::EnsureBuffer(uint64_t vaddr, uint64_t size) {
+	auto&      last = ObtainedSlot(vaddr, size);
+	const bool same = last.vaddr == vaddr && last.size == size;
+	if (same && last.owned == Low(m_buffer_changes)) {
+		BindingMemo::g_stats.finds_kept++;
+		if (BindingMemo::BufferLevel() == 2 && !HoldsRange(vaddr, size)) {
+			BindingMemo::g_stats.buffers_wrong++;
+		}
+		return {};
+	}
+	BindingMemo::g_stats.finds_full++;
+	const auto id = FindBuffer(vaddr, size);
+	if (same) {
+		last.owned = Low(m_buffer_changes);
+	}
+	return id;
+}
+
+bool BufferCache::HoldsRange(uint64_t vaddr, uint64_t size) {
+	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+	return owner != nullptr && *owner && m_slot_buffers[*owner].IsInBounds(vaddr, size);
+}
+
+BindingMemo::ReadStamp BufferCache::CurrentReadStamp() {
+	ApplyCpuPatches();
+	return {.window        = m_draw_window,
+	        .guest_epoch   = m_guest_epoch,
+	        .tick          = m_scheduler.CurrentTick(),
+	        .buffers       = m_buffer_changes,
+	        .registrations = m_texture_cache.Registrations(),
+	        // Everything else wants each read to be seen, or checks the answers itself.
+	        .usable = DrawReuse::ObtainMemoLevel() % 2 == 1 && !m_bda_sampling &&
+	                  !TextureCacheTraceActive() && !::Common::FlightRecorder::Enabled()};
+}
+
+BindingMemo::ReadAnswer BufferCache::RepeatableRead(uint64_t vaddr, uint64_t size,
+                                                    bool is_texel_buffer) {
+	using Images           = Obtained::Images;
+	const auto& last       = ObtainedSlot(vaddr, size);
+	const bool  image_read = is_texel_buffer || size >= ImageReadMin();
+	if (last.buffer == nullptr || last.vaddr != vaddr || last.size != size ||
+	    last.window != Low(m_draw_window) || last.guest_epoch != Low(m_guest_epoch) ||
+	    last.tick != Low(m_scheduler.CurrentTick()) || last.buffers != Low(m_buffer_changes) ||
+	    (image_read ? last.images != Images::None ||
+	                      last.registrations != Low(m_texture_cache.Registrations())
+	                : last.images == Images::Some)) {
+		return {};
+	}
+	const auto writes = DirtyGeneration();
+	return {last.buffer, last.buffer == &m_stream_buffer, last.position,
+	        last.writes == Low(writes) ? writes : ~writes};
+}
+
+bool BufferCache::RepeatRead(const BindingMemo::ReadAnswer& answer) {
+	if (answer.buffer == nullptr) {
+		return false;
+	}
+	if (answer.copy) {
+		return m_stream_buffer.Position() - answer.position <= m_stream_buffer.Size() / 8 &&
+		       answer.writes == DirtyGeneration();
+	}
+	TouchBuffer(*answer.buffer);
+	return true;
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferFull(uint64_t vaddr, uint64_t size,
@@ -3281,7 +3581,11 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 	return UploadMemory(m_graphics, m_scheduler, m_staging_buffer, size, 16,
 	    vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eStorageBuffer,
 	    [&](uint8_t* mapped, uint64_t) {
-		if (!Libs::LibKernel::Memory::TryReadSparseBacking(vaddr, mapped, size)) {
+		KYTY_HOST_SCOPE("copy.guest-memory");
+		if (!::Common::CopyPool::Run(size, [&](uint64_t offset, uint64_t bytes) {
+			    return Libs::LibKernel::Memory::TryReadSparseBacking(vaddr + offset, mapped + offset,
+			                                                         bytes);
+		    })) {
 			// An image whose guest range is not (fully) mapped is uploaded as zeros instead of
 			// stopping the emulator (Uncharted PPSA05389 binds such images).
 			std::memset(mapped, 0, size);
@@ -3328,7 +3632,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 		return;
 	}
 
-	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
+	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size, true);
 	NoteWork(OriginWorkFill);
 	auto [dst, dst_offset] = ObtainBuffer(vaddr, size, true, true);
 	NoteWork(0);
@@ -3356,6 +3660,10 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	if (src_memory && dst_memory && !IsRegionRegistered(dst_vaddr, size) &&
 	    m_texture_cache.CopyToImage(dst_vaddr, src_vaddr, size)) {
 		g_copy_buffer_stats.to_image++;
+		if (CopyImageGuestEnabled()) {
+			CopyImageBytesToGuest(dst_vaddr, src_vaddr, size);
+		}
+		FlightCopy("copy-into-image", dst_vaddr, src_vaddr, size);
 		return;
 	}
 	if (src_memory && dst_memory && !IsRegionGpuModified(dst_vaddr, size) &&
@@ -3369,6 +3677,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 			const size_t bucket = size <= 65536u ? 1u : size <= 1048576u ? 2u : 3u;
 			stats.counts[bucket]++;
 			stats.bytes[bucket] += size;
+			FlightCopy("copy-changed-parts", dst_vaddr, src_vaddr, size);
 			NoteCommandWrite(dst_vaddr, size, nullptr);
 			return;
 		}
@@ -3385,6 +3694,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 					if (IsRegionRegistered(dst_vaddr, size)) {
 						InvalidateMemory(dst_vaddr, size);
 					}
+					FlightCopy("copy-restore", dst_vaddr, src_vaddr, size);
 					NoteCommandWrite(dst_vaddr, size, nullptr);
 					return;
 				}
@@ -3438,6 +3748,14 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 			            reinterpret_cast<const void*>(src_vaddr), size);
 			stats.copying = false;
 		}
+		if (::Common::FlightRecorder::Enabled()) {
+			FlightCopy(alias ? "copy-alias" : "copy-cpu", dst_vaddr, src_vaddr, size);
+			if (const auto after = ::Common::FlightRecorder::HashMemory(dst_vaddr, size);
+			    after != ::Common::FlightRecorder::HashMemory(src_vaddr, size)) {
+				::Common::FlightRecorder::NoteOne("copy-differs-at-once", dst_vaddr, size, src_vaddr,
+				                                  after);
+			}
+		}
 		const auto elapsed = [](auto from, auto to) {
 			return static_cast<uint64_t>(
 			    std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count());
@@ -3467,7 +3785,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	g_copy_buffer_stats.gpu_bytes += size;
 	auto& command = m_scheduler.Current();
 	if (dst_memory) {
-		m_texture_cache.InvalidateMemoryFromGPU(dst_vaddr, size);
+		m_texture_cache.InvalidateMemoryFromGPU(dst_vaddr, size, true);
 	}
 	const auto src_id      = src_memory ? FindBuffer(src_vaddr, size) : BufferId {};
 	const auto dst_id      = dst_memory ? FindBuffer(dst_vaddr, size) : BufferId {};
@@ -3478,6 +3796,51 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	                                    : std::pair {&m_gds_buffer, dst_vaddr};
 	NoteWork(0);
 	dst->CopyFrom(command, *src, src_offset, dst_offset, size);
+	if (dst_memory && src_memory && ::Common::FlightRecorder::Enabled()) {
+		// The guest's view of the source, which the card may be ahead of.
+		::Common::FlightRecorder::NoteOne("copy-card", dst_vaddr, size, src_vaddr,
+		                                  ::Common::FlightRecorder::HashMemory(src_vaddr, size));
+		if (size >= TRACKER_PAGE_SIZE && m_flight_writes[dst_vaddr] < 16 && !dst->IsZeroCopy()) {
+			m_flight_writes[dst_vaddr]++;
+			auto hash = std::make_shared<std::atomic<uint64_t>>(0);
+			FlightCardHash("copy-card-bytes", *dst, dst_vaddr, size, src_vaddr, hash, nullptr);
+			FlightRemember(dst_vaddr, src_vaddr, size, std::move(hash));
+		}
+	}
+}
+
+void BufferCache::CopyImageBytesToGuest(uint64_t dst, uint64_t src, uint64_t size) {
+	auto&      stats   = g_copy_buffer_stats;
+	auto&      context = m_scheduler.Context();
+	const auto start   = std::chrono::steady_clock::now();
+	// CopyToImage takes no source under a GPU-written image, but a buffer may hold newer bytes.
+	const bool readback = IsRegionGpuModified(src, size);
+	if (readback) {
+		ReadMemory(src, size, false, "copy-into-image");
+	}
+	// Bytes still on their way to either side land first: an older write-back of the image must not
+	// replace the copy.
+	(void)context.WaitWriteBacks(src, size);
+	WaitInflightPublished(src, size);
+	(void)context.WaitWriteBacks(dst, size);
+	WaitInflightPublished(dst, size);
+	// Through the alias, so that the image stays tracked and keeps what the GPU drew elsewhere in it.
+	const bool copied = LibKernel::Memory::TryCopyBacking(dst, src, size);
+	if (copied) {
+		stats.to_guest++;
+		stats.to_guest_bytes += size;
+		NoteCommandWrite(dst, size, nullptr);
+	}
+	stats.to_guest_readbacks += readback ? 1u : 0u;
+	stats.to_guest_ns += NsSince(start);
+	// The first copies, and separately the first refusals: those bytes are only in the image.
+	static uint32_t logged = 0, refused = 0;
+	if (copied ? logged < 64u : refused < 64u) {
+		(copied ? logged : refused)++;
+		LOGF("CopyIntoImage: dst=0x%016" PRIx64 " src=0x%016" PRIx64 " size=0x%" PRIx64
+		     " source newer on the card %d, guest memory %s\n",
+		     dst, src, size, readback ? 1 : 0, copied ? "written" : "NOT WRITTEN");
+	}
 }
 
 bool BufferCache::CopyChangedParts(uint64_t dst, uint64_t src, uint64_t size) {
@@ -4015,6 +4378,13 @@ void BufferCache::ReportCopyBuffer(double seconds) {
 	     rate(s.opened), rate(s.open_ns) / 1e6, rate(s.counts[0]), mib(s.bytes[0]), rate(s.counts[1]),
 	     mib(s.bytes[1]), rate(s.counts[2]), mib(s.bytes[2]), rate(s.counts[3]), mib(s.bytes[3]),
 	     rate(s.on_gpu), mib(s.gpu_bytes), rate(s.to_image));
+	if (s.to_image != 0) {
+		LOGF("CopyIntoImage: guest %d, copies %" PRIu64 ", also in guest memory %" PRIu64
+		     " (%.1f MiB) taking %.2f ms, source read back %" PRIu64 "\n",
+		     CopyImageGuestEnabled() ? 1 : 0, s.to_image, s.to_guest,
+		     static_cast<double>(s.to_guest_bytes) / 1048576.0,
+		     static_cast<double>(s.to_guest_ns) / 1e6, s.to_guest_readbacks);
+	}
 	const auto percent = [](uint64_t part, uint64_t whole) {
 		return whole == 0 ? 0.0 : 100.0 * static_cast<double>(part) / static_cast<double>(whole);
 	};
@@ -4115,6 +4485,17 @@ void BufferCache::QueueBdaFallback(uint64_t vaddr, uint64_t size) {
 	const auto end   = Common::AlignUp(vaddr + size, CACHING_PAGESIZE);
 	std::lock_guard lock(m_bda_fallback_mutex);
 	m_bda_fallback.Add(begin, end - begin);
+}
+
+bool BufferCache::MayReadGuestMemory() const {
+	return ZeroCopyEnabled() || BdaFallbackRequested();
+}
+
+bool BufferCache::ReadInPlace(uint64_t vaddr, uint64_t size) const {
+	return ZeroCopyEnabled() || BdaFallbackRequested() ||
+	       (BdaReadsLevel() == 1 && size != 0 &&
+	        m_bda_reads.AnySkipped(vaddr >> CACHING_PAGEBITS,
+	                               ((vaddr + size - 1) >> CACHING_PAGEBITS) + 1));
 }
 
 void BufferCache::ClearBdaFallback(uint64_t vaddr, uint64_t size) {
@@ -5205,6 +5586,12 @@ void BufferCache::TakeGpuBytes(uint64_t vaddr, uint64_t size, Unpublished& entry
 		func(first, last);
 	});
 	m_gpu_modified_ranges.Subtract(vaddr, size);
+}
+
+void BufferCache::PatchGpuPage(uint64_t vaddr, uint64_t size) {
+	std::scoped_lock lock(m_cpu_patch_mutex);
+	m_cpu_patches.Add(vaddr, size);
+	m_cpu_patches_pending.store(true, std::memory_order_release);
 }
 
 void BufferCache::ApplyCpuPatches() {

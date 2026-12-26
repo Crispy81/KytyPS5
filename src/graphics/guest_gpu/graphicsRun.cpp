@@ -1,8 +1,10 @@
 #include "graphics/host_gpu/renderer/guestSync.h"
 #include "common/busyThreadSampler.h"
 #include "common/hostProfile.h"
+#include "common/liveSwitches.h"
 #include "common/threadSampler.h"
 #include "common/threadUsage.h"
+#include "common/writeWatch.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 
@@ -112,6 +114,8 @@ void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 		command();
 		return;
 	}
+	const Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GuestSyncs,
+	                                               Common::DebugCounters::Counter::GuestSyncNs);
 	std::binary_semaphore done {0};
 	SendCommand([operation = std::move(command), &done]() mutable {
 		operation();
@@ -236,9 +240,262 @@ void CommandProcessor::BufferInit() {
 
 void CommandProcessor::BufferFlush() {
 	m_renderer.GetBufferCache().StartPredictedReadbacks();
-	GetScheduler().Flush();
 	// The occlusion counters reach a guest that polls them without waiting for a later fence.
-	m_renderer.GetOcclusionQueries().Publish();
+	if (OcclusionQueries::DeferEnabled()) {
+		// Before the submission their operation waits for.
+		PublishOcclusion();
+		GetScheduler().Flush();
+		return;
+	}
+	GetScheduler().Flush();
+	PublishOcclusion();
+}
+
+namespace {
+// KYTY_OCCLUSION_DEFER, every five seconds: what was left to the priority thread, and what made
+// the GPU thread wait for it after all.
+struct DeferStats {
+	static constexpr size_t Reasons = static_cast<size_t>(CommandProcessor::GuestAccess::Count);
+
+	uint64_t                              dumps = 0, labels = 0, batches = 0, flushes = 0;
+	uint64_t                              direct = 0, patched = 0, most_left = 0;
+	std::array<uint64_t, Reasons>         waits {};
+	std::array<uint64_t, Reasons>         wait_ns {};
+	uint64_t                              passed = 0, resets = 0;
+	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+
+	void Log() {
+		const auto   now     = std::chrono::steady_clock::now();
+		const double seconds = std::chrono::duration<double>(now - last).count();
+		if (seconds < 5.0) {
+			return;
+		}
+		static constexpr std::array<const char*, Reasons> names {
+		    "wait-memory", "write-data", "dma", "predication",
+		    "condition",   "semaphore",  "gds", "gpu-bytes"};
+		std::string text;
+		for (size_t i = 0; i < Reasons; i++) {
+			if (waits[i] != 0) {
+				text += fmt::format(" {} {:.0f}/s {:.1f} ms/s", names[i],
+				                    static_cast<double>(waits[i]) / seconds,
+				                    static_cast<double>(wait_ns[i]) / 1e6 / seconds);
+			}
+		}
+		const auto rate = [seconds](uint64_t count) { return static_cast<double>(count) / seconds; };
+		LOGF("OcclusionDefer: dumps %.0f/s, labels %.0f/s in %.0f batches/s, most left %" PRIu64
+		     ", early submits %.0f/s, patched %.0f/s, written at once %.0f/s | waited for:%s\n",
+		     rate(dumps), rate(labels), rate(batches), most_left, rate(flushes), rate(patched),
+		     rate(direct), text.empty() ? " nothing" : text.c_str());
+		LOGF("LabelPass: waits passed on a queued label %.0f/s, label resets queued %.0f/s, buffer "
+		     "reads over counters still queued %.0f/s\n",
+		     rate(passed), rate(resets), rate(std::exchange(g_queued_counter_reads, 0)));
+		*this = {};
+	}
+};
+DeferStats g_defer_stats; // GPU thread.
+
+// KYTY_LABEL_PASS=1, with KYTY_OCCLUSION_DEFER: a WAIT_REG_MEM on a label that this command
+// processor already queued goes on when the queued value satisfies it. The work before the label
+// is ahead of all later work on the host queue, and the wait's guest barrier orders the two, so
+// only the guest's own reads need the store itself. A small WRITE_DATA over a queued label, which
+// readies it for its next use, is queued behind it. Off by default; follows the switches file.
+bool LabelPassEnabled() {
+	static thread_local LiveSwitches::Flag enabled("KYTY_LABEL_PASS");
+	return enabled.Value();
+}
+
+// The first waits per label, to name what the game waits for.
+void LogLabelWait(uint64_t vaddr, uint32_t func, uint64_t ref, uint64_t mask, bool known,
+                  uint64_t queued, bool passed, uint64_t batches) {
+	static std::array<uint32_t, 2> logged {}; // GPU thread.
+	if (auto& count = logged[passed ? 1 : 0]; count < 128) {
+		count++;
+		LOGF("LabelWait: 0x%010" PRIx64 " func %u ref 0x%" PRIx64 " mask 0x%" PRIx64
+		     " queued %s 0x%" PRIx64 ", %s, batches left %" PRIu64 "\n",
+		     vaddr, func, ref, mask, known ? "label" : "other", queued,
+		     passed ? "passed" : "waited", batches);
+	}
+}
+} // namespace
+
+void CommandProcessor::PublishOcclusion() {
+	if (OcclusionQueries::DeferEnabled()) {
+		(void)DeferGuestWrites(nullptr);
+	} else {
+		m_renderer.GetOcclusionQueries().Publish();
+	}
+}
+
+bool CommandProcessor::DeferGuestWrites(const GuestLabel* label) {
+	auto& queries = m_renderer.GetOcclusionQueries();
+	auto& writes  = queries.Writes();
+	auto& buffers = m_renderer.GetBufferCache();
+	ApplyGuestWrites();
+	if (!queries.HasDumps() && (label == nullptr || !writes.Outstanding())) {
+		return label == nullptr;
+	}
+
+	// The priority thread stores through the writable alias, which takes no faults. The alias
+	// stays while the range is mapped, and an unmap waits for the operation.
+	const auto alias = [&](uint64_t vaddr, uint64_t size) -> uint64_t {
+		if (!m_renderer.IsMapped(vaddr, size)) {
+			return 0;
+		}
+		// Bytes a readback copy is still to deliver would land over the store.
+		buffers.SettleCopies(vaddr, size);
+		return buffers.HasGpuDirtyBytes(vaddr, size)
+		           ? 0
+		           : LibKernel::Memory::ContiguousBackingAlias(vaddr, size);
+	};
+	const uint64_t label_target = label != nullptr ? alias(label->address, label->size) : 0;
+	bool           deferrable   = label == nullptr || label_target != 0;
+	for (auto& dump: queries.Dumps()) {
+		dump.target = alias(dump.address, dump.Size());
+		deferrable &= dump.target != 0;
+	}
+	if (!deferrable) {
+		// Through the guest mapping, whose faults fetch the GPU's bytes first; in order.
+		g_defer_stats.direct++;
+		WaitGuestWrites(GuestAccess::GpuBytes);
+		if (queries.HasDumps()) {
+			for (auto& dump: queries.Dumps()) {
+				dump.target = dump.address;
+			}
+			queries.Publish();
+			buffers.AdvanceGuestEpoch();
+		}
+		return label == nullptr;
+	}
+
+	auto                                    dumps = queries.TakeDumps();
+	std::vector<DeferredGuestWrites::Write> batch;
+	batch.reserve(dumps.size() + 1);
+	for (const auto& dump: dumps) {
+		batch.push_back({.address = dump.address, .size = dump.Size()});
+	}
+	if (label != nullptr) {
+		batch.push_back({label->address, label->size, label->value, true});
+	}
+	auto&      scheduler = GetScheduler();
+	const auto number    = writes.Issue(batch, scheduler.CurrentTick());
+	std::vector<GuestRange> touched;
+	touched.reserve(batch.size());
+	for (const auto& write: batch) {
+		touched.push_back({write.address, write.size});
+	}
+	auto&      stats     = g_defer_stats;
+	stats.batches++;
+	stats.dumps += dumps.size();
+	stats.labels += label != nullptr ? 1u : 0u;
+	stats.most_left = std::max(stats.most_left, writes.BatchesLeft());
+	scheduler.DeferPriorityOperation(
+	    [&queries, dumps = std::move(dumps), number, label_target,
+	     label = label != nullptr ? *label : GuestLabel {}] {
+		    const auto note = [&] {
+			    for (const auto& dump: dumps) {
+				    Common::WriteWatch::Note(dump.address, dump.Size());
+			    }
+			    if (label_target != 0) {
+				    Common::WriteWatch::Note(label.address, label.size);
+			    }
+		    };
+		    note();
+		    queries.WriteDumps(dumps);
+		    // The label last: the guest reads the counters once it sees it.
+		    std::atomic_thread_fence(std::memory_order_release);
+		    if (label_target != 0) {
+			    if (label.size == sizeof(uint32_t)) {
+				    *reinterpret_cast<volatile uint32_t*>(label_target) =
+				        static_cast<uint32_t>(label.value);
+			    } else {
+				    *reinterpret_cast<volatile uint64_t*>(label_target) = label.value;
+			    }
+		    }
+		    note();
+		    queries.Writes().Complete(number);
+	    },
+	    GuestTouch::Only(std::move(touched)));
+
+	// The waits used to submit the work before each label. Within a long command list, submit when
+	// the host GPU has run out, or it idles until the list ends and the labels come late.
+	if (label != nullptr) {
+		static std::chrono::steady_clock::time_point last_submit;
+		const auto                                   now = std::chrono::steady_clock::now();
+		if (now - last_submit >= std::chrono::milliseconds(1) &&
+		    scheduler.IsFree(scheduler.CurrentTick() - 1)) {
+			last_submit = now;
+			stats.flushes++;
+			scheduler.Flush();
+		}
+	}
+	stats.Log();
+	return true;
+}
+
+void CommandProcessor::WaitGuestWrites(GuestAccess access) {
+	auto& writes = m_renderer.GetOcclusionQueries().Writes();
+	if (writes.Outstanding()) {
+		KYTY_HOST_SCOPE("occlusion.settle");
+		const auto start = std::chrono::steady_clock::now();
+		if (writes.Tick() == GetScheduler().CurrentTick()) {
+			GetScheduler().Flush();
+		}
+		writes.Wait();
+		const auto reason = static_cast<size_t>(access);
+		g_defer_stats.waits[reason]++;
+		g_defer_stats.wait_ns[reason] += static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+		                                                         start)
+		        .count());
+	}
+	ApplyGuestWrites();
+}
+
+// Only this thread uploads guest memory, so the caches learn of the stores here, after them: what
+// a write through the guest mapping would have told them by its fault.
+void CommandProcessor::ApplyGuestWrites() {
+	auto& writes = m_renderer.GetOcclusionQueries().Writes();
+	if (writes.Empty()) {
+		return;
+	}
+	auto& buffers  = m_renderer.GetBufferCache();
+	bool  counters = false;
+	writes.Apply([&](const DeferredGuestWrites::Write& write) {
+		if (!m_renderer.IsMapped(write.address, write.size)) {
+			return;
+		}
+		if (!buffers.IsRegionGpuModified(write.address, write.size)) {
+			(void)m_renderer.InvalidateMemory(write.address, write.size);
+		} else if (!write.label && !buffers.HasGpuDirtyBytes(write.address, write.size)) {
+			g_defer_stats.patched++;
+			buffers.PatchGpuPage(write.address, write.size);
+		}
+		buffers.NoteCommandWrite(write.address, write.size, write.label ? &write.value : nullptr);
+		counters |= !write.label;
+	});
+	if (counters) {
+		buffers.AdvanceGuestEpoch();
+	}
+}
+
+void CommandProcessor::SyncGuestWrites(uint64_t vaddr, uint64_t size, GuestAccess access) {
+	if (!OcclusionQueries::DeferEnabled()) {
+		return;
+	}
+	auto& queries = m_renderer.GetOcclusionQueries();
+	auto& writes  = queries.Writes();
+	if (writes.Empty() && !queries.HasDumps()) {
+		return;
+	}
+	ApplyGuestWrites();
+	if (std::ranges::any_of(queries.Dumps(), [&](const auto& dump) {
+		    return dump.address < vaddr + size && vaddr < dump.address + dump.Size();
+	    })) {
+		(void)DeferGuestWrites(nullptr);
+	}
+	if (writes.Overlaps(vaddr, size)) {
+		WaitGuestWrites(access);
+	}
 }
 
 void CommandProcessor::BufferWait() {
@@ -274,6 +531,28 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		EXIT("unsupported wait_reg_mem operation: 0x%08" PRIx32 "\n", wait_op);
 	}
 
+	const auto vaddr = reinterpret_cast<uint64_t>(addr);
+	if (OcclusionQueries::DeferEnabled()) {
+		ApplyGuestWrites();
+		auto& queries = m_renderer.GetOcclusionQueries();
+		auto& writes  = queries.Writes();
+		if (writes.Overlaps(vaddr, sizeof(T))) {
+			// Dumps not queued yet would come after the label.
+			const bool dumped = std::ranges::any_of(queries.Dumps(), [&](const auto& dump) {
+				return dump.address < vaddr + sizeof(T) && vaddr < dump.address + dump.Size();
+			});
+			uint64_t   queued = 0;
+			const bool known  = !dumped && writes.NewestLabel(vaddr, sizeof(T), &queued);
+			const bool pass   = known && LabelPassEnabled() &&
+			                    TestWaitRegMemValue(queued, ref, mask, func);
+			LogLabelWait(vaddr, func, ref, mask, known, queued, pass, writes.BatchesLeft());
+			if (pass) {
+				g_defer_stats.passed++;
+				return;
+			}
+		}
+	}
+	SyncGuestWrites(vaddr, sizeof(T), GuestAccess::WaitMemory);
 	const T value = *addr;
 	if (!TestWaitRegMemValue(value, ref, mask, func)) {
 		SuspendPm4();
@@ -290,6 +569,7 @@ template void CommandProcessor::WaitRegMem<uint64_t>(uint32_t, const uint64_t*, 
                                                      uint32_t);
 
 void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) {
+	SyncGuestWrites(reinterpret_cast<uint64_t>(counter), sizeof(*counter), GuestAccess::Semaphore);
 	if (signal) {
 		*counter = write ? 1u : *counter + 1u;
 	} else if (*counter == 0) {
@@ -321,6 +601,22 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		return;
 	}
 
+	const auto write_size = uint64_t {dw_num} * sizeof(uint32_t);
+	if (!write_one_address && (write_size == 4 || write_size == 8) && dst % write_size == 0 &&
+	    OcclusionQueries::DeferEnabled() && LabelPassEnabled()) {
+		ApplyGuestWrites();
+		uint64_t queued = 0;
+		if (m_renderer.GetOcclusionQueries().Writes().NewestLabel(dst, write_size, &queued)) {
+			GuestLabel label {.address = dst, .size = write_size};
+			std::memcpy(&label.value, src, write_size);
+			if (DeferGuestWrites(&label)) {
+				g_defer_stats.resets++;
+				return;
+			}
+		}
+	}
+	SyncGuestWrites(dst, write_one_address ? sizeof(uint32_t) : uint64_t {dw_num} * sizeof(uint32_t),
+	                GuestAccess::WriteData);
 	WatchAddressLog("cp-write-data", dst, uint64_t {dw_num} * 4u, src[0]);
 	// Completion labels can be reused immediately; memcpy may write a destination twice.
 	auto* output = reinterpret_cast<volatile uint32_t*>(dst);
@@ -339,6 +635,7 @@ void CommandProcessor::WriteReferenceClock(uint64_t dst_address, uint32_t num_by
 		EXIT("invalid reference-clock copy, dst=0x%016" PRIx64 " size=%u\n", dst_address,
 		     num_bytes);
 	}
+	SyncGuestWrites(dst_address, num_bytes, GuestAccess::WriteData);
 	const auto value = Sync::ReadReferenceClock();
 	std::memcpy(reinterpret_cast<void*>(dst_address), &value, num_bytes);
 	static std::atomic<uint32_t> clock_log_count {0};
@@ -394,6 +691,9 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 	if (!decode_gds(dst_sel, dst_gds)) {
 		EXIT("unsupported dmaData destination selector 0x%02" PRIx8 "\n", dst_sel);
 	}
+	if (!dst_gds) {
+		SyncGuestWrites(dst_address_or_offset, num_bytes, GuestAccess::Dma);
+	}
 	auto& buffer_cache = m_renderer.GetBufferCache();
 	if (src_sel == 2) {
 		buffer_cache.FillBuffer(
@@ -407,6 +707,9 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 	}
 	if (src_gds && dst_gds) {
 		EXIT("unsupported dmaData GDS-to-GDS copy\n");
+	}
+	if (!src_gds) {
+		SyncGuestWrites(src_address_or_offset_or_immediate, num_bytes, GuestAccess::Dma);
 	}
 	buffer_cache.CopyBuffer(dst_address_or_offset, src_address_or_offset_or_immediate, num_bytes,
 	                        dst_gds, src_gds);
@@ -769,6 +1072,7 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 		~ExecutionScope() { g_current_execution = nullptr; }
 	} execution_scope(execution);
 
+	ApplyGuestWrites();
 	// Everything the CPU wrote before it submitted this, or before it let it resume, is due.
 	m_renderer.GetBufferCache().AdvanceGuestEpoch();
 	ProcessPm4(execution);
@@ -804,6 +1108,7 @@ public:
 	[[nodiscard]] static bool Sample() {
 		static uint32_t packets = 0; // GPU thread.
 		return ::Common::HostProfile::Level() == 2 &&
+		       !::Common::HostProfile::g_lean.load(std::memory_order_relaxed) &&
 		       ++packets % ::Common::HostProfile::SampleEvery == 0;
 	}
 	// loop: when the turn of the packet loop began, for what it does outside the handlers.
@@ -987,6 +1292,7 @@ void CommandProcessor::SetNumInstances(uint32_t num_instances) {
 
 uint32_t CommandProcessor::NumInstances() {
 	if (m_num_instances_addr != 0) {
+		SyncGuestWrites(m_num_instances_addr, sizeof(uint32_t), GuestAccess::Condition);
 		m_num_instances      = *reinterpret_cast<const uint32_t*>(m_num_instances_addr);
 		m_num_instances_addr = 0;
 	}
@@ -1003,7 +1309,13 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 			return;
 		case 0x01: {
 			EXIT_NOT_IMPLEMENTED(address == nullptr);
-			m_renderer.GetOcclusionQueries().Publish();
+			if (OcclusionQueries::DeferEnabled()) {
+				SyncGuestWrites(reinterpret_cast<uint64_t>(address),
+				                OCCLUSION_QUERY_DBS * 2u * sizeof(uint64_t),
+				                GuestAccess::Predication);
+			} else {
+				PublishOcclusion();
+			}
 			// One begin/end pair per DB; bit 63 marks each counter ready.
 			constexpr uint64_t ready_bit = 1ull << 63u;
 			const auto* results = reinterpret_cast<const volatile uint64_t*>(address);
@@ -1024,6 +1336,8 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 		case 0x03:
 			// The wait selector applies only to Z-pass query readiness.
 			EXIT_NOT_IMPLEMENTED(address == nullptr);
+			SyncGuestWrites(reinterpret_cast<uint64_t>(address), sizeof(uint64_t),
+			                GuestAccess::Predication);
 			value = *reinterpret_cast<const volatile uint64_t*>(address);
 			break;
 		default: EXIT("unknown predication op: 0x%08" PRIx32 "\n", op);
@@ -1124,6 +1438,8 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	uint32_t draw_count = max_count_or_count;
 	if (count_addr != nullptr) {
 		KYTY_HOST_SCOPE("mdi.read-count");
+		SyncGuestWrites(reinterpret_cast<uint64_t>(count_addr), sizeof(uint32_t),
+		                GuestAccess::Condition);
 		draw_count = std::min(uint32_t {*count_addr}, max_count_or_count);
 	}
 	if (draw_count == 0) {
@@ -1196,6 +1512,7 @@ void CommandProcessor::ProcessPssr(const Pssr::Request& request) {
 void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	EXIT_NOT_IMPLEMENTED(args_addr == 0 || (args_addr & 3u) != 0);
 	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
+		SyncGuestWrites(args_addr, sizeof(vk::DispatchIndirectCommand), GuestAccess::Condition);
 		vk::DispatchIndirectCommand args;
 		LibKernel::Memory::ReadGuestMemory(args_addr, &args, sizeof(args));
 		DispatchDirect(args.x, args.y, args.z, mode);
@@ -1252,7 +1569,15 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	}
 
 	// Dumped occlusion counters are written before any end-of-pipe signal reaches the guest.
-	if (auto& queries = m_renderer.GetOcclusionQueries(); queries.HasDumps()) {
+	// Deferred, they go with the label below, and an interrupt is a later priority operation.
+	if (OcclusionQueries::DeferEnabled()) {
+		if (data_sel == 0 || data_sel == 5) {
+			PublishOcclusion();
+		}
+		if (data_sel == 5) {
+			WaitGuestWrites(GuestAccess::Gds);
+		}
+	} else if (auto& queries = m_renderer.GetOcclusionQueries(); queries.HasDumps()) {
 		queries.Publish();
 		m_renderer.GetBufferCache().AdvanceGuestEpoch();
 	}
@@ -1263,6 +1588,13 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	const auto write_label = [this, address](const void* value, uint64_t size) {
 		const auto vaddr   = reinterpret_cast<uint64_t>(address);
 		auto&      buffers = m_renderer.GetBufferCache();
+		if (OcclusionQueries::DeferEnabled()) {
+			GuestLabel label {.address = vaddr, .size = size};
+			std::memcpy(&label.value, value, size);
+			if (DeferGuestWrites(&label)) {
+				return;
+			}
+		}
 		// A label over bytes a readback copy just delivered must go through the guest mapping.
 		buffers.SettleCopies(vaddr, size);
 		if (!GuestRange {vaddr, size}.Valid() || !buffers.IsRegionGpuModified(vaddr, size) ||
@@ -1307,7 +1639,8 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 		GetScheduler().DeferPriorityOperation(
 		    [&renderer = m_renderer, event_id = m_interrupt_event_id, interrupt_context_id] {
 			    renderer.TriggerInterrupt(event_id, interrupt_context_id);
-		    });
+		    },
+		    GuestTouch::None());
 	}
 }
 
@@ -1403,7 +1736,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 	if (graphics_debug_dump_enabled()) {
 		LOGF("CommandProcessor::Flip()\n");
 	}
-	m_renderer.GetOcclusionQueries().Publish();
+	PublishOcclusion();
 	// The flip ends the frame in GPU order; the suspend point can fall a little before or after.
 	NoteQueueFlip();
 	FrameDiffBoundary();
@@ -1411,7 +1744,8 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 	auto& command = CurrentBuffer();
 	auto  request = Sync::PrepareVideoOutFlip(command, handle, index, flip_mode, flip_arg);
 	GetScheduler().DeferPriorityOperation(
-	    [&renderer = m_renderer, request] { renderer.GetVideoOut().CompleteFlip(request); });
+	    [&renderer = m_renderer, request] { renderer.GetVideoOut().CompleteFlip(request); },
+	    GuestTouch::None());
 	GetScheduler().Flush();
 }
 
@@ -1421,7 +1755,8 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	auto& command = CurrentBuffer();
 	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
 	GetScheduler().DeferPriorityOperation(
-	    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); });
+	    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); },
+	    GuestTouch::None());
 	GetScheduler().Flush();
 }
 

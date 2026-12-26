@@ -10,6 +10,8 @@
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h> // IWYU pragma: keep
 // clang-format off
+#include <pdh.h>
+#include <pdhmsg.h>
 #include <psapi.h>
 // clang-format on
 #elif defined(__APPLE__)
@@ -58,9 +60,103 @@ uint64_t FileTimeTo100Ns(const FILETIME& time) {
 	return (static_cast<uint64_t>(time.dwHighDateTime) << 32u) | time.dwLowDateTime;
 }
 
-struct PlatformState {};
+// The busiest engine of the busiest GPU, over all processes, as Task Manager shows it. Windows
+// measures this for any GPU with a WDDM 2 driver. pdh.dll is loaded here so that nothing else
+// depends on it; without it the usage stays unknown.
+class GpuUsage {
+public:
+	GpuUsage() {
+		m_library = LoadLibraryExW(L"pdh.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+		if (m_library == nullptr) {
+			return;
+		}
+		const auto open = Load<decltype(&PdhOpenQueryW)>("PdhOpenQueryW");
+		const auto add  = Load<decltype(&PdhAddEnglishCounterW)>("PdhAddEnglishCounterW");
+		m_close         = Load<decltype(&PdhCloseQuery)>("PdhCloseQuery");
+		m_collect       = Load<decltype(&PdhCollectQueryData)>("PdhCollectQueryData");
+		m_values =
+		    Load<decltype(&PdhGetFormattedCounterArrayW)>("PdhGetFormattedCounterArrayW");
+		if (open == nullptr || add == nullptr || m_close == nullptr || m_collect == nullptr ||
+		    m_values == nullptr || open(nullptr, 0, &m_query) != ERROR_SUCCESS) {
+			m_query = nullptr;
+			return;
+		}
+		if (add(m_query, L"\\GPU Engine(*)\\Utilization Percentage", 0, &m_counter) !=
+		    ERROR_SUCCESS) {
+			m_close(m_query);
+			m_query = nullptr;
+		}
+	}
+	~GpuUsage() {
+		if (m_query != nullptr) {
+			m_close(m_query);
+		}
+		if (m_library != nullptr) {
+			FreeLibrary(m_library);
+		}
+	}
+	GpuUsage(const GpuUsage&)            = delete;
+	GpuUsage& operator=(const GpuUsage&) = delete;
 
-void SamplePlatform(PlatformState& /*state*/, HostStats& stats, Counters& now) {
+	std::optional<double> Sample() {
+		if (m_query == nullptr || m_collect(m_query) != ERROR_SUCCESS) {
+			return std::nullopt;
+		}
+		// The first collection only gives the rates their start: this then fails or lists nothing.
+		DWORD bytes = 0;
+		DWORD count = 0;
+		if (m_values(m_counter, PDH_FMT_DOUBLE, &bytes, &count, nullptr) !=
+		        static_cast<PDH_STATUS>(PDH_MORE_DATA) ||
+		    bytes == 0) {
+			return std::nullopt;
+		}
+		m_buffer.resize(bytes / sizeof(uint64_t) + 1u);
+		auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(m_buffer.data());
+		if (m_values(m_counter, PDH_FMT_DOUBLE, &bytes, &count, items) != ERROR_SUCCESS ||
+		    count == 0) {
+			return std::nullopt;
+		}
+		// Instances are named pid_<process>_luid_<GPU>_..._eng_<n>_engtype_<kind>.
+		std::unordered_map<std::wstring, double> engines;
+		double                                   busiest = 0.0;
+		for (DWORD i = 0; i < count; i++) {
+			const auto& value = items[i].FmtValue;
+			if (value.CStatus != PDH_CSTATUS_VALID_DATA && value.CStatus != PDH_CSTATUS_NEW_DATA) {
+				continue;
+			}
+			const std::wstring name = items[i].szName;
+			const auto         luid = name.find(L"luid_");
+			if (luid == std::wstring::npos) {
+				continue;
+			}
+			auto& total = engines[name.substr(luid)];
+			total += value.doubleValue;
+			busiest = std::max(busiest, total);
+		}
+		return engines.empty() ? std::nullopt : std::optional(std::min(busiest, 100.0));
+	}
+
+private:
+	template <typename T>
+	T Load(const char* name) const {
+		return reinterpret_cast<T>(reinterpret_cast<void*>(GetProcAddress(m_library, name)));
+	}
+
+	HMODULE                                 m_library = nullptr;
+	PDH_HQUERY                              m_query   = nullptr;
+	PDH_HCOUNTER                            m_counter = nullptr;
+	decltype(&PdhCloseQuery)                m_close   = nullptr;
+	decltype(&PdhCollectQueryData)          m_collect = nullptr;
+	decltype(&PdhGetFormattedCounterArrayW) m_values  = nullptr;
+	std::vector<uint64_t>                   m_buffer;
+};
+
+struct PlatformState {
+	GpuUsage gpu;
+};
+
+void SamplePlatform(PlatformState& state, HostStats& stats, Counters& now) {
+	stats.gpu_percent  = state.gpu.Sample();
 	const auto process = GetCurrentProcess();
 	FILETIME   creation {};
 	FILETIME   exit {};

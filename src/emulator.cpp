@@ -32,7 +32,66 @@
 #include <filesystem>
 #include <thread>
 
+#ifdef KYTY_PGO_RECORD
+#include <chrono>
+#include <cinttypes>
+#include <mutex>
+#include <process.h>
+#include <string>
+#include <system_error>
+
+// The profile runtime clang links in with -fprofile-generate.
+extern "C" {
+int  __llvm_profile_write_file(void);
+void __llvm_profile_set_filename(const char* name);
+}
+#endif
+
 namespace Emulator {
+
+#ifdef KYTY_PGO_RECORD
+// The emulator ends with quick_exit, which skips the runtime's own write, and may end in a crash:
+// the counts so far are saved every minute and when the window closes. Each save is complete
+// before it replaces the one before.
+static std::mutex            g_profile_mutex;
+static std::filesystem::path g_profile_file;
+static std::filesystem::path g_profile_part;
+
+static void SaveProfile() {
+	std::scoped_lock lock(g_profile_mutex);
+	const auto       start = std::chrono::steady_clock::now();
+	std::error_code  error;
+	// The runtime appends to a file that is already there.
+	std::filesystem::remove(g_profile_part, error);
+	const int result = __llvm_profile_write_file();
+	if (result == 0) {
+		std::filesystem::rename(g_profile_part, g_profile_file, error);
+	}
+	const auto size = result == 0 && !error ? std::filesystem::file_size(g_profile_file, error) : 0;
+	const auto ms =
+	    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+	LOGF("ProfileRecording: %s, %" PRIu64 " bytes in %.0f ms\n",
+	     result == 0 && !error ? "saved" : "NOT SAVED", static_cast<uint64_t>(size), ms);
+}
+
+static void StartProfileRecording() {
+	std::error_code error;
+	const auto      name = "kyty_pgo_" + std::to_string(_getpid());
+	// Relative names: the runtime takes a narrow path, which the folder's own name may not fit.
+	g_profile_file = name + ".profraw";
+	g_profile_part = name + ".part";
+	std::filesystem::remove(g_profile_part, error);
+	__llvm_profile_set_filename((name + ".part").c_str());
+	LOGF("ProfileRecording: on, %s.profraw\n", name.c_str());
+	EXIT_NOT_IMPLEMENTED(at_quick_exit(SaveProfile) != 0);
+	std::thread([] {
+		for (;;) {
+			std::this_thread::sleep_for(std::chrono::minutes(1));
+			SaveProfile();
+		}
+	}).detach();
+}
+#endif
 
 static void PrintSystemInfo() {
 	const Common::SystemInfo info = Common::GetSystemInfo();
@@ -472,6 +531,9 @@ void Run(const RunOptions& options) {
 	// Guest threads are still running, so skip KytyClose() and only flush emergency state.
 	ok = at_quick_exit(Common::Subsystems::EmergencyShutdownActive);
 	EXIT_NOT_IMPLEMENTED(ok != 0);
+#ifdef KYTY_PGO_RECORD
+	StartProfileRecording();
+#endif
 
 	// /hostapp mounts the same folder writable.
 	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/app0", true);

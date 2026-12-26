@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -34,8 +35,16 @@ OcclusionQueries::~OcclusionQueries() {
 	}
 }
 
+bool OcclusionQueries::DeferEnabled() {
+	static const bool enabled = [] {
+		const char* text = std::getenv("KYTY_OCCLUSION_DEFER");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	return enabled;
+}
+
 int32_t OcclusionQueries::BeginQuery(const CommandStream& command) {
-	if (m_begun - m_read == QUERY_COUNT) {
+	if (m_begun - m_read.load(std::memory_order_acquire) == QUERY_COUNT) {
 		m_uncounted++;
 		return -1;
 	}
@@ -51,14 +60,26 @@ void OcclusionQueries::Dump(uint64_t address) {
 	} else if (m_open != 0) {
 		m_open--;
 	}
-	m_dumps.push_back({address, m_scheduler.CurrentTick(), m_begun, m_uncounted});
+	m_dumps.push_back({address, m_scheduler.CurrentTick(), m_begun, m_uncounted, address});
 }
 
 void OcclusionQueries::PublishDumps() {
-	if (const auto last = m_dumps.back().queries; last != m_read) {
+	if (m_dumps.back().queries != m_read.load(std::memory_order_acquire)) {
 		m_scheduler.Wait(m_dumps.back().tick);
+	}
+	WriteDumps(m_dumps);
+	m_dumps.clear();
+}
+
+void OcclusionQueries::WriteDumps(std::span<const PendingDump> dumps) {
+	if (dumps.empty()) {
+		return;
+	}
+	auto       next = m_read.load(std::memory_order_relaxed);
+	const auto last = dumps.back().queries;
+	if (last != next) {
 		// The unread queries wrap around the pool at most once.
-		for (uint64_t read = m_read; read < last;) {
+		for (uint64_t read = next; read < last;) {
 			const auto first = static_cast<uint32_t>(read % QUERY_COUNT);
 			const auto count =
 			    static_cast<uint32_t>(std::min<uint64_t>(last - read, QUERY_COUNT - first));
@@ -87,14 +108,14 @@ void OcclusionQueries::PublishDumps() {
 			read += count;
 		}
 	}
-	for (const auto& dump: m_dumps) {
-		for (; m_read < dump.queries; m_read++) {
-			m_samples += m_results[m_read % QUERY_COUNT];
+	for (const auto& dump: dumps) {
+		for (; next < dump.queries; next++) {
+			m_samples += m_results[next % QUERY_COUNT];
 		}
-		WriteZPassCounters(reinterpret_cast<volatile uint64_t*>(dump.address),
-		                   m_samples + dump.uncounted, (dump.address & 8u) == 0);
+		WriteZPassCounters(reinterpret_cast<volatile uint64_t*>(dump.target),
+		                   m_samples + dump.uncounted, dump.Begins());
 	}
-	m_dumps.clear();
+	m_read.store(next, std::memory_order_release);
 }
 
 } // namespace Libs::Graphics

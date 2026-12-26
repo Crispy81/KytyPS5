@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/helperPass.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <algorithm>
@@ -130,6 +131,10 @@ void FaultManager::ProcessFaultBuffer() {
 			const auto address = BufferCache::GuestAddress(faults[index]);
 			if (m_buffer_cache.NoteBdaRead(address)) {
 				continue; // A tagged page of a buffer.
+			}
+			if (RenderContext::UnmapLight() &&
+			    !m_scheduler.Context().IsMapped(address, BufferCache::CACHING_PAGESIZE)) {
+				continue; // Unmapped since; the unmap no longer waits for these reports.
 			}
 			fault_ranges.Add(address, BufferCache::CACHING_PAGESIZE);
 			LOGF("Accessed non-GPU cached memory at 0x%016" PRIx64 "\n", address);

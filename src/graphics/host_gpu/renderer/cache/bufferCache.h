@@ -3,10 +3,12 @@
 
 #include "common/abi.h"
 #include "common/common.h"
+#include "common/flightRecorder.h"
 #include "common/lruCache.h"
 #include "common/slotVector.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
+#include "graphics/host_gpu/renderer/bindingMemo.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -76,6 +78,10 @@ public:
 	KYTY_CLASS_NO_COPY(BufferCache);
 
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
+	// Whether the card may use any guest bytes themselves instead of a buffer's copy. Bytes that
+	// KYTY_BDA_READS=1 leaves out do not count: an unmap waits for them and a mapping points at the
+	// new ones. Any thread.
+	[[nodiscard]] bool     MayReadGuestMemory() const;
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false,
 	                                  const char* reason = "other");
 	// Ends the draw window, whose draws share the stream copies of CPU-written ranges.
@@ -83,6 +89,21 @@ public:
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
+	// KYTY_BUFFER_ONCE. GPU thread.
+	// Moves when a guest buffer is made or removed.
+	[[nodiscard]] uint64_t BufferChanges() const noexcept { return m_buffer_changes; }
+	// As FindBuffer, for a range ObtainBuffer is asked for next: no id when a buffer is known to
+	// hold it.
+	[[nodiscard]] BufferId EnsureBuffer(uint64_t vaddr, uint64_t size);
+	// Whether a guest buffer holds the range.
+	[[nodiscard]] bool HoldsRange(uint64_t vaddr, uint64_t size);
+	// Applies the CPU bytes on their way to the buffers, as ObtainBuffer does first.
+	[[nodiscard]] BindingMemo::ReadStamp CurrentReadStamp();
+	// Right after ObtainBuffer read the range: its answer, if it holds while the stamp does.
+	[[nodiscard]] BindingMemo::ReadAnswer RepeatableRead(uint64_t vaddr, uint64_t size,
+	                                                     bool is_texel_buffer);
+	// The stamp is the same: whether the answer holds. Marks its buffer as used.
+	[[nodiscard]] bool RepeatRead(const BindingMemo::ReadAnswer& answer);
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(uint64_t vaddr, uint64_t size,
 	                                                        bool     is_written,
 	                                                        bool     is_texel_buffer = false,
@@ -143,10 +164,21 @@ public:
 	// A command-processor store, which its following commands see.
 	void NoteCommandWrite(uint64_t vaddr, uint64_t size, const void* data);
 	void NotePassedWait(uint64_t vaddr, uint32_t value);
+	// A store already in guest memory, beside GPU-written bytes of its page: the cached buffers
+	// take its bytes before their next use.
+	void PatchGpuPage(uint64_t vaddr, uint64_t size);
 	// KYTY_READ_ORIGIN=1: names the work whose write bindings are recorded next (a shader hash).
-	void NoteWork(uint64_t work) noexcept { m_origin_work = work; }
+	void NoteWork(uint64_t work) noexcept {
+		m_origin_work = work;
+		::Common::FlightRecorder::SetWork(work);
+	}
 	// The shader whose resources this thread reads from guest memory next, for the same log.
 	static void NoteReader(uint64_t shader) noexcept { t_reader = shader; }
+	// KYTY_FLIGHT, GPU thread: a buffer the next dispatch uses, that dispatch being recorded, and
+	// an image about to be loaded from `source`, which is checked against what was copied there.
+	void FlightBind(uint64_t vaddr, uint64_t size, bool written);
+	void FlightDispatched();
+	void FlightImageLoad(uint64_t vaddr, uint64_t size, const Buffer& source);
 	// Diagnostic: treat a range as CPU-written, so its next use uploads it again.
 	void ForceCpuResync(uint64_t vaddr, uint64_t size);
 	// GPU thread: the buffers over a range a shader faulted on through BDA stay out of garbage
@@ -160,6 +192,8 @@ public:
 	void QueueBdaFallback(uint64_t vaddr, uint64_t size);
 	// GPU thread: an unmapped range's pages without a buffer read zero again.
 	void ClearBdaFallback(uint64_t vaddr, uint64_t size);
+	// GPU thread: work on the card can be reading the range's guest bytes themselves, not a copy.
+	[[nodiscard]] bool ReadInPlace(uint64_t vaddr, uint64_t size) const;
 	[[nodiscard]] static int BdaPinMode();
 	// KYTY_BDA_READS. GPU thread. A shader reported reading the page through a raw address; false
 	// when no buffer owns it.
@@ -299,24 +333,31 @@ private:
 	static constexpr uint32_t STREAM_COPY_BITS = 10;
 
 	// KYTY_OBTAIN_MEMO: the answer ObtainBuffer gave for a range that was read, and the state it
-	// holds in.
-	struct Obtained {
-		uint64_t vaddr       = 0;
-		uint64_t size        = 0;
-		Buffer*  buffer      = nullptr;
-		uint64_t offset      = 0;
-		uint64_t window      = 0;
-		uint64_t guest_epoch = 0;
-		uint64_t tick        = 0;
-		uint64_t buffers     = 0; // m_buffer_changes
-		uint64_t position    = 0; // For a stream copy.
-		uint64_t writes      = 0; // The same: the dirty generation.
+	// holds in. One cache line: the counters are the low halves of the real ones. Ranges and
+	// offsets of 4 GiB and more are not remembered.
+	struct alignas(64) Obtained {
 		// Whether an image lay over the range when `registrations` images had been registered.
 		enum class Images : uint8_t { Unknown, None, Some };
-		Images   images        = Images::Unknown;
-		uint64_t registrations = 0;
+		uint64_t vaddr         = 0;
+		Buffer*  buffer        = nullptr;
+		uint64_t position      = 0; // For a stream copy.
+		uint32_t size          = 0;
+		uint32_t offset        = 0;
+		uint32_t window        = 0;
+		uint32_t guest_epoch   = 0;
+		uint32_t tick          = 0;
+		uint32_t buffers       = 0; // m_buffer_changes
+		uint32_t writes        = 0; // For a stream copy: the dirty generation.
+		uint32_t registrations = 0;
+		uint32_t owned  = UINT32_MAX; // m_buffer_changes when a guest buffer held the range.
+		Images   images = Images::Unknown;
 	};
-	static constexpr uint32_t OBTAINED_BITS = 12;
+	static_assert(sizeof(Obtained) == 64);
+	static constexpr uint32_t OBTAINED_BITS     = 12;
+	static constexpr uint32_t BIG_OBTAINED_BITS = 16; // KYTY_BIG_TABLE
+	[[nodiscard]] static uint32_t Low(uint64_t value) { return static_cast<uint32_t>(value); }
+	[[nodiscard]] Obtained& ObtainedSlot(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] static uint64_t ImageReadMin();
 	std::pair<Buffer*, uint64_t> ObtainBufferFull(uint64_t vaddr, uint64_t size, bool is_written,
 	                                              bool is_texel_buffer, BufferId id);
 
@@ -345,6 +386,27 @@ private:
 	// Synchronous downloads publish before returning; asynchronous callers wait before reuse.
 	template <bool async>
 	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size);
+	// KYTY_FLIGHT. A copy, or a dispatch's output, whose target is checked when an image is loaded
+	// from it. The hash is 0 until the card has got there.
+	using FlightHash = std::shared_ptr<std::atomic<uint64_t>>;
+	struct FlightTarget {
+		uint64_t   size   = 0;
+		uint64_t   source = 0;
+		FlightHash hash;
+	};
+	struct FlightBinding {
+		uint64_t address = 0;
+		uint64_t size    = 0;
+		bool     written = false;
+	};
+	// The cached buffer that holds the whole range, or null.
+	Buffer* FlightBuffer(uint64_t vaddr, uint64_t size);
+	// Records the hash of the range's bytes on the card once the card gets there. `result` gets
+	// it, and with `expected` the record says whether it is the same.
+	void FlightCardHash(const char* what, Buffer& buffer, uint64_t vaddr, uint64_t size,
+	                    uint64_t other, FlightHash result, FlightHash expected);
+	void FlightRemember(uint64_t dst, uint64_t src, uint64_t size, FlightHash hash);
+	void FlightCopy(const char* what, uint64_t dst, uint64_t src, uint64_t size);
 	void TraceGpuBufferHash(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written);
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
 	// Uploads the CPU bytes precise accesses changed. GPU thread.
@@ -420,6 +482,9 @@ private:
 	void ReportCopies();
 	// All GPU thread only.
 	CopyList                                m_copies;
+	std::map<uint64_t, FlightTarget>        m_flight_targets; // By address.
+	std::unordered_map<uint64_t, uint32_t>  m_flight_writes;  // Card hashes taken, by address.
+	std::vector<FlightBinding>              m_flight_bindings;
 	std::unordered_map<uint64_t, Predicted> m_predicted; // By block address.
 	RangeSet                                m_hot_ranges;
 	RangeSet                                m_predict_due;
@@ -570,6 +635,8 @@ private:
 	void ReportReadOrigins();
 	// KYTY_COPY_SKIP: false, with nothing written, when the plain copy has to do it. GPU thread.
 	[[nodiscard]] bool CopyChangedParts(uint64_t dst, uint64_t src, uint64_t size);
+	// KYTY_COPY_IMAGE_GUEST: puts the bytes of a copy that went into an image in guest memory too.
+	void CopyImageBytesToGuest(uint64_t dst, uint64_t src, uint64_t size);
 	void ReportBda();
 	static bool                   DirtyOriginEnabled();
 	void                          LogDirtyOrigin(const char* reason, uint64_t vaddr);

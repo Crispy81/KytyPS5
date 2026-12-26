@@ -16,6 +16,7 @@ struct SDL_Window;
 namespace Libs::Graphics {
 
 struct GraphicContext;
+struct OverlayDrawSummary;
 
 struct SystemOverlayVisualState {
 	bool     active;
@@ -42,7 +43,9 @@ public:
 
 	[[nodiscard]] bool PrepareFrame(vk::Extent2D extent, vk::Format format, uint32_t image_count);
 	void               Record(vk::CommandBuffer command, vk::ImageView target);
-	void               ReleaseVulkan();
+	// What the prepared frame draws, valid until the next one is prepared.
+	[[nodiscard]] OverlayDrawSummary Summary() const;
+	void                             ReleaseVulkan();
 
 private:
 	struct Impl;

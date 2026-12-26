@@ -5,9 +5,11 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "graphics/host_gpu/renderer/commandStream.h"
+#include "graphics/host_gpu/renderer/tableCheck.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
+#include "graphics/host_gpu/renderer/stageMemo.h"
 #include "graphics/host_gpu/renderer/upscaler/upscaler.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
@@ -116,6 +118,10 @@ public:
 	}
 	// For the commands of draws and dispatches: queued for the recording thread when there is one.
 	[[nodiscard]] CommandStream Stream() const { return {m_buffer, m_recorder.get()}; }
+	// For uploads, fills and clears between them: queued as well with KYTY_SUBMIT_THREAD, otherwise
+	// the command buffer itself, like Handle().
+	[[nodiscard]] CommandStream
+	WorkStream(const std::source_location& where = std::source_location::current()) const;
 	[[nodiscard]] CommandRecorder* Recorder() const noexcept { return m_recorder.get(); }
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
@@ -131,8 +137,9 @@ private:
 		m_shaders     = &shaders;
 	}
 
-	void Begin();
-	void End() const;
+	// queued: by the recording thread, after everything queued before.
+	void Begin(bool queued);
+	void End(bool queued) const;
 	// Rendering begins and ends in the queue while it holds commands, else directly.
 	[[nodiscard]] CommandStream RenderingStream() const {
 		return {m_buffer,
@@ -222,6 +229,7 @@ private:
 	void                      BindImage(ImageId id, bool storage);
 	void                      BindRenderTarget(ImageId id);
 	void                      ResetBindings();
+	void                      ReportLostDraws(); // KYTY_DROP_LOG
 	[[nodiscard]] bool        TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
 	                                                     const CommandBuffer&          buffer,
 	                                                     const uint32_t* user_sgpr = nullptr);
@@ -257,9 +265,14 @@ private:
 	// The current draw's targets; PrepareDrawRenderState resolves them again for each draw.
 	DrawTargets                           m_targets;
 	PreparedBindings                     m_compute_bindings;
+	// What the shader in prepared.runtime bound last: three vertex stages, pixel, compute. Null for
+	// other bindings.
+	[[nodiscard]] StageMemo* MemoOf(const PreparedBindings& prepared);
+	std::array<std::vector<StageMemo>, 5> m_stage_memos; // Each by shader: see MemoOf.
 	std::vector<ImageId>                  m_bound_images;
 	std::vector<vk::DescriptorImageInfo>  m_descriptor_images;
 	std::vector<vk::WriteDescriptorSet>   m_descriptor_writes;
+	TableCheck                            m_table_check;
 	vk::DescriptorSetLayout               m_pssr_descriptor_layout = nullptr;
 	vk::PipelineLayout                    m_pssr_pipeline_layout   = nullptr;
 	vk::Pipeline                          m_pssr_pipeline          = nullptr;

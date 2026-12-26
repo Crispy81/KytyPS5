@@ -7,9 +7,11 @@
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "gpu_blit_shaders/gpu_imgui_hdr_spv.h"
+#include "gpu_blit_shaders/gpu_imgui_vertex_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/presentation/ddsImage.h"
 #include "graphics/presentation/cheatsOverlay.h"
+#include "graphics/presentation/overlayCheck.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/splashAnimation.h"
 #include "graphics/presentation/window/hostInput.h"
@@ -30,6 +32,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <fmt/format.h>
@@ -715,7 +718,9 @@ void ShutdownSystemOverlayInput() {
 void SetShaderProgress(uint64_t done, uint64_t total) {
 	const bool changed = g_shader_done.exchange(done) != done;
 	if (g_shader_total.exchange(total) == total && !changed && g_shader_progress) return;
-	g_shader_progress = true;
+	if (!g_shader_progress.exchange(true)) {
+		RequestOverlayCheck("shader-progress", {1000});
+	}
 	g_shader_revision++;
 }
 
@@ -1063,6 +1068,7 @@ struct SystemOverlay::Impl {
 	void FinishSplash() {
 		g_splash_active.store(false, std::memory_order_release);
 		if (splash_dds[0] || splash_dds[1]) {
+			graphics.WaitForQueuedSubmissions();
 			Common::LockGuard lock(graphics.queue_mutex);
 			RequireVulkanSuccess(graphics.queue.waitIdle(), "retire splash images");
 			splash_dds = {};
@@ -1089,6 +1095,7 @@ struct SystemOverlay::Impl {
 		const auto now = Clock::now();
 		if (splash_born == Clock::time_point {}) {
 			splash_born = now;
+			RequestOverlayCheck("startup-picture", {600, 2000, 4000});
 		}
 		const auto  hidden = g_splash_hidden_at.load(std::memory_order_acquire);
 		const float fade =
@@ -1184,8 +1191,21 @@ struct SystemOverlay::Impl {
 			info.CustomShaderFragCreateInfo.codeSize = sizeof(GPU_IMGUI_HDR_SPV);
 			info.CustomShaderFragCreateInfo.pCode    = GPU_IMGUI_HDR_SPV;
 		}
+		// KYTY_OVERLAY_POSITIONS=0 goes back to ImGui's own vertex shader. That one takes the scale
+		// and offset of every position from push constants, which arrived shifted by one value on an
+		// AMD driver, so everything was drawn off the top of the window.
+		const char* positions = std::getenv("KYTY_OVERLAY_POSITIONS");
+		own_positions         = positions == nullptr || positions[0] != '0';
+		if (own_positions) {
+			info.CustomShaderVertCreateInfo.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+			info.CustomShaderVertCreateInfo.codeSize = sizeof(GPU_IMGUI_VERTEX_SPV);
+			info.CustomShaderVertCreateInfo.pCode    = GPU_IMGUI_VERTEX_SPV;
+		}
 		EXIT_IF(!ImGui_ImplVulkan_Init(&info));
 		vulkan_initialized = true;
+		LOGF("System overlay: %s output, positions from %s\n",
+		     IsHdrSwapchainFormat(format) ? "HDR" : "SDR",
+		     own_positions ? "the emulator" : "push constants");
 	}
 
 	void DrainInput(OverlaySession session) {
@@ -1899,6 +1919,17 @@ struct SystemOverlay::Impl {
 		              IM_COL32(240, 242, 248, 255), percent.c_str());
 	}
 
+	// Draws the panels' letters into the font texture ahead of time, normally under the startup
+	// image: new letters make the backend wait for the GPU, a hitch when a panel first opens.
+	void PrepareGlyphs(vk::Extent2D frame_extent) {
+		if (glyph_extent == frame_extent) {
+			return;
+		}
+		glyph_extent = frame_extent;
+		PreparePerformanceGlyphs(frame_extent);
+		PrepareCheatsGlyphs(frame_extent);
+	}
+
 	bool PrepareFrame(vk::Extent2D frame_extent, vk::Format format, uint32_t image_count) {
 		OverlaySnapshot snapshot;
 		const bool      has_overlay = GetOverlaySnapshot(&snapshot);
@@ -1936,10 +1967,12 @@ struct SystemOverlay::Impl {
 		last_frame     = now;
 		ImGui_ImplVulkan_NewFrame();
 		ImGui::NewFrame();
+		PrepareGlyphs(frame_extent);
 		DrawSplash(frame_extent);
 		DrawShaderProgress(frame_extent);
 		const float performance_bottom = DrawPerformanceOverlay(graphics, frame_extent);
-		DrawCheatsPanel(frame_extent);
+		// The slim bar spans the window's top; the detailed panel only takes the right side.
+		DrawCheatsPanel(frame_extent, PerformanceOverlayDetailed() ? 0.0f : performance_bottom);
 		GetOverlaySnapshot(&snapshot);
 		if (has_overlay && snapshot.session == prepared_session) {
 			if (snapshot.session.kind == OverlayKind::Dialog) {
@@ -1951,8 +1984,69 @@ struct SystemOverlay::Impl {
 		DrawTrophyNotification(frame_extent, now, performance_bottom);
 		DrawTouchPadCursor(GetHostInputTouchPadVisualState());
 		ImGui::Render();
+		if (own_positions) {
+			ToClipSpace(*ImGui::GetDrawData());
+		}
 		extent = frame_extent;
 		return true;
+	}
+
+	// Once per rendered frame: ImGui builds the vertices anew for each. Clip rectangles stay in
+	// pixels, the backend turns them into scissors.
+	static void ToClipSpace(ImDrawData& data) {
+		const float scale_x = 2.0f / data.DisplaySize.x;
+		const float scale_y = 2.0f / data.DisplaySize.y;
+		for (ImDrawList* list: data.CmdLists) {
+			for (ImDrawVert& vertex: list->VtxBuffer) {
+				vertex.pos.x = (vertex.pos.x - data.DisplayPos.x) * scale_x - 1.0f;
+				vertex.pos.y = (vertex.pos.y - data.DisplayPos.y) * scale_y - 1.0f;
+			}
+		}
+	}
+
+	[[nodiscard]] OverlayDrawSummary Summary() const {
+		OverlayDrawSummary summary;
+		summary.own_positions = own_positions;
+		const auto* data      = ImGui::GetDrawData();
+		if (data == nullptr) {
+			return summary;
+		}
+		const float width  = data->DisplaySize.x;
+		const float height = data->DisplaySize.y;
+		ImVec2      low {width, height};
+		ImVec2      high {0.0f, 0.0f};
+		summary.lists    = static_cast<uint32_t>(data->CmdLists.Size);
+		summary.vertices = static_cast<uint32_t>(data->TotalVtxCount);
+		for (const ImDrawList* list: data->CmdLists) {
+			for (const ImDrawCmd& cmd: list->CmdBuffer) {
+				if (cmd.UserCallback != nullptr) {
+					continue;
+				}
+				summary.commands++;
+				for (unsigned int i = 0; i < cmd.ElemCount; i++) {
+					const auto  index  = list->IdxBuffer[static_cast<int>(cmd.IdxOffset + i)];
+					const auto& vertex = list->VtxBuffer[static_cast<int>(cmd.VtxOffset + index)];
+					if ((vertex.col >> IM_COL32_A_SHIFT) == 0) {
+						continue;
+					}
+					ImVec2 pos = vertex.pos;
+					if (own_positions) {
+						pos = {(pos.x + 1.0f) * 0.5f * width, (pos.y + 1.0f) * 0.5f * height};
+					}
+					pos.x  = std::clamp(pos.x, cmd.ClipRect.x, std::max(cmd.ClipRect.x, cmd.ClipRect.z));
+					pos.y  = std::clamp(pos.y, cmd.ClipRect.y, std::max(cmd.ClipRect.y, cmd.ClipRect.w));
+					low.x  = std::min(low.x, pos.x);
+					low.y  = std::min(low.y, pos.y);
+					high.x = std::max(high.x, pos.x);
+					high.y = std::max(high.y, pos.y);
+				}
+			}
+		}
+		summary.left   = std::max(0.0f, low.x);
+		summary.top    = std::max(0.0f, low.y);
+		summary.right  = std::min(width, high.x);
+		summary.bottom = std::min(height, high.y);
+		return summary;
 	}
 
 	void Record(vk::CommandBuffer command, vk::ImageView target) {
@@ -1975,6 +2069,7 @@ struct SystemOverlay::Impl {
 		rendering.pColorAttachments    = &color;
 		command.beginRendering(rendering);
 		{
+			graphics.WaitForQueuedSubmissions();
 			Common::LockGuard queue_lock(graphics.queue_mutex);
 			ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(),
 			                                static_cast<VkCommandBuffer>(command));
@@ -1995,6 +2090,7 @@ struct SystemOverlay::Impl {
 	GraphicContext&                       graphics;
 	ImGuiContext*                         imgui_context      = nullptr;
 	bool                                  vulkan_initialized = false;
+	bool                                  own_positions      = false;
 	bool                                  shift              = false;
 	bool                                  symbol_mode        = false;
 	bool                                  focus_pending      = true;
@@ -2028,6 +2124,7 @@ struct SystemOverlay::Impl {
 	bool                                        trophy_sound_attempted   = false;
 	bool                                        trophy_sound_initialized = false;
 	vk::Extent2D                                extent {};
+	vk::Extent2D                                glyph_extent {};
 	std::chrono::steady_clock::time_point       last_frame;
 };
 
@@ -2041,6 +2138,10 @@ bool SystemOverlay::PrepareFrame(vk::Extent2D extent, vk::Format format, uint32_
 
 void SystemOverlay::Record(vk::CommandBuffer command, vk::ImageView target) {
 	m_impl->Record(command, target);
+}
+
+OverlayDrawSummary SystemOverlay::Summary() const {
+	return m_impl->Summary();
 }
 
 void SystemOverlay::ReleaseVulkan() {

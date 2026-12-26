@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 
+#include "common/hostProfile.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/logging/log.h"
@@ -314,6 +315,7 @@ void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepth
 		DepthFatal("unsupported depth-to-color copy state");
 	}
 	if (!m_context.GetResolveCache().FindDepth(z, r.desc, r.image_id)) {
+		KYTY_HOST_SCOPE("targets.depth-miss");
 		r.desc     = MakeDepthTargetDesc(buffer, z);
 		r.image_id = m_context.GetTextureCache().FindImage(r.desc);
 		m_context.GetResolveCache().SetDepth(z, r.desc, r.image_id);

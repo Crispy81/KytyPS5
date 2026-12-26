@@ -106,6 +106,46 @@ jobs:
           glslangValidator --version
           echo Qt6_DIR=%Qt6_DIR%
 
+      # tools/pgo/mode holds off, generate or use (KYTY_PGO in CMakeLists.txt).
+      - name: Read profile mode
+        id: pgo
+        shell: pwsh
+        run: |
+          $mode = (Get-Content tools/pgo/mode -Raw).Trim()
+          "mode=$mode" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          $bin = Split-Path (Get-Command clang-cl).Source
+          Write-Host "Profile mode: $mode; compiler: $bin"
+          Get-ChildItem $bin -Filter "llvm-prof*" | ForEach-Object { Write-Host "Found $($_.FullName)" }
+          Get-Command llvm-profdata -All -ErrorAction SilentlyContinue |
+            ForEach-Object { Write-Host "On the path: $($_.Source)"; & $_.Source --version }
+          if ($mode -eq "use") {
+            # The compiler's own llvm-profdata reads the recordings made with this compiler.
+            $tool = Join-Path $bin "llvm-profdata.exe"
+            if (-not (Test-Path $tool)) { $tool = (Get-Command llvm-profdata -ErrorAction Stop).Source }
+            New-Item -ItemType Directory -Force _Build/pgo | Out-Null
+            $raw = @()
+            foreach ($file in Get-ChildItem tools/pgo -Filter "*.profraw.gz") {
+              $out = Join-Path (Resolve-Path _Build/pgo) $file.BaseName
+              $source = [IO.Compression.GZipStream]::new([IO.File]::OpenRead($file.FullName), [IO.Compression.CompressionMode]::Decompress)
+              $target = [IO.File]::Create($out)
+              $source.CopyTo($target)
+              $target.Dispose()
+              $source.Dispose()
+              $raw += $out
+            }
+            if ($raw.Count -eq 0) { Write-Host "No recordings in tools/pgo"; exit 1 }
+            & $tool merge -o _Build/pgo/merged.profdata @raw
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            & $tool show --topn=20 _Build/pgo/merged.profdata
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            # Named after its contents, so that sccache never reuses objects made with another one.
+            $hash = (Get-FileHash _Build/pgo/merged.profdata -Algorithm SHA256).Hash.Substring(0, 16).ToLowerInvariant()
+            Rename-Item _Build/pgo/merged.profdata "kyty_$hash.profdata"
+            $profile_path = (Resolve-Path "_Build/pgo/kyty_$hash.profdata").Path.Replace("\", "/")
+            "profile=$profile_path" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          }
+          exit 0
+
       - name: Configure
         shell: cmd
         run: |
@@ -113,6 +153,8 @@ jobs:
             -G Ninja ^
             -DCMAKE_BUILD_TYPE=Release ^
             -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON ^
+            -DKYTY_PGO=${{ steps.pgo.outputs.mode }} ^
+            "-DKYTY_PGO_PROFILE=${{ steps.pgo.outputs.profile }}" ^
             -DKYTY_BUILD_ORIGIN=%KYTY_BUILD_ORIGIN% ^
             -DKYTY_BUILD_REPOSITORY=%KYTY_BUILD_REPOSITORY% ^
             -DKYTY_RELEASE_TAG=${{ needs.metadata.outputs.release_tag }} ^
@@ -139,6 +181,29 @@ jobs:
         run: |
           ctest --test-dir _Build/windows --output-on-failure -R "^(audio_out2_port|ngs2_sampler|pad_haptics|controller_settings|host_input|ime_dialog|lru_cache|resource_tracking|scalar_provenance|resource_materialization|shader_vertex_metadata|archive_file|avplayer_file|virtual_memory_allocation|memory_tracker|page_manager|image_page_table|bit_array|build_flags|event_queue_lifetime|sync_on_address|save_data_memory|trophy_system|audio_out_timing|ajm_resample|png_enc|jpeg_dec|jpeg_enc|occlusion_queries|command_recorder|ces|save_data_dialog|psml|pkg_archive|shader_files)$"
 
+      # Without a game the emulator prints its usage and exits, which is enough to show that it
+      # writes a profile and which llvm-profdata reads it.
+      - name: Check the recording
+        if: steps.pgo.outputs.mode == 'generate'
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path _Build/windows/kyty_emulator.exe
+          New-Item -ItemType Directory -Force _Build/pgo_check | Out-Null
+          Push-Location _Build/pgo_check
+          $run = Start-Process $exe -NoNewWindow -PassThru
+          if (-not $run.WaitForExit(60000)) { $run.Kill(); Write-Host "Still running after a minute" }
+          Get-ChildItem | ForEach-Object { Write-Host "$($_.Name) $($_.Length) bytes" }
+          $raw = Get-ChildItem -Filter "*.profraw" | Select-Object -First 1
+          $tools = @(Get-Command llvm-profdata -All -ErrorAction SilentlyContinue | ForEach-Object Source)
+          foreach ($tool in $tools) {
+            Write-Host "--- $tool"
+            if ($raw) { & $tool show $raw.FullName }
+          }
+          Pop-Location
+          exit 0
+
       - name: Install
         shell: cmd
         run: |
@@ -150,6 +215,23 @@ jobs:
           name: KytyPS5-Windows-x64
           path: _Build/windows/install/**
           if-no-files-found: error
+
+      # Any later compiler reads the merged form, unlike the raw recordings.
+      - name: Upload merged profile
+        if: steps.pgo.outputs.mode == 'use'
+        uses: actions/upload-artifact@v4
+        with:
+          name: KytyPS5-Profile
+          path: _Build/pgo/*.profdata
+          if-no-files-found: warn
+
+      # The linker map turns sampled addresses into function names.
+      - name: Upload linker map
+        uses: actions/upload-artifact@v4
+        with:
+          name: KytyPS5-Linker-Map
+          path: _Build/windows/**/kyty_emulator_*.map
+          if-no-files-found: warn
 
       - name: Publish test build
         if: github.repository == 'Crispy81/KytyPS5' && github.head_ref == 'fix/requiem-tiles'

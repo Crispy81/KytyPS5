@@ -1,6 +1,7 @@
 #include "graphics/presentation/cheatsOverlay.h"
 
 #include "common/logging/log.h"
+#include "graphics/presentation/overlayCheck.h"
 
 #include "imgui.h"
 #include "loader/gamePatch.h"
@@ -62,6 +63,11 @@ void SetVisible(bool visible, const char* source) {
 	g_visible.store(visible, std::memory_order_release);
 	g_last_draw_ms = 0;
 	Touch();
+	if (visible) {
+		RequestOverlayCheck("F3", {150, 1500});
+	} else {
+		RequestOverlayCheck("F3", {});
+	}
 	LOGF("Cheats panel: %s (%s), %zu cheats loaded\n", visible ? "shown" : "hidden", source,
 	     Loader::GamePatch::ListCheats().size());
 }
@@ -118,36 +124,40 @@ std::string GameLine() {
 	return line;
 }
 
-// A pill switch whose knob sits at `knob` (0 off, 1 on).
-void DrawSwitch(ImDrawList* draw, ImVec2 pos, float height, float knob, bool usable) {
-	const float width  = height * 1.9f;
-	const float radius = height * 0.5f;
-	ImU32       bg     = Rgba(92, 52, 58);
-	if (usable) {
-		const auto mix = [&](int a, int b) { return static_cast<int>(static_cast<float>(a) + static_cast<float>(b - a) * knob); };
-		bg = Rgba(mix(70, 46), mix(74, 204), mix(88, 113));
-	}
-	draw->AddRectFilled(pos, {pos.x + width, pos.y + height}, bg, radius);
-	const float cx = pos.x + radius + (width - height) * knob;
-	const float cy = pos.y + radius;
-	draw->AddCircleFilled({cx + 1.0f, cy + 1.5f}, radius - 3.0f, Rgba(0, 0, 0, 70));
-	draw->AddCircleFilled({cx, cy}, radius - 3.0f,
-	                      usable ? Rgba(250, 250, 252) : Rgba(160, 120, 125));
+// Colors and text sizes of the card, a console's quick menu.
+constexpr ImU32 CARD      = IM_COL32(26, 29, 38, 242);
+constexpr ImU32 TEXT_MAIN = IM_COL32(236, 239, 247, 255);
+constexpr ImU32 TEXT_DIM  = IM_COL32(150, 157, 178, 255);
+constexpr ImU32 ACCENT    = IM_COL32(110, 172, 255, 255);
+
+constexpr float TITLE_SIZE = 26.0f;
+constexpr float TEXT_SIZE  = 19.0f;
+constexpr float SMALL_SIZE = 15.0f;
+
+float CardScale(vk::Extent2D extent) {
+	return std::clamp(static_cast<float>(extent.height) / 1080.0f, 0.75f, 1.6f);
 }
 
-// A rounded key badge followed by its label; returns the x after it.
-float DrawHint(ImDrawList* draw, ImFont* font, float size, float x, float y, const char* key,
-               const char* label, ImU32 key_bg) {
-	const float  text     = size * 0.8f;
-	const ImVec2 key_size = font->CalcTextSizeA(text, FLT_MAX, 0.0f, key);
-	const float  pad      = size * 0.35f;
-	draw->AddRectFilled({x, y}, {x + key_size.x + pad * 2.0f, y + size * 1.2f}, key_bg, size * 0.3f);
-	draw->AddText(font, text, {x + pad, y + (size * 1.2f - key_size.y) * 0.5f}, Rgba(255, 255, 255),
-	              key);
-	x += key_size.x + pad * 2.0f + size * 0.3f;
-	draw->AddText(font, text, {x, y + (size * 1.2f - key_size.y) * 0.5f}, Rgba(170, 176, 196),
-	              label);
-	return x + font->CalcTextSizeA(text, FLT_MAX, 0.0f, label).x + size * 0.8f;
+// A pill switch whose knob sits at `knob` (0 off, 1 on).
+void DrawSwitch(ImDrawList* draw, ImVec2 pos, float height, float knob) {
+	const float width  = height * 1.8f;
+	const float radius = height * 0.5f;
+	const auto  mix    = [knob](int off, int on) {
+		return static_cast<int>(static_cast<float>(off) + static_cast<float>(on - off) * knob);
+	};
+	draw->AddRectFilled(pos, {pos.x + width, pos.y + height},
+	                    Rgba(mix(72, 64), mix(77, 146), mix(94, 255)), radius);
+	draw->AddCircleFilled({pos.x + radius + (width - height) * knob, pos.y + radius},
+	                      radius * 0.76f, Rgba(250, 250, 252));
+}
+
+// A key and what it does; returns the x after them.
+float DrawHint(ImDrawList* draw, ImFont* bold, ImFont* body, float size, float x, float y,
+               const char* key, const char* label) {
+	draw->AddText(bold, size, {x, y}, Rgba(205, 210, 226), key);
+	x += bold->CalcTextSizeA(size, FLT_MAX, 0.0f, key).x + size * 0.4f;
+	draw->AddText(body, size, {x, y}, TEXT_DIM, label);
+	return x + body->CalcTextSizeA(size, FLT_MAX, 0.0f, label).x + size * 1.3f;
 }
 
 } // namespace
@@ -174,6 +184,30 @@ void LoadCheatsPanelFonts(ImGuiIO& io) {
 	                       "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"});
 	if (g_font_bold == nullptr) {
 		g_font_bold = g_font_regular;
+	}
+}
+
+ImFont* OverlayFont(bool bold) {
+	ImFont* font = bold ? g_font_bold : g_font_regular;
+	return font != nullptr ? font : ImGui::GetFont();
+}
+
+void PrepareGlyphs(ImFont* font, float size) {
+	auto* baked = font->GetFontBaked(size);
+	if (baked == nullptr) {
+		return;
+	}
+	for (ImWchar letter = ' '; letter <= '~'; letter++) {
+		(void)baked->FindGlyph(letter);
+	}
+}
+
+void PrepareCheatsGlyphs(vk::Extent2D extent) {
+	const float scale = CardScale(extent);
+	PrepareGlyphs(OverlayFont(true), TITLE_SIZE * scale);
+	for (const bool bold: {false, true}) {
+		PrepareGlyphs(OverlayFont(bold), TEXT_SIZE * scale);
+		PrepareGlyphs(OverlayFont(bold), SMALL_SIZE * scale);
 	}
 }
 
@@ -274,7 +308,7 @@ uint64_t CheatsPanelRevision() noexcept {
 	return g_revision.load(std::memory_order_acquire) + Loader::GamePatch::CheatsRevision();
 }
 
-void DrawCheatsPanel(vk::Extent2D extent) {
+void DrawCheatsPanel(vk::Extent2D extent, float min_top) {
 	if (!CheatsPanelVisible()) {
 		return;
 	}
@@ -291,18 +325,21 @@ void DrawCheatsPanel(vk::Extent2D extent) {
 	const size_t enabled  = static_cast<size_t>(
         std::count_if(list.begin(), list.end(), [](const auto& cheat) { return cheat.enabled; }));
 
-	const float  scale    = std::clamp(static_cast<float>(extent.height) / 1080.0f, 0.75f, 1.6f);
-	ImFont*      body     = g_font_regular != nullptr ? g_font_regular : ImGui::GetFont();
-	ImFont*      bold     = g_font_bold != nullptr ? g_font_bold : body;
-	const float  text     = 19.0f * scale;
-	const float  title    = 26.0f * scale;
-	const float  pad      = 16.0f * scale;
-	const float  row_h    = 38.0f * scale;
-	const float  width    = 540.0f * scale;
+	const float  scale    = CardScale(extent);
+	ImFont*      body     = OverlayFont(false);
+	ImFont*      bold     = OverlayFont(true);
+	const float  title    = TITLE_SIZE * scale;
+	const float  text     = TEXT_SIZE * scale;
+	const float  small_text = SMALL_SIZE * scale;
+	const float  pad      = 20.0f * scale;
+	const float  margin   = 24.0f * scale;
+	const float  row_h    = 44.0f * scale;
+	const float  width    = std::min(500.0f * scale, static_cast<float>(extent.width) - margin * 2.0f);
 	const size_t rows     = count == 0 ? 2 : std::min(PageSize, count - page * PageSize);
-	const float  header_h = title + text + pad * 1.6f;
-	const float  footer_h = text * 1.2f * 2.0f + pad * 1.6f;
-	const float  height   = header_h + static_cast<float>(rows) * row_h + pad + footer_h;
+	const float  header_h = pad + title + small_text * 1.6f + pad * 0.6f;
+	const float  footer_h = pad * 1.4f + small_text * 2.6f;
+	const float  height   = header_h + static_cast<float>(rows) * row_h + footer_h;
+	const float  top      = min_top + margin;
 
 	// Ease switch knobs toward their cheat's state; keep repainting while they move.
 	const uint64_t now  = SDL_GetTicks();
@@ -321,7 +358,7 @@ void DrawCheatsPanel(vk::Extent2D extent) {
 		Touch();
 	}
 
-	ImGui::SetNextWindowPos({pad, pad}, ImGuiCond_Always);
+	ImGui::SetNextWindowPos({margin, top}, ImGuiCond_Always);
 	ImGui::SetNextWindowSize({width + 8.0f, height + 8.0f}, ImGuiCond_Always);
 	constexpr ImGuiWindowFlags FLAGS =
 	    ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
@@ -333,108 +370,87 @@ void DrawCheatsPanel(vk::Extent2D extent) {
 		auto*        draw   = ImGui::GetWindowDrawList();
 		const ImVec2 origin = ImGui::GetWindowPos();
 		const ImVec2 end    = {origin.x + width, origin.y + height};
-		const float  radius = 14.0f * scale;
+		const float  left   = origin.x + pad;
+		const float  right  = end.x - pad;
+		const auto   center = [](ImFont* font, float size, float height_in) {
+			return (height_in - font->CalcTextSizeA(size, FLT_MAX, 0.0f, "Ag").y) * 0.5f;
+		};
+		draw->AddRectFilled({origin.x + 3.0f, origin.y + 5.0f}, {end.x + 3.0f, end.y + 5.0f},
+		                    Rgba(0, 0, 0, 80), 18.0f * scale);
+		draw->AddRectFilled(origin, end, CARD, 18.0f * scale);
 
-		// Card: shadow, body, violet header with a blue accent line, border.
-		draw->AddRectFilled({origin.x + 4.0f, origin.y + 6.0f}, {end.x + 4.0f, end.y + 6.0f},
-		                    Rgba(0, 0, 0, 90), radius);
-		draw->AddRectFilled(origin, end, Rgba(18, 20, 30, 238), radius);
-		draw->AddRectFilled(origin, {end.x, origin.y + header_h}, Rgba(88, 56, 200, 245), radius,
-		                    ImDrawFlags_RoundCornersTop);
-		draw->AddRectFilledMultiColor({origin.x, origin.y + header_h - 3.0f * scale},
-		                              {end.x, origin.y + header_h}, Rgba(160, 90, 255),
-		                              Rgba(40, 160, 255), Rgba(40, 160, 255), Rgba(160, 90, 255));
-		draw->AddRect(origin, end, Rgba(130, 110, 255, 170), radius, 0, 1.5f * scale);
-
-		draw->AddText(bold, title, {origin.x + pad, origin.y + pad * 0.6f}, Rgba(255, 255, 255),
-		              "CHEATS");
+		// Title with the count beside it, the game under it.
+		draw->AddText(bold, title, {left, origin.y + pad}, TEXT_MAIN, "Cheats");
+		char counter[48];
+		std::snprintf(counter, sizeof(counter), "%zu of %zu on", enabled, count);
+		const ImVec2 counter_size = bold->CalcTextSizeA(text, FLT_MAX, 0.0f, counter);
+		draw->AddText(bold, text,
+		              {right - counter_size.x, origin.y + pad + (title - counter_size.y) * 0.5f},
+		              enabled != 0 ? ACCENT : TEXT_DIM, counter);
 		const auto game = GameLine();
-		draw->AddText(body, text * 0.85f, {origin.x + pad, origin.y + pad * 0.6f + title * 1.1f},
-		              Rgba(225, 228, 255, 235), game.c_str());
-		// Counter pill.
-		char counter[32];
-		std::snprintf(counter, sizeof(counter), "%zu / %zu ON", enabled, count);
-		const ImVec2 counter_size = bold->CalcTextSizeA(text * 0.85f, FLT_MAX, 0.0f, counter);
-		const ImVec2 pill_min = {end.x - pad * 2.0f - counter_size.x, origin.y + pad * 0.7f};
-		const ImVec2 pill_max = {end.x - pad, pill_min.y + counter_size.y + pad * 0.5f};
-		draw->AddRectFilled(pill_min, pill_max,
-		                    enabled != 0 ? Rgba(46, 204, 113, 235) : Rgba(0, 0, 0, 90), 99.0f);
-		draw->AddText(bold, text * 0.85f, {pill_min.x + pad * 0.5f, pill_min.y + pad * 0.25f},
-		              Rgba(255, 255, 255), counter);
+		draw->PushClipRect({left, origin.y}, {right, end.y}, true);
+		draw->AddText(body, small_text, {left, origin.y + pad + title + small_text * 0.3f}, TEXT_DIM,
+		              game.c_str());
+		draw->PopClipRect();
 
-		float y = origin.y + header_h + pad * 0.5f;
+		float y = origin.y + header_h;
 		if (count == 0) {
-			draw->AddText(bold, text, {origin.x + pad, y + pad * 0.3f}, Rgba(255, 196, 87),
-			              "No cheats loaded for this game.");
-			draw->AddText(body, text * 0.9f, {origin.x + pad, y + row_h}, Rgba(170, 176, 196),
-			              "Add them in the launcher's Cheats and patches dialog.");
+			draw->AddText(bold, text, {left, y + center(bold, text, row_h)}, TEXT_MAIN,
+			              "No cheats loaded for this game");
+			draw->AddText(body, small_text, {left, y + row_h + center(body, small_text, row_h * 0.6f)},
+			              TEXT_DIM, "Add them in the launcher's Cheats and patches dialog.");
 		}
 		for (size_t slot = 0; slot < rows && count != 0; slot++) {
-			const auto   index   = page * PageSize + slot;
-			const auto&  cheat   = list[index];
-			const float  inner_h = row_h - 4.0f * scale;
-			const ImVec2 row_min = {origin.x + pad * 0.5f, y};
-			const ImVec2 row_max = {end.x - pad * 0.5f, y + inner_h};
+			const auto  index = page * PageSize + slot;
+			const auto& cheat = list[index];
 			if (index == selected) {
-				draw->AddRectFilled(row_min, row_max, Rgba(80, 90, 255, 60), 8.0f * scale);
-				draw->AddRect(row_min, row_max, Rgba(130, 140, 255, 210), 8.0f * scale, 0, 1.5f * scale);
-			} else if (slot % 2 == 1) {
-				draw->AddRectFilled(row_min, row_max, Rgba(255, 255, 255, 10), 8.0f * scale);
+				draw->AddRectFilled({origin.x + pad * 0.4f, y + 2.0f * scale},
+				                    {end.x - pad * 0.4f, y + row_h - 2.0f * scale},
+				                    Rgba(255, 255, 255, 28), 10.0f * scale);
 			}
-			// Number key badge.
-			const char   key_text[2] = {slot == 9 ? '0' : static_cast<char>('1' + slot), 0};
-			const float  badge       = inner_h * 0.68f;
-			const ImVec2 badge_min   = {row_min.x + pad * 0.5f, y + (inner_h - badge) * 0.5f};
-			draw->AddRectFilled(badge_min, {badge_min.x + badge, badge_min.y + badge},
-			                    index == selected ? Rgba(110, 120, 255, 200) : Rgba(255, 255, 255, 26),
-			                    6.0f * scale);
-			const ImVec2 key_size = bold->CalcTextSizeA(text * 0.8f, FLT_MAX, 0.0f, key_text);
-			draw->AddText(bold, text * 0.8f,
-			              {badge_min.x + (badge - key_size.x) * 0.5f, badge_min.y + (badge - key_size.y) * 0.5f},
-			              Rgba(230, 232, 245), key_text);
-			// Name, clipped before the state label.
-			const ImU32 name_color = !cheat.usable  ? Rgba(140, 140, 150)
-			                         : cheat.enabled ? Rgba(255, 255, 255)
-			                                         : Rgba(205, 210, 226);
-			const float  switch_h   = inner_h * 0.62f;
-			const float  switch_w   = switch_h * 1.9f;
-			const float  switch_x   = end.x - pad - switch_w;
-			const char*  state      = !cheat.usable ? "N/A" : cheat.enabled ? "ON" : "OFF";
-			const ImVec2 state_size = bold->CalcTextSizeA(text * 0.8f, FLT_MAX, 0.0f, "OFF");
-			const float  state_x    = switch_x - pad * 0.5f - state_size.x;
-			const float  name_x     = badge_min.x + badge + pad * 0.6f;
-			ImFont*      name_font  = cheat.enabled ? bold : body;
-			const float  name_y     = y + (inner_h - name_font->CalcTextSizeA(text, FLT_MAX, 0.0f, "Ag").y) * 0.5f;
-			draw->PushClipRect({name_x, y}, {state_x - pad * 0.4f, y + inner_h}, true);
-			draw->AddText(name_font, text, {name_x, name_y}, name_color, cheat.name.c_str());
+			// The number key that switches it.
+			const char key_text[2] = {slot == 9 ? '0' : static_cast<char>('1' + slot), 0};
+			draw->AddText(body, small_text, {left, y + center(body, small_text, row_h)}, TEXT_DIM, key_text);
+
+			float name_right = right;
+			if (cheat.usable) {
+				const float switch_h = 22.0f * scale;
+				const float knob =
+				    index < g_knob.size() ? g_knob[index] : (cheat.enabled ? 1.0f : 0.0f);
+				name_right = right - switch_h * 1.8f;
+				DrawSwitch(draw, {name_right, y + (row_h - switch_h) * 0.5f}, switch_h, knob);
+			} else {
+				const char* note = "Not available";
+				name_right       = right - body->CalcTextSizeA(small_text, FLT_MAX, 0.0f, note).x;
+				draw->AddText(body, small_text, {name_right, y + center(body, small_text, row_h)}, TEXT_DIM,
+				              note);
+			}
+			const float name_x = left + small_text * 1.6f;
+			draw->PushClipRect({name_x, y}, {name_right - pad * 0.5f, y + row_h}, true);
+			draw->AddText(index == selected ? bold : body, text,
+			              {name_x, y + center(body, text, row_h)}, cheat.usable ? TEXT_MAIN : TEXT_DIM,
+			              cheat.name.c_str());
 			draw->PopClipRect();
-			const ImU32 state_color = !cheat.usable  ? Rgba(255, 107, 107)
-			                          : cheat.enabled ? Rgba(46, 204, 113)
-			                                          : Rgba(140, 146, 166);
-			draw->AddText(bold, text * 0.8f, {state_x, y + (inner_h - state_size.y) * 0.5f},
-			              state_color, state);
-			const float knob = index < g_knob.size() ? g_knob[index] : (cheat.enabled ? 1.0f : 0.0f);
-			DrawSwitch(draw, {switch_x, y + (inner_h - switch_h) * 0.5f}, switch_h, knob, cheat.usable);
 			y += row_h;
 		}
 
-		// Footer: key hints for keyboard and controller.
-		y = end.y - footer_h + pad * 0.5f;
-		draw->AddLine({origin.x + pad, y - pad * 0.3f}, {end.x - pad, y - pad * 0.3f},
-		              Rgba(255, 255, 255, 30), 1.0f);
-		float x = origin.x + pad;
-		x = DrawHint(draw, body, text, x, y, "Up/Down", "select", Rgba(80, 90, 255, 210));
-		x = DrawHint(draw, body, text, x, y, "Enter", "toggle", Rgba(40, 150, 95, 230));
+		// Keys for keyboard and controller.
+		y = end.y - footer_h + pad * 0.4f;
+		draw->AddLine({left, y}, {right, y}, Rgba(255, 255, 255, 28), 1.0f);
+		y += pad * 0.4f;
+		float x = left;
+		x = DrawHint(draw, bold, body, small_text, x, y, "Up/Down", "select");
+		x = DrawHint(draw, bold, body, small_text, x, y, "Enter", "switch");
 		if (pages > 1) {
-			char page_text[32];
-			std::snprintf(page_text, sizeof(page_text), "page %zu/%zu", page + 1, pages);
-			(void)DrawHint(draw, body, text, x, y, "PgUp/PgDn", page_text, Rgba(180, 110, 40, 230));
+			char page_text[48];
+			std::snprintf(page_text, sizeof(page_text), "page %zu of %zu", page + 1, pages);
+			(void)DrawHint(draw, bold, body, small_text, x, y, "PgUp/PgDn", page_text);
 		}
-		y += text * 1.2f + pad * 0.4f;
-		x = origin.x + pad;
-		x = DrawHint(draw, body, text, x, y, "D-pad", "select", Rgba(80, 90, 255, 210));
-		x = DrawHint(draw, body, text, x, y, "Cross", "toggle", Rgba(40, 150, 95, 230));
-		(void)DrawHint(draw, body, text, x, y, "F3 / hold L3+R3", "close", Rgba(200, 70, 90, 230));
+		y += small_text * 1.4f;
+		x = left;
+		x = DrawHint(draw, bold, body, small_text, x, y, "D-pad", "select");
+		x = DrawHint(draw, bold, body, small_text, x, y, "Cross", "switch");
+		(void)DrawHint(draw, bold, body, small_text, x, y, "F3 or hold L3+R3", "close");
 	}
 	ImGui::End();
 	ImGui::PopStyleVar(2);

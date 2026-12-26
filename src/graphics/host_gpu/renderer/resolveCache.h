@@ -54,6 +54,17 @@ public:
 	                             ImageId& id);
 	void SetDepth(const HW::DepthRenderTarget& z, const TextureCache::ImageDesc& desc, ImageId id);
 
+	// Color target lookups since the last report.
+	struct ColorStats {
+		uint64_t last    = 0; // The slot's last target again.
+		uint64_t earlier = 0; // KYTY_TARGET_MEMO: one used before it.
+		uint64_t clears  = 0; // The same image, only its color metadata was looked at again.
+		uint64_t fresh   = 0; // In full: not remembered.
+		uint64_t window  = 0; // In full: remembered, but its metadata may have been rewritten.
+		uint64_t range   = 0; // In full: an image was made or removed there.
+	};
+	ColorStats color_stats;
+
 private:
 	struct Color {
 		HW::RenderTarget registers {};
@@ -72,10 +83,23 @@ private:
 
 	static constexpr size_t RangeSlots = 4096;
 
+	// KYTY_TARGET_MEMO=1: a slot's last targets; without it only the first is used.
+	static constexpr uint32_t TargetsPerSlot = 8;
+	struct Slot {
+		std::array<Color, TargetsPerSlot> targets;
+		uint32_t                          last = 0;
+		uint32_t                          next = 0;
+	};
+
+	[[nodiscard]] bool RangeUnchanged(const ResolveStamp& stamp) const noexcept {
+		return stamp.epoch == m_epoch &&
+		       RangeGen(stamp.range_address, stamp.range_size) == stamp.range_gen;
+	}
+
 	RenderContext&                                  m_context;
 	uint64_t                                        m_epoch = 1;
 	std::array<uint32_t, RangeSlots>                m_range_gens {};
-	std::array<Color, RENDER_COLOR_ATTACHMENTS_MAX> m_colors;
+	std::array<Slot, RENDER_COLOR_ATTACHMENTS_MAX>  m_colors;
 	Depth                                           m_depth;
 };
 

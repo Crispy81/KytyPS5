@@ -4,6 +4,8 @@
 #include "common/emulatorConfig.h"
 #include "common/hostStats.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/presentation/cheatsOverlay.h"
+#include "graphics/presentation/overlayCheck.h"
 #include "imgui.h"
 #include "kernel/memory.h"
 
@@ -11,6 +13,7 @@
 #include <cstdlib>
 #include <array>
 #include <atomic>
+#include <cfloat>
 #include <chrono>
 #include <condition_variable>
 #include <cstdarg>
@@ -167,6 +170,15 @@ void SetOverlayEnabled(bool enabled) {
 		Common::DebugCounters::SetEnabled(enabled);
 	}
 	g_sampler_wait.notify_all();
+}
+
+// Once with the bar's first frame and once with its numbers filled in.
+void RequestCheck() {
+	if (Common::DebugCounters::OverlayEnabled()) {
+		RequestOverlayCheck("F2", {150, 1500});
+	} else {
+		RequestOverlayCheck("F2", {});
+	}
 }
 
 bool GuestStalled(Clock::time_point now) {
@@ -505,33 +517,81 @@ void Refresh(Snapshot& shown, const GraphicContext& graphics, Clock::time_point 
 	}
 }
 
-void DrawCompact(const Snapshot& shown) {
-	if (!ImGui::BeginTable("##performance", 2, TABLE_FLAGS)) {
-		return;
+float PanelScale(vk::Extent2D extent) {
+	return std::clamp(std::min(static_cast<float>(extent.width) / 1920.0f,
+	                           static_cast<float>(extent.height) / 1080.0f),
+	                  0.75f, 1.5f);
+}
+
+constexpr float BAR_TEXT    = 16.0f;
+constexpr float DETAIL_TEXT = 14.0f;
+constexpr ImU32 PANEL       = IM_COL32(26, 29, 38, 232);
+constexpr ImU32 LABEL       = IM_COL32(150, 157, 178, 255);
+constexpr ImU32 VALUE       = IM_COL32(236, 239, 247, 255);
+
+// One line along the top of the window; returns its bottom edge.
+float DrawBar(const Snapshot& shown, vk::Extent2D extent, float scale) {
+	const float width  = static_cast<float>(extent.width);
+	const float height = 30.0f * scale;
+	ImGui::SetNextWindowPos({0.0f, 0.0f}, ImGuiCond_Always);
+	ImGui::SetNextWindowSize({width, std::max(height, 32.0f)}, ImGuiCond_Always);
+	constexpr ImGuiWindowFlags FLAGS =
+	    ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+	    ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+	    ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus |
+	    ImGuiWindowFlags_NoBackground;
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+	if (ImGui::Begin("##kyty_performance_bar", nullptr, FLAGS)) {
+		auto*       draw = ImGui::GetWindowDrawList();
+		ImFont*     body = OverlayFont(false);
+		ImFont*     bold = OverlayFont(true);
+		const float text = BAR_TEXT * scale;
+		const float y    = (height - text) * 0.5f;
+		const float gap  = 14.0f * scale;
+		float       x    = gap;
+		draw->AddRectFilled({0.0f, 0.0f}, {width, height}, PANEL);
+
+		const auto measure = [text](ImFont* font, const char* value) {
+			return font->CalcTextSizeA(text, FLT_MAX, 0.0f, value).x;
+		};
+		// `widest` keeps the cells after this one in place while the number changes.
+		const auto cell = [&](const char* label, const std::string& value, const char* widest,
+		                      ImU32 color) {
+			if (x > gap) {
+				draw->AddLine({x, height * 0.25f}, {x, height * 0.75f},
+				              IM_COL32(255, 255, 255, 40), 1.0f);
+				x += gap;
+			}
+			draw->AddText(body, text, {x, y}, LABEL, label);
+			x += measure(body, label) + 7.0f * scale;
+			draw->AddText(bold, text, {x, y}, color, value.c_str());
+			x += std::max(measure(bold, value.c_str()), measure(bold, widest)) + gap;
+		};
+		if (shown.fps > 0.0) {
+			const auto color = FrameTimeColor(shown.frame_ms);
+			cell("FPS", Fmt("%.0f", shown.fps), "000", color);
+			cell("Frame", Fmt("%.1f ms", shown.frame_ms), "000.0 ms", color);
+		} else if (shown.stalled_s >= 1.0) {
+			cell("FPS", Fmt("no frames for %.0f s", shown.stalled_s), "", BAD);
+		} else {
+			cell("FPS", "waiting", "", LABEL);
+		}
+		cell("1% low", shown.low_fps > 0.0 ? Fmt("%.0f", shown.low_fps) : std::string("-"), "000",
+		     shown.low_fps > 0.0 ? FrameTimeColor(1000.0 / shown.low_fps) : LABEL);
+		cell("GPU", Percent(shown.host.gpu_percent), "100%", VALUE);
+		cell("CPU", Percent(shown.host.process_cpu_percent), "100%", VALUE);
+		if (shown.device_memory) {
+			constexpr double GIB = 1024.0 * 1024.0 * 1024.0;
+			cell("VRAM",
+			     Fmt("%.1f / %.1f GB", static_cast<double>(*shown.device_memory) / GIB,
+			         static_cast<double>(shown.device_budget) / GIB),
+			     "00.0 / 00.0 GB", VALUE);
+		}
 	}
-	const auto& host = shown.host;
-	if (shown.max_frame_ms > 0.0) {
-		Row("Worst frame", Fmt("%.1f ms", shown.max_frame_ms), FrameTimeColor(shown.max_frame_ms));
-	}
-	Row("CPU", host.process_cpu_percent
-	               ? Fmt("%.0f%%  of %u threads", *host.process_cpu_percent, host.logical_cores)
-	               : std::string("n/a"));
-	Row("GPU", Percent(host.gpu_percent));
-	GpuActivityRows(shown);
-	CompilationRows(shown);
-	if (shown.device_memory) {
-		Row("GPU memory", Bytes(*shown.device_memory) + " / " + Bytes(shown.device_budget));
-	}
-	TransferRow(shown, "Texture transfers", Counter::TextureUploadBytes,
-	            Counter::TextureDownloadBytes);
-	TransferRow(shown, "Buffer transfers", Counter::BufferUploadBytes,
-	            Counter::BufferDownloadBytes);
-	Row("Emulator RAM", Bytes(host.process_memory));
-	if (host.system_memory_used && host.system_memory_total) {
-		Row("System RAM",
-		    Bytes(*host.system_memory_used) + " / " + Bytes(*host.system_memory_total));
-	}
-	ImGui::EndTable();
+	ImGui::End();
+	ImGui::PopStyleVar(2);
+	return height;
 }
 
 void DrawFramesAndCpu(const Snapshot& shown, vk::Extent2D extent) {
@@ -762,6 +822,7 @@ bool PerformanceOverlayEnabled() noexcept {
 
 void TogglePerformanceOverlay() noexcept {
 	SetOverlayEnabled(!Common::DebugCounters::OverlayEnabled());
+	RequestCheck();
 	g_revision.fetch_add(1, std::memory_order_acq_rel);
 }
 
@@ -772,11 +833,23 @@ void TogglePerformanceOverlayDetails() noexcept {
 		g_details.store(true, std::memory_order_release);
 		SetOverlayEnabled(true);
 	}
+	RequestCheck();
 	g_revision.fetch_add(1, std::memory_order_acq_rel);
 }
 
 uint64_t PerformanceOverlayRevision() noexcept {
 	return g_revision.load(std::memory_order_acquire);
+}
+
+bool PerformanceOverlayDetailed() noexcept {
+	return g_details.load(std::memory_order_acquire);
+}
+
+void PreparePerformanceGlyphs(vk::Extent2D extent) {
+	const float scale = PanelScale(extent);
+	PrepareGlyphs(OverlayFont(false), BAR_TEXT * scale);
+	PrepareGlyphs(OverlayFont(true), BAR_TEXT * scale);
+	PrepareGlyphs(OverlayFont(false), DETAIL_TEXT * scale);
 }
 
 float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent) {
@@ -842,20 +915,25 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 		Refresh(shown, graphics, now, generation);
 	}
 
-	const float scale = std::clamp(std::min(static_cast<float>(extent.width) / 1920.0f,
-	                                        static_cast<float>(extent.height) / 1080.0f),
-	                               0.75f, 1.5f);
+	const float scale = PanelScale(extent);
+	if (!details) {
+		return DrawBar(shown, extent, scale);
+	}
 	ImGui::SetNextWindowPos({static_cast<float>(extent.width) - 12.0f * scale, 12.0f * scale},
 	                        ImGuiCond_Always, {1.0f, 0.0f});
-	ImGui::SetNextWindowBgAlpha(details ? 0.82f : 0.72f);
 	constexpr ImGuiWindowFlags FLAGS =
 	    ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
 	    ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
 	    ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus |
 	    ImGuiWindowFlags_AlwaysAutoResize;
-	ImGui::PushFont(nullptr, (details ? 13.0f : 15.0f) * scale);
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f * scale);
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {10.0f * scale, 8.0f * scale});
+	ImGui::PushFont(OverlayFont(false), DETAIL_TEXT * scale);
+	ImGui::PushStyleColor(ImGuiCol_WindowBg, PANEL);
+	ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(255, 255, 255, 28));
+	ImGui::PushStyleColor(ImGuiCol_Separator, IM_COL32(64, 146, 255, 150));
+	ImGui::PushStyleColor(ImGuiCol_Text, VALUE);
+	ImGui::PushStyleColor(ImGuiCol_TextDisabled, LABEL);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.0f * scale);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {14.0f * scale, 12.0f * scale});
 	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {8.0f * scale, 2.0f * scale});
 	ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {4.0f * scale, 1.0f * scale});
 	if (ImGui::Begin("##kyty_performance_overlay", nullptr, FLAGS)) {
@@ -867,33 +945,28 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 		} else {
 			ImGui::TextDisabled("Waiting for frames");
 		}
-		DrawFrameGraph(shown.history, shown.history_count, (details ? 330.0f : 260.0f) * scale,
-		               46.0f * scale);
-		if (details) {
-			// Three columns keep the detailed panel within a 720p window.
-			if (ImGui::BeginTable("##details", 3, TABLE_FLAGS)) {
-				ImGui::TableNextRow();
-				ImGui::TableNextColumn();
-				DrawFramesAndCpu(shown, extent);
-				ImGui::TableNextColumn();
-				DrawGpu(shown, graphics);
-				ImGui::TableNextColumn();
-				DrawMemoryAndIo(shown);
-				ImGui::EndTable();
-			}
-		} else {
-			DrawCompact(shown);
+		DrawFrameGraph(shown.history, shown.history_count, 330.0f * scale, 46.0f * scale);
+		// Three columns keep the panel within a 720p window.
+		if (ImGui::BeginTable("##details", 3, TABLE_FLAGS)) {
+			ImGui::TableNextRow();
+			ImGui::TableNextColumn();
+			DrawFramesAndCpu(shown, extent);
+			ImGui::TableNextColumn();
+			DrawGpu(shown, graphics);
+			ImGui::TableNextColumn();
+			DrawMemoryAndIo(shown);
+			ImGui::EndTable();
 		}
 #if defined(__APPLE__)
-		ImGui::TextDisabled(details ? "Cmd+Shift+P compact   Cmd+P hide"
-		                            : "Cmd+Shift+P details   Cmd+P hide");
+		ImGui::TextDisabled("Cmd+Shift+P slim bar   Cmd+P hide");
 #else
-		ImGui::TextDisabled(details ? "Shift+F2 compact   F2 hide" : "Shift+F2 details   F2 hide");
+		ImGui::TextDisabled("Shift+F2 slim bar   F2 hide");
 #endif
 	}
 	const float bottom = ImGui::GetWindowPos().y + ImGui::GetWindowSize().y;
 	ImGui::End();
 	ImGui::PopStyleVar(4);
+	ImGui::PopStyleColor(5);
 	ImGui::PopFont();
 	return bottom;
 }

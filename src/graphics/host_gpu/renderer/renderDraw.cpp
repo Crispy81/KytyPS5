@@ -8,6 +8,7 @@
 #include "common/drawBreakdown.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/flightRecorder.h"
 #include "common/freezeTrace.h"
 #include "common/liveSwitches.h"
 #include "common/logging/log.h"
@@ -22,10 +23,13 @@
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/drawFeatures.h"
 #include "graphics/host_gpu/renderer/drawReuse.h"
+#include "graphics/host_gpu/renderer/meshDrawParts.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/slowDraws.h"
 #include "graphics/host_gpu/renderer/cache/specGuard.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/cache/traceCapture.h"
@@ -44,6 +48,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -445,6 +450,8 @@ struct DrawCallInfo {
 	bool     indexed        = true;
 	uint32_t index_count    = 0;
 	uint32_t instance_count = 0;
+	uint64_t index_address  = 0; // For KYTY_DROP_LOG.
+	bool     from_memory    = false; // The counts were read from an indirect record.
 
 	[[nodiscard]] const char* Name() const { return indexed ? "DrawIndex" : "DrawIndexAuto"; }
 };
@@ -855,6 +862,211 @@ static void NoteFrameDrop(const char* reason, const DrawCallInfo& draw, uint64_t
 	     FrameDiffFrame(), reason, shader, ps, draw.index_count, draw.instance_count);
 }
 
+// What a draw writes, from its registers: a paint has no depth test, so a game may draw it once
+// and keep the result; a depth-only draw has no colour target; the rest is scene geometry.
+enum class DrawPurpose : uint8_t { Paint, DepthOnly, Scene };
+
+static DrawPurpose PurposeOf(const HW::Context& regs) {
+	if (!regs.GetDepthControl().z_enable ||
+	    regs.GetDepthRenderTarget().z_info.format == Prospero::DepthFormat::kInvalid) {
+		return DrawPurpose::Paint;
+	}
+	return regs.GetRenderTarget(0).base.addr == 0 || regs.GetRenderTargetMask() == 0
+	           ? DrawPurpose::DepthOnly
+	           : DrawPurpose::Scene;
+}
+
+// KYTY_KEEP_DRAWS=<sum>, off by default: draws that wait for their shaders instead of being dropped
+// while a worker builds them. 1 paints, 2 depth-only draws. For passes a game draws only once.
+static bool KeepDraw(const HW::Context& regs) {
+	static thread_local LiveSwitches::Cached<uint64_t> kinds(
+	    [] { return LiveSwitches::Number("KYTY_KEEP_DRAWS", 0); });
+	const auto wanted = kinds.Value();
+	if (wanted == 0) return false;
+	switch (PurposeOf(regs)) {
+		case DrawPurpose::Paint: return (wanted & 1u) != 0;
+		case DrawPurpose::DepthOnly: return (wanted & 2u) != 0;
+		default: return false;
+	}
+}
+
+// KYTY_BACKGROUND_DRAWS=<sum>, off by default: scene geometry that PrepareDrawRenderState would
+// otherwise take for a feedback pass and wait for while its shaders compile. Only draws with a
+// real depth comparison count, so clears and copies (compare always) keep waiting.
+// 1: depth-only draws, whose colour target registers may still hold an earlier small target.
+// 2: single triangles and quads (cards, decals) that only write depth or fill several targets.
+// 4: the same with one colour target. A full-screen pass with a depth comparison, such as fog or a
+// light, looks alike and is missing for the same moment, once.
+struct GeometryKind {
+	bool leftover_target = false;
+	bool card            = false;
+};
+
+static GeometryKind BackgroundGeometry(const HW::Context& regs) {
+	static thread_local LiveSwitches::Cached<uint64_t> kinds(
+	    [] { return LiveSwitches::Number("KYTY_BACKGROUND_DRAWS", 0); });
+	const auto wanted = kinds.Value();
+	if (wanted == 0) return {};
+	const auto purpose = PurposeOf(regs);
+	const auto zfunc   = regs.GetDepthControl().zfunc;
+	if (purpose == DrawPurpose::Paint || zfunc == 0u || zfunc == 7u) return {};
+	uint32_t targets = 0;
+	for (uint32_t mask = regs.GetRenderTargetMask(); mask != 0; mask >>= 4u) {
+		targets += (mask & 0xfu) != 0 ? 1u : 0u;
+	}
+	const bool depth_only = purpose == DrawPurpose::DepthOnly && targets == 0;
+	return {.leftover_target = (wanted & 1u) != 0 && depth_only,
+	        .card            = ((wanted & 2u) != 0 && (depth_only || targets >= 2u)) ||
+	                           ((wanted & 4u) != 0 && targets == 1u)};
+}
+
+// KYTY_DROP_LOG=1: remembers every draw dropped because its shaders or pipeline were not ready,
+// forgets it once the same draw (shaders, target, indices) runs, and lists those that never came
+// back with the state of the image they should have filled. GPU thread only.
+struct LostDraw {
+	const char* reason = "";
+	DrawPurpose purpose {};
+	uint64_t    vertex = 0, pixel = 0;           // Guest addresses of the code.
+	uint64_t    vertex_hash = 0, pixel_hash = 0; // 0: not known yet.
+	uint64_t    target = 0, depth = 0;
+	uint32_t    width = 0, height = 0;
+	uint64_t    index_address = 0;
+	uint32_t    indices = 0, instances = 0;
+	uint32_t    drops    = 0;
+	bool        reported = false;
+	std::chrono::steady_clock::time_point last;
+};
+
+struct LostDraws {
+	std::unordered_map<uint64_t, LostDraw> draws;
+	uint64_t                               dropped = 0, recovered = 0, forgotten = 0;
+	std::array<uint32_t, 3>                listed {};
+	std::chrono::steady_clock::time_point  next_report;
+};
+
+static LostDraws& GetLostDraws() {
+	static LostDraws lost;
+	return lost;
+}
+
+static bool DropLogEnabled() {
+	static thread_local LiveSwitches::Flag enabled("KYTY_DROP_LOG");
+	return enabled.Value();
+}
+
+static LostDraw DescribeDraw(const CommandBuffer& buffer, const DrawCallInfo& draw) {
+	const auto& regs = buffer.GetRegisters();
+	const auto& vs   = buffer.GetShaders().GetVs();
+	const auto& rt   = regs.GetRenderTarget(0);
+	LostDraw    result;
+	result.purpose       = PurposeOf(regs);
+	result.vertex        = vs.es_regs.data_addr != 0 ? vs.es_regs.data_addr : vs.gs_regs.data_addr;
+	result.pixel         = buffer.GetShaders().GetPs().ps_regs.data_addr;
+	result.target        = rt.base.addr;
+	result.depth         = regs.GetDepthRenderTarget().z_write_base_addr;
+	result.width         = static_cast<uint32_t>(rt.attrib2.width) + 1u;
+	result.height        = static_cast<uint32_t>(rt.attrib2.height) + 1u;
+	result.index_address = draw.index_address;
+	result.indices       = draw.index_count;
+	result.instances     = draw.instance_count;
+	return result;
+}
+
+static uint64_t LostDrawKey(const LostDraw& draw) {
+	uint64_t key = 0xcbf29ce484222325ull;
+	for (const uint64_t value: {draw.vertex, draw.pixel, draw.target, draw.depth, draw.index_address,
+	                            uint64_t {draw.indices} << 32u | draw.instances}) {
+		key = (key ^ value) * 0x9e3779b97f4a7c15ull;
+		key ^= key >> 32u;
+	}
+	return key;
+}
+
+static void NoteDroppedDraw(const CommandBuffer& buffer, const DrawCallInfo& draw,
+                            const char* reason, uint64_t vertex_hash, uint64_t pixel_hash) {
+	if (::Common::FlightRecorder::Enabled()) {
+		const auto lost_draw = DescribeDraw(buffer, draw);
+		::Common::FlightRecorder::Note(
+		    std::string_view {reason} == "program" ? "dropped-draw-program" : "dropped-draw-pipeline",
+		    lost_draw.target != 0 ? lost_draw.target : lost_draw.depth,
+		    std::max<uint64_t>(uint64_t {lost_draw.width} * lost_draw.height * 4u, 2u), lost_draw.vertex,
+		    pixel_hash, draw.index_count);
+	}
+	if (!DropLogEnabled()) return;
+	auto& lost = GetLostDraws();
+	auto  info = DescribeDraw(buffer, draw);
+	lost.dropped++;
+	const auto key = LostDrawKey(info);
+	auto       it  = lost.draws.find(key);
+	if (it == lost.draws.end()) {
+		if (lost.draws.size() >= 20000u) {
+			lost.forgotten++;
+			return;
+		}
+		it = lost.draws.emplace(key, info).first;
+	}
+	auto& entry  = it->second;
+	entry.reason = reason;
+	if (vertex_hash != 0) entry.vertex_hash = vertex_hash;
+	if (pixel_hash != 0) entry.pixel_hash = pixel_hash;
+	entry.last = std::chrono::steady_clock::now();
+	entry.drops++;
+}
+
+static void NoteExecutedDraw(const CommandBuffer& buffer, const DrawCallInfo& draw) {
+	auto& lost = GetLostDraws();
+	if (lost.draws.empty()) return;
+	lost.recovered += lost.draws.erase(LostDrawKey(DescribeDraw(buffer, draw)));
+}
+
+void RenderExecutor::ReportLostDraws() {
+	if (!DropLogEnabled()) return;
+	static uint32_t draws = 0; // GPU thread.
+	if (DrawFeatures::On(DrawFeatures::LeanMeasure) && ++draws % 1024u != 0) return;
+	auto&      lost = GetLostDraws();
+	const auto now  = std::chrono::steady_clock::now();
+	if (now < lost.next_report) return;
+	lost.next_report = now + std::chrono::seconds {10};
+	if (lost.dropped == 0) return;
+
+	static constexpr std::array<const char*, 3> names {"paint", "depth-only", "scene"};
+	static constexpr std::array<uint32_t, 3>    limits {1000u, 300u, 300u};
+	std::array<uint32_t, 3>                     waiting {};
+	auto&                                       textures = m_context.GetTextureCache();
+	std::string                                 lines;
+	for (auto& [key, draw]: lost.draws) {
+		const auto kind = static_cast<size_t>(draw.purpose);
+		waiting[kind]++;
+		const auto age = std::chrono::duration_cast<std::chrono::seconds>(now - draw.last).count();
+		if (draw.reported || age < 10 || lost.listed[kind] >= limits[kind]) continue;
+		draw.reported = true;
+		lost.listed[kind]++;
+		const auto address = draw.purpose == DrawPurpose::DepthOnly ? draw.depth : draw.target;
+		std::string images;
+		if (address != 0) {
+			std::scoped_lock lock {textures.m_lock};
+			textures.ForEachImageWithAddress(address, [&](ImageId, const Image& image) {
+				images += fmt::format(
+				    " [{} {}x{} levels={} gpu={} gpu-tick={} cpu-dirty={} in-tables={}]",
+				    vk::to_string(image.info.pixel_format), image.info.extent.width,
+				    image.info.extent.height, image.info.resources.levels,
+				    image.IsGpuModified() ? 1 : 0, image.tick_gpu_written,
+				    image.IsCpuDirty() ? 1 : 0, image.heap_refs.load(std::memory_order_relaxed));
+			});
+		}
+		lines += fmt::format(
+		    "LostDraw: {} {} drops={} idle={}s vs=0x{:x}/{:016x} ps=0x{:x}/{:016x} "
+		    "target=0x{:x} {}x{} depth=0x{:x} indices={}@0x{:x} instances={} image:{}\n",
+		    names[kind], draw.reason, draw.drops, age, draw.vertex, draw.vertex_hash, draw.pixel,
+		    draw.pixel_hash, draw.target, draw.width, draw.height, draw.depth, draw.indices,
+		    draw.index_address, draw.instances, images.empty() ? " none" : images);
+	}
+	LOGF("LostDraws: dropped %" PRIu64 " so far, %" PRIu64 " ran later, not run since: %u paint, "
+	     "%u depth-only, %u scene, %" PRIu64 " not kept\n",
+	     lost.dropped, lost.recovered, waiting[0], waiting[1], waiting[2], lost.forgotten);
+	if (!lines.empty()) LOGF("%s", lines.c_str());
+}
+
 // KYTY_FORCE_DEPTH_ALWAYS=<hex hash>[,...]: diagnostic, draws whose pixel shader has one of these
 // hashes use depth compare ALWAYS (depth write and stencil unchanged), to see what a draw that
 // fails its depth test would contribute.
@@ -972,6 +1184,8 @@ static bool AsyncSmallScenes() {
 
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
                                             DrawRenderState& state) {
+	SlowDraws::Mark(SlowDraws::Start);
+	ReportLostDraws();
 	m_context.GetImageHeap().BeginDraw();
 	{
 		KYTY_HOST_SCOPE("draw.programs");
@@ -990,9 +1204,14 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		// depth tested, which the feedback passes above never are.
 		const bool  small_scene = small_target && !full_screen && AsyncSmallScenes() &&
 		                         buffer.GetRegisters().GetDepthControl().z_enable;
-		cache.SetSyncCompile(full_screen || (small_target && !small_scene));
+		const auto  geometry = BackgroundGeometry(buffer.GetRegisters());
+		cache.SetSyncCompile((full_screen && !geometry.card) ||
+		                     (small_target && !small_scene && !geometry.leftover_target) ||
+		                     KeepDraw(buffer.GetRegisters()));
 		cache.GetGraphicsPrograms(buffer, state);
 	}
+	SlowDraws::NoteShaders(StageHash(state.vertex_info[0].stage), PixelHash(state), draw.index_count);
+	SlowDraws::Mark(SlowDraws::Programs);
 	if (const auto* pixel = state.ps_active ? state.ps_input_info.stage.module : nullptr; pixel != nullptr) {
 		m_context.GetBufferCache().NoteWork(pixel->info.shader_hash);
 	} else if (const auto* vertex = state.vertex_info[0].stage.module; vertex != nullptr) {
@@ -1009,6 +1228,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	// Vertex programs the host cannot run are not compiled.
 	if (state.vertex_info[0].stage.module == nullptr) {
 		NoteFrameDrop("program", draw, 0, 0);
+		NoteDroppedDraw(buffer, draw, "program", 0, PixelHash(state));
 		return false;
 	}
 	if (SkippingWork(StageHash(state.vertex_info[0].stage)) || SkippingWork(PixelHash(state))) {
@@ -1025,16 +1245,25 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	}
 	auto& targets       = m_targets;
 	targets.color_count = 0;
-	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
-		if ((state.mrt_mask & (1u << slot)) != 0) {
-			ResolveRenderColorTarget(buffer, targets.colors[targets.color_count], slot);
-			if (targets.colors[targets.color_count].image_id) {
-				targets.color_count++;
+	{
+		KYTY_HOST_SCOPE("targets.colors");
+		for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
+			if ((state.mrt_mask & (1u << slot)) != 0) {
+				ResolveRenderColorTarget(buffer, targets.colors[targets.color_count], slot);
+				if (targets.colors[targets.color_count].image_id) {
+					targets.color_count++;
+				}
 			}
 		}
 	}
-	ResolveRenderDepthTarget(buffer, targets.depth);
-	ApplyPendingTileClears(buffer, targets.depth);
+	{
+		KYTY_HOST_SCOPE("targets.depth");
+		ResolveRenderDepthTarget(buffer, targets.depth);
+	}
+	{
+		KYTY_HOST_SCOPE("targets.tile-clears");
+		ApplyPendingTileClears(buffer, targets.depth);
+	}
 	// KYTY_SKIP_DEPTH_RANGE=<hex addr>+<hex size>[,...]: diagnostic, drops depth-only draws whose
 	// depth target lies in a range (for example a shadow atlas) to see what they contribute.
 	if (targets.color_count == 0 && targets.depth.image_id &&
@@ -1421,6 +1650,30 @@ static void NoteDrawForBreakdown(const CommandBuffer& buffer, const DrawCallInfo
 	Breakdown::Note(note);
 }
 
+// A mesh draw past what the host launches at once: the first 32, then every doubling.
+static void NoteLongMeshDraw(const DrawCallInfo& draw, const DrawRenderState& state,
+                             const DrawEmitInfo& emit, const DrawIndexBufferSource& index_source,
+                             uint32_t groups, uint32_t instances, uint32_t per_launch,
+                             const char* note) {
+	static uint64_t seen = 0;
+	seen++;
+	if (seen > 32 && !std::has_single_bit(seen)) {
+		return;
+	}
+	const auto& mesh = state.vertex_info[0].mesh;
+	LOGF("MeshDrawParts: draw %" PRIu64 " past the host's launch limit: groups=%u instances=%u "
+	     "launched in parts of %u, %u instances%s | %s count=%u from_memory=%d first_vertex=%d "
+	     "index_size=%u index_addr=0x%010" PRIx64 " primitive=%u per_group=%u/%u fast_launch=%d "
+	     "primitive_id=%d vs=%016" PRIx64 " ps=%016" PRIx64 "\n",
+	     seen, groups, draw.instance_count, per_launch, instances,
+	     note, draw.Name(), draw.index_count, draw.from_memory ? 1 : 0,
+	     emit.vertex_offset, index_source.guest_element_size, index_source.address,
+	     mesh.input_primitive, mesh.primitives_per_group, mesh.vertices_per_group,
+	     mesh.fast_launch ? 1 : 0, mesh.input_primitive_id ? 1 : 0,
+	     state.vertex_info[0].stage.module->info.shader_hash,
+	     state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0);
+}
+
 void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
                                          const DrawRenderState& state, const DrawEmitInfo& emit,
                                          const DrawIndexBufferSource& index_source) {
@@ -1434,7 +1687,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	const bool  mesh_task     = state.vertex_info[0].stage.module->mesh_task;
 	const auto& mesh          = state.vertex_info[0].mesh;
 	const auto& limits        = m_context.GetGraphics().mesh_shader_properties;
-	uint32_t    mesh_groups   = 0;
+	uint32_t    mesh_groups    = 0; // Of the draw, along x, and of each launch.
+	uint32_t    launch_groups  = 0;
+	uint32_t    mesh_instances = 0;
 	if (mesh_active) {
 		EXIT_NOT_IMPLEMENTED(mesh.fast_launch && (draw.indexed || primitive_restart_enable));
 		static std::atomic_bool restart_warned = false;
@@ -1457,12 +1712,29 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			return;
 		}
 		mesh_groups = (primitives - 1u) / mesh.primitives_per_group + 1u;
-		if (mesh_groups > limits.maxMeshWorkGroupCount[0] ||
-		    draw.instance_count > limits.maxMeshWorkGroupCount[1] ||
-		    static_cast<uint64_t>(mesh_groups) * draw.instance_count >
-		        limits.maxMeshWorkGroupTotalCount) {
-			EXIT("mesh draw exceeds host workgroup limits: %ux%u\n", mesh_groups,
-			     draw.instance_count);
+		const MeshLaunchLimits launch {.groups    = limits.maxMeshWorkGroupCount[0],
+		                               .instances = limits.maxMeshWorkGroupCount[1],
+		                               .total     = limits.maxMeshWorkGroupTotalCount};
+		mesh_instances = MeshInstancesPerLaunch(draw.instance_count, launch);
+		launch_groups  = MeshGroupsPerLaunch(mesh_groups, mesh_instances, launch);
+		if (launch_groups < mesh_groups || mesh_instances < draw.instance_count) {
+			// Later parts cannot reach a fan's center or tell the shader their first primitive.
+			// The fan ends after its first part; primitive IDs start over in every part.
+			const bool fan = mesh.input_primitive ==
+			                 static_cast<uint32_t>(Prospero::PrimitiveType::kTriFan);
+			const bool exact = mesh_instances == draw.instance_count && !fan &&
+			                   !mesh.input_primitive_id;
+			// No real draw is this long: a wrong count must not hang the host GPU.
+			constexpr uint32_t MaxLaunches = 64;
+			const bool drop = launch_groups == 0 || mesh_groups / launch_groups >= MaxLaunches;
+			NoteLongMeshDraw(draw, state, emit, index_source, mesh_groups, mesh_instances,
+			                 launch_groups, drop ? ", DROPPED" : exact ? "" : ", NOT EXACT");
+			if (drop) {
+				return;
+			}
+			if (fan) {
+				mesh_groups = launch_groups;
+			}
 		}
 	}
 
@@ -1480,6 +1752,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	std::array<PreparedBindings*, 4> descriptor_stages {};
 	uint32_t                         stage_count = 0;
 	KYTY_HOST_SCOPE("draw.execute");
+	SlowDraws::Mark(SlowDraws::Targets);
 	std::optional<::Common::HostProfile::Scope> phase;
 	static auto* const bindings_slot = ::Common::HostProfile::Register("draw.execute.bindings");
 	phase.emplace(bindings_slot);
@@ -1493,6 +1766,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	const auto stages = std::span {descriptor_stages.data(), stage_count};
 	PrepareGraphicsBindings(stages, m_targets);
+	SlowDraws::Mark(SlowDraws::Bindings);
 	static auto* const vertex_slot = ::Common::HostProfile::Register("draw.execute.vertex");
 	phase.reset();
 	phase.emplace(vertex_slot);
@@ -1540,6 +1814,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			scheduler.Wait(scheduler.CurrentTick());
 		}
 	}
+	SlowDraws::Mark(SlowDraws::Vertex);
 	static auto* const pipeline_slot = ::Common::HostProfile::Register("draw.execute.pipeline");
 	phase.reset();
 	phase.emplace(pipeline_slot);
@@ -1548,8 +1823,13 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		// KYTY_ASYNC_PIPELINES: a worker is still creating it; this draw is dropped.
 		NoteFrameDrop("pipeline", draw, state.vertex_info[0].stage.module->info.shader_hash,
 		              state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0);
+		NoteDroppedDraw(buffer, draw, "pipeline", StageHash(state.vertex_info[0].stage),
+		                PixelHash(state));
 		return;
 	}
+	m_context.GetCommandScheduler().WaitForNewPipeline(pipeline.pipeline,
+	                                                   CommandScheduler::NewPipeline::Draw);
+	SlowDraws::Mark(SlowDraws::Pipeline);
 	static auto* const rest_slot = ::Common::HostProfile::Register("draw.execute.rest");
 	phase.reset();
 	phase.emplace(rest_slot);
@@ -1559,6 +1839,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	vk::ImageAspectFlags feedback_aspects;
 	const auto rendering = AcquireRenderTargets(buffer, m_targets.colors, m_targets.color_count,
 	                                            m_targets.depth, feedback_aspects, stages);
+	SlowDraws::Mark(SlowDraws::Attach);
 	vk::DeviceAddress task_params = 0;
 	if (mesh_task) {
 		const MeshTaskParams params {
@@ -1577,24 +1858,29 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		task_params  = stream.BufferDeviceAddress() + stream.Copy(&params, sizeof(params), 8);
 	}
 
-	// Resource preparation above may synchronously finish and restart the scheduler. From this
-	// point onward, every operation targets the current command buffer and cannot touch guest
-	// memory.
-	const auto vk_buffer = buffer.Stream();
 	auto& dynamic_state = m_context.GetCommandScheduler().GetDynamicState();
 	static auto* const commit_slot = ::Common::HostProfile::Register("draw.rest.commit");
 	step.reset();
 	step.emplace(commit_slot);
-	if (!mesh_active) {
-		CommitVertexBuffers(vk_buffer, dynamic_state, vertex_bindings);
+	auto* spec_guard = m_context.GetBufferCache().GetSpecGuard();
+	if (spec_guard != nullptr && spec_guard->HasGuard()) {
+		// Before anything of the draw is bound: its upload can submit the command buffer too.
+		spec_guard->EmitGuard(buffer, m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream));
 	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eGraphics, pipeline, stages);
+	SlowDraws::Mark(SlowDraws::Commit);
+	// Resource preparation above, the image heap's upload in CommitBindings included, may finish
+	// and restart the scheduler. From this point onward, every operation targets the current
+	// command buffer, which holds the draw's descriptors, and cannot touch guest memory.
+	const auto vk_buffer = buffer.Stream();
 	if (!mesh_active) {
+		CommitVertexBuffers(vk_buffer, dynamic_state, vertex_bindings);
 		CommitIndexBuffer(vk_buffer, dynamic_state, index_binding);
 	}
 	using ShaderRecompiler::IR::PushData;
+	static_assert(std::tuple_size_v<MeshDrawData> == PushData::MeshDrawDwordCount);
+	MeshDrawData draw_data {};
 	if (mesh_active) {
-		std::array<uint32_t, PushData::MeshDrawDwordCount> draw_data {};
 		if (mesh_task) {
 			draw_data[0] = static_cast<uint32_t>(task_params);
 			draw_data[1] = static_cast<uint32_t>(task_params >> 32u);
@@ -1681,10 +1967,6 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		buffer.EndRendering();
 		DebugFullBarrier(vk_buffer);
 	}
-	auto* spec_guard = m_context.GetBufferCache().GetSpecGuard();
-	if (spec_guard != nullptr && spec_guard->HasGuard()) {
-		spec_guard->EmitGuard(buffer, m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream));
-	}
 	buffer.BeginRendering(rendering);
 	if (dynamic_state.TakePipelineBind(pipeline.pipeline) || !DrawReuse::Enabled()) {
 		vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
@@ -1738,15 +2020,29 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	m_context.GetCommandScheduler().NoteGpuPipeline(pipeline.pipeline, pipeline.joined,
 	                                                pipeline.uses_push_descriptors);
+	m_context.GetCommandScheduler().ProfilePass(
+	    m_targets.color_count != 0 ? m_targets.colors[0].desc.info.data.address : 0,
+	    m_targets.depth.image_id ? m_targets.depth.desc.info.data.address : 0);
 	m_context.GetCommandScheduler().TraceGpuWork(
 	    mesh_task ? "mesh-task" : mesh_active ? "mesh" : draw.Name(),
 	    state.vertex_info[0].stage.module->info.shader_hash,
 	    state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0,
 	    draw.index_count, draw.instance_count, emit.indirect.address);
+	m_table_check.Work(m_context.GetCommandScheduler(), vk_buffer.Target(), pipeline.pipeline,
+	                   "a draw");
 	if (mesh_task) {
 		vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
 	} else if (mesh_active) {
-		vk_buffer.drawMeshTasksEXT(mesh_groups, draw.instance_count, 1);
+		vk_buffer.drawMeshTasksEXT(launch_groups, mesh_instances, 1);
+		for (uint32_t first = launch_groups; first < mesh_groups;) {
+			const auto groups = std::min(launch_groups, mesh_groups - first);
+			const auto part   = MeshDrawFrom(
+			    draw_data, first * mesh.primitives_per_group * mesh.InputPrimitiveStep());
+			vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
+			                        sizeof(part), part.data());
+			vk_buffer.drawMeshTasksEXT(groups, mesh_instances, 1);
+			first += groups;
+		}
 	} else if (args_buffer.first == nullptr) {
 		EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
 	} else if (draw.indexed) {
@@ -1773,9 +2069,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		                     state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0,
 		                     draw, emit.indirect, *args_buffer.first, args_buffer.second);
 	}
+	NoteExecutedDraw(buffer, draw);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
-	if (::Common::FreezeTrace::Enabled()) {
+	if (::Common::FreezeTrace::Enabled() && !DrawFeatures::On(DrawFeatures::LeanMeasure)) {
 		NoteDrawForBreakdown(buffer, draw, state, m_targets, emit, index_source.address);
 	}
 
@@ -1819,11 +2116,39 @@ static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig&        
 	return DrawEmitInfo {vertex_offset + first_vertex, instance_offset};
 }
 
+// A reset state for the next draw. It is several KiB, and all but a tessellated draw use only the
+// first of its three vertex stages. GPU thread, one draw at a time.
+static DrawRenderState& NextDrawState(const HW::UserConfig& ucfg, const DrawIndirectArgs& indirect) {
+	static DrawRenderState state;
+	static bool            used_stages = false; // The other two.
+	if (used_stages || !DrawFeatures::On(DrawFeatures::KeepDrawState)) {
+		std::destroy_at(&state);
+		::new (static_cast<void*>(&state)) DrawRenderState {};
+	} else {
+		auto& vertex = state.vertex_info[0];
+		auto& pixel  = state.ps_input_info;
+		std::destroy_at(&vertex);
+		::new (static_cast<void*>(&vertex)) ShaderVertexInputInfo {};
+		std::destroy_at(&pixel);
+		::new (static_cast<void*>(&pixel)) ShaderPixelInputInfo {};
+		state.mrt_mask                 = 0;
+		state.topology                 = vk::PrimitiveTopology::ePointList;
+		state.primitive_restart_enable = false;
+		state.ps_active                = false;
+	}
+	used_stages            = ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch;
+	state.indirect_offsets = indirect.offsets;
+	state.indirect_draw    = indirect.address != 0;
+	return state;
+}
+
 bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args) {
+	DrawFeatures::OnDraw();
 	if (auto* spec_guard = m_context.GetBufferCache().GetSpecGuard(); spec_guard != nullptr) {
 		spec_guard->BeginWork();
 	}
 	KYTY_PROFILER_FUNCTION();
+	const SlowDraws::Draw                    slow_draw;
 	const ::Common::HostProfile::SampledDraw sampled;
 	KYTY_HOST_SCOPE("draw");
 
@@ -1868,8 +2193,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 
 	hw_check(buffer);
 
-	DrawRenderState state {.indirect_offsets = args.indirect.offsets,
-	                       .indirect_draw    = args.indirect.address != 0};
+	auto& state = NextDrawState(ucfg, args.indirect);
 	if (!GetDrawTopology(ucfg, state.topology)) {
 		return true;
 	}
@@ -1898,7 +2222,9 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 		index_source.size      = expanded_indices.size() * sizeof(uint16_t);
 	}
 
-	const DrawCallInfo draw {true, args.index_count, args.instance_count};
+	const DrawCallInfo draw {true, args.index_count, args.instance_count,
+	                         reinterpret_cast<uint64_t>(args.index_addr),
+	                         args.offset_source == DrawOffsetSource::IndirectArgs};
 	if (!PrepareDrawRenderState(buffer, draw, state)) {
 		ResetBindings();
 		return true;
@@ -1916,9 +2242,11 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
+	DrawFeatures::OnDraw();
 	if (auto* spec_guard = m_context.GetBufferCache().GetSpecGuard(); spec_guard != nullptr) {
 		spec_guard->BeginWork();
 	}
+	const SlowDraws::Draw                    slow_draw;
 	const ::Common::HostProfile::SampledDraw sampled;
 	KYTY_HOST_SCOPE("draw");
 	KYTY_PROFILER_FUNCTION();
@@ -1960,10 +2288,10 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 
 	hw_check(buffer);
 
-	const DrawCallInfo draw {false, args.vertex_count, args.instance_count};
+	const DrawCallInfo draw {false, args.vertex_count, args.instance_count, 0,
+	                         args.offset_source == DrawOffsetSource::IndirectArgs};
 
-	DrawRenderState state {.indirect_offsets = args.indirect.offsets,
-	                       .indirect_draw    = args.indirect.address != 0};
+	auto& state = NextDrawState(ucfg, args.indirect);
 	if (!GetDrawTopology(ucfg, state.topology)) {
 		ResetBindings();
 		return true;

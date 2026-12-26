@@ -13,6 +13,9 @@ inline std::atomic<int64_t>  g_last_ns {0};
 inline std::atomic<uint64_t> g_worst_ns {0};
 inline std::atomic<uint64_t> g_over_50ms {0};
 inline std::atomic<uint64_t> g_over_100ms {0};
+inline std::atomic<uint64_t> g_over_17ms {0}; // 17.5: a 60 fps picture came late.
+inline std::atomic<uint64_t> g_over_25ms {0};
+inline std::atomic<uint64_t> g_over_33ms {0}; // 33.4
 } // namespace Detail
 
 [[nodiscard]] inline int64_t NowNs() {
@@ -41,6 +44,15 @@ inline uint64_t OnFlip() {
 	while (interval > worst &&
 	       !g_worst_ns.compare_exchange_weak(worst, interval, std::memory_order_relaxed)) {
 	}
+	if (interval > 17'500'000u) {
+		g_over_17ms.fetch_add(1, std::memory_order_relaxed);
+		if (interval > 25'000'000u) {
+			g_over_25ms.fetch_add(1, std::memory_order_relaxed);
+		}
+		if (interval > 33'400'000u) {
+			g_over_33ms.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
 	if (interval > 50'000'000u) {
 		g_over_50ms.fetch_add(1, std::memory_order_relaxed);
 	}
@@ -54,13 +66,19 @@ struct Window {
 	uint64_t worst_ns    = 0;
 	uint64_t over_50ms   = 0;
 	uint64_t over_100ms  = 0;
+	uint64_t over_17ms   = 0;
+	uint64_t over_25ms   = 0;
+	uint64_t over_33ms   = 0;
 };
 
 inline Window Take() {
 	using namespace Detail;
 	return {g_worst_ns.exchange(0, std::memory_order_relaxed),
 	        g_over_50ms.exchange(0, std::memory_order_relaxed),
-	        g_over_100ms.exchange(0, std::memory_order_relaxed)};
+	        g_over_100ms.exchange(0, std::memory_order_relaxed),
+	        g_over_17ms.exchange(0, std::memory_order_relaxed),
+	        g_over_25ms.exchange(0, std::memory_order_relaxed),
+	        g_over_33ms.exchange(0, std::memory_order_relaxed)};
 }
 
 } // namespace Common::FrameTiming

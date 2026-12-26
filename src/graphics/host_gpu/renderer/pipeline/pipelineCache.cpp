@@ -11,8 +11,11 @@
 #include "common/threads.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/host_gpu/renderer/bindingMemo.h"
 #include "graphics/host_gpu/renderer/computePipeline.h"
+#include "graphics/host_gpu/renderer/srtFingerprint.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/helperPass.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
@@ -1013,11 +1016,27 @@ struct MemoStats {
 	}
 };
 MemoStats g_memo_stats;
+
+// KYTY_MATCH_MEMO: the module a program's tables selected, by the hash of what selects it. Programs
+// and their modules stay in place until the cache goes. GPU thread.
+struct KnownMatch {
+	const void*                            program     = nullptr;
+	uint64_t                               fingerprint = 0;
+	ShaderRecompiler::IR::PushData::Window push_data {};
+	ShaderModule*                          module = nullptr;
+};
+std::array<KnownMatch, 4096> g_known_matches {};
+
+KnownMatch& KnownMatchSlot(const void* program, uint64_t fingerprint) {
+	const auto key = fingerprint ^ (reinterpret_cast<uintptr_t>(program) >> 4u);
+	return g_known_matches[(key * 0x9e3779b97f4a7c15ull) >> 52u];
+}
 } // namespace
 
 template <bool HasCalls>
 ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
                                                  ShaderRecompiler::IR::PushData::Window push_data) {
+	uint64_t fingerprint = 0;
 	{
 		KYTY_HOST_SCOPE("prog.materialize");
 		bool memo = false;
@@ -1074,6 +1093,9 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 		} else if (adopted) {
 			materialize_failed = false;
 			memo_valid         = false;
+			if (BindingMemo::MatchLevel() != 0) {
+				fingerprint = SrtAhead::AttachedFingerprint(*ahead);
+			}
 		} else {
 			// A resource table the walker cannot read (Uncharted: Legacy of Thieves) skips this work
 			// instead of stopping the emulator; the reason is logged by the materializer.
@@ -1099,6 +1121,22 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 		}
 	}
 	KYTY_HOST_SCOPE("prog.match");
+	ShaderModule* known = nullptr;
+	if (fingerprint != 0) {
+		const auto& slot = KnownMatchSlot(this, fingerprint);
+		if (slot.program == this && slot.fingerprint == fingerprint &&
+		    slot.push_data.begin == push_data.begin && slot.push_data.end == push_data.end) {
+			known = slot.module;
+			if (BindingMemo::MatchLevel() == 1) {
+				BindingMemo::g_stats.matches_kept++;
+				return known;
+			}
+		} else {
+			BindingMemo::g_stats.matches_full++;
+		}
+	} else {
+		BindingMemo::g_stats.matches_unmarked++;
+	}
 	for (auto& candidate: modules) {
 		const auto& layout = candidate.info.bindings;
 		if (layout.push_data_start_dword !=
@@ -1109,7 +1147,17 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 		if constexpr (HasCalls) {
 			if (!std::ranges::equal(candidate.function_code, FunctionCode())) continue;
 		}
+		if (known != nullptr) {
+			(known == &candidate ? BindingMemo::g_stats.matches_kept
+			                     : BindingMemo::g_stats.matches_wrong)++;
+		}
+		if (fingerprint != 0) {
+			KnownMatchSlot(this, fingerprint) = {this, fingerprint, push_data, &candidate};
+		}
 		return &candidate;
+	}
+	if (known != nullptr) {
+		BindingMemo::g_stats.matches_wrong++;
 	}
 	return nullptr;
 }
@@ -1407,17 +1455,31 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 	}
 	ShaderRecompiler::IR::SetSpecializationFailureSink(LogSpecializationFailure);
 	WarmUp(shader_store);
+	for (const auto& pipeline: m_graphics_pipelines | std::views::values) {
+		NoteStoredPipeline(pipeline.pipeline);
+	}
+	for (const auto& pipeline: m_compute_pipelines | std::views::values) {
+		NoteStoredPipeline(pipeline.pipeline);
+	}
 }
 
 void PipelineCache::UsePrepared() {
 	if (PreparedPipelines::Requested()) {
-		m_prepared = std::make_unique<PreparedPipelines>(m_graphics, m_driver_cache,
-		                                                 PipelineCacheTitleId());
+		m_prepared = std::make_unique<PreparedPipelines>(
+		    m_graphics, m_driver_cache, PipelineCacheTitleId(),
+		    [this](const ShaderPrepare::ModuleVisitor& visit) {
+			    for (const auto& [key, program]: m_program_cache) {
+				    for (const auto& module: program.modules) {
+					    visit(module.id, key.user_data_count, key.static_state);
+				    }
+			    }
+		    });
 	}
 }
 
 PipelineCache::~PipelineCache() {
 	SrtAhead::Stop(); // Its threads read the programs' plans.
+	g_known_matches.fill({});
 	// Workers still compiling use the device: let them finish.
 	while (!m_pending_modules.empty()) {
 		AdoptFinishedModules();
@@ -1468,6 +1530,7 @@ void PipelineCache::DestroyPipeline(const Pipeline& pipeline) const {
 	m_graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
 	if (pipeline.joined) return;
 	m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
+	TableCheck::ForgetLayout(pipeline.descriptor_set_layout);
 	m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
 }
 
@@ -1480,7 +1543,11 @@ void PipelineCache::InitializeDriverCache() {
 		PipelineCacheLog("Vulkan pipeline cache: disabled (non-Release build)");
 		return;
 	}
-	m_driver_cache_path     = std::filesystem::path("_PipelineCache") / (title_id + ".bin");
+	// Pipelines made for a test of prepared shaders, joined halves or bound tables stay out of the
+	// file normal runs use: they have other layouts, and a card error followed runs that shared it.
+	const std::string test = std::string(PreparedPipelines::Requested() ? ".parts" : "") +
+	                         (BoundTablesEnabled() ? ".bound" : "");
+	m_driver_cache_path = std::filesystem::path("_PipelineCache") / (title_id + test + ".bin");
 	const auto path         = Common::PathToString(m_driver_cache_path);
 	const bool cache_exists = Common::File::IsFileExisting(m_driver_cache_path);
 	if (cache_exists) {
@@ -1665,6 +1732,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 			stage.tess = layout->second;
 		}
 	} else {
+		KYTY_HOST_SCOPE("prog.prepare");
 		vertex_params[0] = PrepareProgram(vertex_regs, context, user_config, vertex_info[0]);
 	}
 	const bool mesh_active = vertex_info[0].logical_stage == ShaderType::Mesh;
@@ -1738,6 +1806,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 			pixel_params.hash     = XXH3_64bits(EmptyPixelShader, sizeof(EmptyPixelShader));
 			pixel_info.ps_early_z = true;
 		} else {
+			KYTY_HOST_SCOPE("prog.prepare");
 			pixel_params = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info);
 		}
 		pixel_info.object_primitive_id = object_primitive_id;
@@ -2196,13 +2265,15 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
 		                    std::chrono::steady_clock::now() - begin).count();
 		static uint32_t logged = 0;
-		if (ms >= 50 && logged < 300) {
+		if (ms >= 20 && logged < 1000) {
 			logged++;
 			const auto& rt = ctx.GetRenderTarget(0);
-			LOGF("SyncPipeline: %u ms, target=0x%016" PRIx64 " %ux%u z_test=%d ps=0x%016" PRIx64 "\n",
+			LOGF("SyncPipeline: %u ms, target=0x%016" PRIx64 " %ux%u z_test=%d zfunc=%u mask=0x%08x ps=0x%016" PRIx64 "\n",
 			     static_cast<uint32_t>(ms), static_cast<uint64_t>(rt.base.addr),
 			     static_cast<uint32_t>(rt.attrib2.width) + 1u,
 			     static_cast<uint32_t>(rt.attrib2.height) + 1u, ctx.GetDepthControl().z_enable ? 1 : 0,
+			     static_cast<uint32_t>(ctx.GetDepthControl().zfunc),
+			     static_cast<uint32_t>(ctx.GetRenderTargetMask()),
 			     ps_active ? ps_input_info.stage.module->info.shader_hash : uint64_t {0});
 		}
 	}

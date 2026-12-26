@@ -3,23 +3,33 @@
 #include "common/hostProfile.h"
 #include "common/sleepStats.h"
 #include "common/threadUsage.h"
+#include "graphics/host_gpu/renderer/bindingMemo.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/drawFeatures.h"
 #include "graphics/host_gpu/renderer/drawReuse.h"
 #include "graphics/host_gpu/renderer/pipelineParts.h"
+#include "graphics/host_gpu/renderer/slowDraws.h"
+#include "graphics/host_gpu/renderer/slowTargets.h"
 
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/pipeline/srtAhead.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
+#include "common/alignment.h"
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/frameTiming.h"
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <array>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <fmt/format.h>
+#include <functional>
+#include <thread>
 #include <memory>
 #include <string>
 #include <mutex>
@@ -31,6 +41,8 @@
 #include <chrono>
 #include <map>
 #include <atomic>
+#include <string_view>
+#include <unordered_set>
 #include <cstdlib>
 #include <algorithm>
 #include <optional>
@@ -38,6 +50,28 @@
 namespace Libs::Graphics {
 
 static thread_local CommandScheduler* g_deferred_callback_scheduler = nullptr;
+
+namespace {
+std::mutex                     g_schedulers_mutex;
+std::vector<CommandScheduler*> g_schedulers;       // For ReportDeviceLost.
+std::unordered_set<uint64_t>   g_stored_pipelines; // By handle, filled at startup.
+
+struct PipelineMade {
+	int64_t     time_us = 0; // SteadyMicroseconds.
+	std::string origin;
+};
+std::mutex                                 g_made_mutex;
+std::unordered_map<uint64_t, PipelineMade> g_pipelines_made; // By handle.
+
+int64_t SteadyMicroseconds() {
+	return std::chrono::duration_cast<std::chrono::microseconds>(
+	           std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+uint64_t PipelineHandle(vk::Pipeline pipeline) {
+	return reinterpret_cast<uint64_t>(static_cast<VkPipeline>(pipeline));
+}
+} // namespace
 
 CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemaphore& master)
     : m_graphics(graphics), m_master(master) {
@@ -54,7 +88,11 @@ CommandScheduler::CommandPool::~CommandPool() {
 	m_graphics.device.destroyCommandPool(m_pool, nullptr);
 }
 
-size_t CommandScheduler::CommandPool::Grow() {
+size_t CommandScheduler::CommandPool::Grow(CommandRecorder* recorder) {
+	// Recording into any command buffer of the pool counts as using the pool.
+	if (recorder != nullptr) {
+		recorder->Drain();
+	}
 	const auto first = m_ticks.size();
 	m_ticks.resize(first + GrowStep);
 	m_buffers.resize(first + GrowStep);
@@ -68,7 +106,7 @@ size_t CommandScheduler::CommandPool::Grow() {
 	return first;
 }
 
-vk::CommandBuffer CommandScheduler::CommandPool::Commit() {
+vk::CommandBuffer CommandScheduler::CommandPool::Commit(CommandRecorder* recorder) {
 	auto       gpu_tick = m_master.KnownGpuTick();
 	const auto search   = [this, &gpu_tick](size_t begin, size_t end) -> std::optional<size_t> {
 		for (size_t index = begin; index < end; ++index) {
@@ -91,7 +129,7 @@ vk::CommandBuffer CommandScheduler::CommandPool::Commit() {
 		found = search(0, m_hint);
 	}
 	if (!found) {
-		found           = Grow();
+		found           = Grow(recorder);
 		m_ticks[*found] = m_master.CurrentTick();
 	}
 
@@ -103,13 +141,19 @@ bool CommandScheduler::InDeferredOperation() noexcept {
 	return g_deferred_callback_scheduler != nullptr;
 }
 
-CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics)
-    : m_master(graphics), m_context(context), m_graphics(graphics),
+CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics, bool rendering)
+    : m_master(graphics), m_context(context), m_graphics(graphics), m_rendering_thread(rendering),
       m_command_pool(graphics, m_master), m_command(*this),
-      m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {}
+      m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {
+	std::scoped_lock lock(g_schedulers_mutex);
+	g_schedulers.push_back(this);
+	Common::SetExitReporter(&CommandScheduler::ReportDeviceLost);
+}
 
 CommandScheduler::~CommandScheduler() {
 	Shutdown();
+	std::scoped_lock lock(g_schedulers_mutex);
+	std::erase(g_schedulers, this);
 }
 
 void CommandScheduler::Shutdown() {
@@ -220,20 +264,25 @@ void CommandScheduler::PopPendingOperations() {
 }
 
 void CommandScheduler::DeferOperation(Common::UniqueFunction<void>&& operation) {
-	QueueOperation(std::move(operation), false);
+	QueueOperation(std::move(operation), false, GuestTouch::None());
 }
 
-void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation) {
-	QueueOperation(std::move(operation), true);
+void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation,
+                                              GuestTouch                     touch) {
+	QueueOperation(std::move(operation), true, std::move(touch));
 }
 
-void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, bool priority) {
+void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, bool priority,
+                                      GuestTouch touch) {
 	CheckActive();
 	EXIT_IF(!operation);
 	std::unique_lock lock(m_operation_mutex);
 	if (m_operation_state == OperationState::Open) {
-		auto& queue = priority ? m_priority_operations : m_pending_operations;
-		queue.push({std::move(operation), CurrentTick()});
+		if (priority) {
+			m_priority_operations.push_back({std::move(operation), CurrentTick(), std::move(touch)});
+		} else {
+			m_pending_operations.push({std::move(operation), CurrentTick(), std::move(touch)});
+		}
 		lock.unlock();
 		if (priority) {
 			m_operation_available.notify_one();
@@ -253,6 +302,21 @@ bool CommandScheduler::HasPendingPriorityOperations() {
 	return !m_priority_operations.empty() || m_priority_active_tick != 0;
 }
 
+uint64_t CommandScheduler::LastPriorityTick(uint64_t vaddr, uint64_t size) {
+	// Whole 64 KiB blocks: some operations open the pages around their bytes again.
+	const auto      begin = Common::AlignDown(vaddr, uint64_t {0x10000});
+	const auto      end   = Common::AlignUp(vaddr + size, uint64_t {0x10000});
+	std::lock_guard lock(m_operation_mutex);
+	for (auto it = m_priority_operations.rbegin(); it != m_priority_operations.rend(); ++it) {
+		if (it->touch.Overlaps(begin, end)) {
+			return it->tick;
+		}
+	}
+	return m_priority_active_tick != 0 && m_priority_active_touch.Overlaps(begin, end)
+	           ? m_priority_active_tick
+	           : 0;
+}
+
 void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 	while (!stop.stop_requested()) {
 		PendingOperation operation;
@@ -265,8 +329,9 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 				return;
 			}
 			operation = std::move(m_priority_operations.front());
-			m_priority_operations.pop();
-			m_priority_active_tick = operation.tick;
+			m_priority_operations.pop_front();
+			m_priority_active_tick  = operation.tick;
+			m_priority_active_touch = std::move(operation.touch);
 		}
 		m_master.Wait(operation.tick);
 		if (!stop.stop_requested()) {
@@ -332,8 +397,8 @@ vk::DescriptorSet CommandScheduler::CommitHelperSet(vk::DescriptorSetLayout layo
 
 CommandBuffer& CommandScheduler::BeginCommand() {
 	EXIT_IF(!m_command.IsInvalid());
-	m_command.m_buffer = m_command_pool.Commit();
-	m_command.Begin();
+	m_command.m_buffer = m_command_pool.Commit(m_command.Recorder());
+	m_command.Begin(QueuesSubmissions());
 	m_dynamic_state.Invalidate();
 	GpuTimeBegin();
 	ProfileBegin();
@@ -357,9 +422,9 @@ void CommandScheduler::GpuTimeBegin() {
 		// The ring is full of unread results; drop this command buffer's timing.
 		return;
 	}
-	m_command.Handle().resetQueryPool(m_gpu_time_pool, slot * 2u, 2u);
-	m_command.Handle().writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, m_gpu_time_pool,
-	                                  slot * 2u);
+	const auto stream = OwnStream();
+	stream.resetQueryPool(m_gpu_time_pool, slot * 2u, 2u);
+	stream.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, m_gpu_time_pool, slot * 2u);
 	m_gpu_time_ticks[slot]  = UINT64_MAX;
 	m_gpu_time_joined[slot] = HalvesCompare::Joined();
 }
@@ -376,8 +441,57 @@ void CommandScheduler::GpuTimeEnd(uint64_t tick) {
 }
 
 namespace {
+double MillisecondsSince(std::chrono::steady_clock::time_point start) {
+	return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
+struct ReportPart {
+	const char*           name = nullptr;
+	std::function<void()> write;
+};
+
+// KYTY_REPORT_THREAD=1: writes the reports, which took the GPU thread some 20 ms every five
+// seconds. Never destroyed: the thread may outlive static destruction when the process just exits.
+class ReportThread {
+public:
+	static ReportThread& Get() {
+		static auto* const thread = new ReportThread;
+		return *thread;
+	}
+	void Post(std::function<void()> job) {
+		{
+			std::scoped_lock lock(m_mutex);
+			m_jobs.push_back(std::move(job));
+		}
+		m_ready.notify_one();
+	}
+
+private:
+	ReportThread() {
+		std::thread([this] { Run(); }).detach();
+	}
+	void Run() {
+		::Common::HostProfile::g_muted = true;
+		::Common::ThreadUsage::NameCurrentThread("kyty-report");
+		for (;;) {
+			std::function<void()> job;
+			{
+				std::unique_lock lock(m_mutex);
+				m_ready.wait(lock, [this] { return !m_jobs.empty(); });
+				job = std::move(m_jobs.front());
+				m_jobs.pop_front();
+			}
+			job();
+		}
+	}
+
+	std::mutex                        m_mutex;
+	std::condition_variable           m_ready;
+	std::deque<std::function<void()>> m_jobs;
+};
+
 // KYTY_PERF_LOG=1: logs the emulator's frame counters every five seconds.
-void PerfLog(CommandRecorder* recorder) {
+void PerfLog(CommandRecorder* recorder, RenderContext& context) {
 	static const bool enabled = [] {
 		const char* text = std::getenv("KYTY_PERF_LOG");
 		const bool  on   = text != nullptr && *text != '\0' && *text != '0';
@@ -404,81 +518,160 @@ void PerfLog(CommandRecorder* recorder) {
 		rate[i]          = static_cast<double>(value - previous[i]) / seconds;
 		previous[i]      = value;
 	}
-	const auto at = [&](Counter counter) { return rate[static_cast<size_t>(counter)]; };
-	::Common::ThreadUsage::Log(seconds);
-	SrtAhead::Report(seconds);
+	// The counters only this thread may touch are taken here; writing the lines, and listing every
+	// thread of the machine for ThreadUsage, can happen anywhere.
+	const auto              collect_start = std::chrono::steady_clock::now();
+	std::vector<ReportPart> parts;
+	const auto              part = [&](const char* name, std::function<void()> write) {
+		parts.push_back({name, std::move(write)});
+	};
+	part("threads", [seconds] { ::Common::ThreadUsage::Log(seconds); });
+	part("tables", [seconds] { SrtAhead::Report(seconds); });
 	if (recorder != nullptr) {
-		recorder->Report(seconds);
+		part("recorder", recorder->TakeReport(seconds));
 	}
+	const auto per_second = [seconds](uint64_t count) {
+		return static_cast<double>(count) / seconds;
+	};
 	if (DrawReuse::Enabled()) {
-		const auto stats = std::exchange(DrawReuse::g_stats, {});
-		const auto log   = [seconds](const char* name, const DrawReuse::Outcome& outcome) {
-			LOGF("DrawReuse: %-8s reused %.0f/s, in full: first this frame %.0f/s, changed %.0f/s, "
-			     "after buffer writes %.0f/s\n",
-			     name, static_cast<double>(outcome.reused) / seconds,
-			     static_cast<double>(outcome.first) / seconds,
-			     static_cast<double>(outcome.changed) / seconds,
-			     static_cast<double>(outcome.buffers) / seconds);
-		};
-		log("textures", stats.textures);
-		log("colors", stats.colors);
-		log("depths", stats.depths);
-		LOGF("DrawReuse: pipelines kept %.0f/s, bound %.0f/s\n",
-		     static_cast<double>(stats.pipelines_kept) / seconds,
-		     static_cast<double>(stats.pipelines_bound) / seconds);
+		part("reuse", [per_second, stats = std::exchange(DrawReuse::g_stats, {})] {
+			const auto log = [&](const char* name, const DrawReuse::Outcome& outcome) {
+				LOGF("DrawReuse: %-8s reused %.0f/s, in full: first this frame %.0f/s, changed "
+				     "%.0f/s, after buffer writes %.0f/s\n",
+				     name, per_second(outcome.reused), per_second(outcome.first),
+				     per_second(outcome.changed), per_second(outcome.buffers));
+			};
+			log("textures", stats.textures);
+			log("colors", stats.colors);
+			log("depths", stats.depths);
+			LOGF("DrawReuse: pipelines kept %.0f/s, bound %.0f/s\n",
+			     per_second(stats.pipelines_kept), per_second(stats.pipelines_bound));
+		});
 	}
 	if (DrawReuse::ObtainMemoLevel() != 0) {
-		const auto stats = std::exchange(DrawReuse::g_obtain, {});
-		const auto rate  = [seconds](uint64_t count) { return static_cast<double>(count) / seconds; };
-		LOGF("ObtainMemo: reused %.0f/s, in full: new %.0f/s, other window %.0f/s, submitted %.0f/s, "
-		     "buffers changed %.0f/s, written %.0f/s, image range %.0f/s, wrong %.0f/s, "
-		     "reused image range %.0f/s\n",
-		     rate(stats.reused), rate(stats.fresh), rate(stats.window), rate(stats.submit),
-		     rate(stats.buffers), rate(stats.written), rate(stats.images), rate(stats.wrong),
-		     rate(stats.reused_images));
-	}
-	if (DrawReuse::BindReuseEnabled()) {
-		const auto stats = std::exchange(DrawReuse::g_binds, {});
-		const auto rate  = [seconds](uint64_t count) { return static_cast<double>(count) / seconds; };
-		LOGF("BindReuse: vertex kept %.0f/s bound %.0f/s, index kept %.0f/s bound %.0f/s, "
-		     "constants kept %.0f/s uploaded %.0f/s\n",
-		     rate(stats.vertex_kept), rate(stats.vertex_bound), rate(stats.index_kept),
-		     rate(stats.index_bound), rate(stats.uploads_kept), rate(stats.uploads));
-	}
-	if (::Common::HostProfile::Enabled()) {
-		::Common::HostProfile::Report(seconds, [](const char* name, double ms, double count) {
-			LOGF("HostProfile: %-28s %8.1f ms/s %9.0f/s\n", name, ms, count);
+		part("obtain", [rate = per_second, stats = std::exchange(DrawReuse::g_obtain, {})] {
+			LOGF("ObtainMemo: reused %.0f/s, in full: new %.0f/s, other window %.0f/s, submitted "
+			     "%.0f/s, buffers changed %.0f/s, written %.0f/s, image range %.0f/s, wrong %.0f/s, "
+			     "reused image range %.0f/s, reused later %.0f/s\n",
+			     rate(stats.reused), rate(stats.fresh), rate(stats.window), rate(stats.submit),
+			     rate(stats.buffers), rate(stats.written), rate(stats.images), rate(stats.wrong),
+			     rate(stats.reused_images), rate(stats.reused_later));
 		});
-		::Common::SleepStats::Report(
-		    seconds,
-		    [](const char* name, double count, double asked, double slept) {
-			    LOGF("SleepStats: %-9s %9.0f/s asked %8.1f ms/s slept %8.1f ms/s\n", name, count,
-			         asked, slept);
-		    },
-		    [](uint64_t address, double count, double zero) {
-			    LOGF("SleepStats: caller 0x%012" PRIx64 " %.0f/s, %.0f/s of zero length\n", address,
-			         count, zero);
-		    });
-		LOGF("SleepStats: yields %.0f/s, rests %.0f/s\n",
-		     static_cast<double>(::Common::SleepStats::g_yields.exchange(0)) / seconds,
-		     static_cast<double>(::Common::SleepStats::g_rests.exchange(0)) / seconds);
 	}
-	::Common::FaultProfile::Report(seconds);
+	part("targets",
+	     [rate = per_second, stats = std::exchange(context.GetResolveCache().color_stats, {})] {
+		     LOGF("TargetMemo: last %.0f/s, earlier %.0f/s, only metadata %.0f/s, in full: new "
+		          "%.0f/s, other window %.0f/s, images changed %.0f/s\n",
+		          rate(stats.last), rate(stats.earlier), rate(stats.clears), rate(stats.fresh),
+		          rate(stats.window), rate(stats.range));
+	     });
+	if (DrawReuse::BindReuseEnabled()) {
+		part("binds", [rate = per_second, stats = std::exchange(DrawReuse::g_binds, {})] {
+			LOGF("BindReuse: vertex kept %.0f/s bound %.0f/s, index kept %.0f/s bound %.0f/s, "
+			     "constants kept %.0f/s uploaded %.0f/s\n",
+			     rate(stats.vertex_kept), rate(stats.vertex_bound), rate(stats.index_kept),
+			     rate(stats.index_bound), rate(stats.uploads_kept), rate(stats.uploads));
+		});
+	}
+	if (BindingMemo::BufferLevel() != 0 || BindingMemo::BindLevel() != 0 ||
+	    BindingMemo::MatchLevel() != 0) {
+		part("memos", [rate = per_second, stats = std::exchange(BindingMemo::g_stats, {})] {
+			LOGF("BufferOnce: ranges kept %.0f/s, in full %.0f/s, lookups left out %.0f/s, made "
+			     "%.0f/s | bindings kept %.0f/s, in full %.0f/s, copied again %.0f/s, wrong %" PRIu64
+			     "\n",
+			     rate(stats.ranges_kept), rate(stats.ranges_full), rate(stats.finds_kept),
+			     rate(stats.finds_full), rate(stats.buffers_kept), rate(stats.buffers_full),
+			     rate(stats.copied_again), stats.buffers_wrong);
+			LOGF("BindMemo: views kept %.0f/s, in full %.0f/s, samplers kept %.0f/s, in full "
+			     "%.0f/s, wrong %" PRIu64 "\n",
+			     rate(stats.views_kept), rate(stats.views_full), rate(stats.samplers_kept),
+			     rate(stats.samplers_full), stats.binds_wrong);
+			LOGF("MatchMemo: kept %.0f/s, in full: new %.0f/s, no fingerprint %.0f/s, wrong "
+			     "%" PRIu64 "\n",
+			     rate(stats.matches_kept), rate(stats.matches_full), rate(stats.matches_unmarked),
+			     stats.matches_wrong);
+		});
+	}
+	SlowDraws::g_logged = 0;
+	if (::Common::HostProfile::Enabled()) {
+		part("scopes", [seconds] {
+			::Common::HostProfile::Report(seconds, [](const char* name, double ms, double count,
+			                                          double slow_ms, double slow) {
+				LOGF("HostProfile: %-28s %8.1f ms/s %9.0f/s, 20 us and over %8.1f ms/s %7.0f/s\n",
+				     name, ms, count, slow_ms, slow);
+			});
+		});
+		part("slow-targets", [seconds, entries = SlowTargets::Take()] {
+			SlowTargets::Report(entries, seconds);
+		});
+		part("draws", [seconds, draws = ::Common::HostProfile::TakeDraws()] {
+			::Common::HostProfile::ReportDraws(
+			    draws, [seconds](const char* kind, uint64_t count, double us,
+			                     const std::string& shares) {
+				    LOGF("DrawShares: %s draws, timed %.0f/s, %.1f us each:%s\n", kind,
+				         static_cast<double>(count) / seconds, us, shares.c_str());
+			    });
+		});
+		part("sleeps", [seconds] {
+			::Common::SleepStats::Report(
+			    seconds,
+			    [](const char* name, double count, double asked, double slept) {
+				    LOGF("SleepStats: %-9s %9.0f/s asked %8.1f ms/s slept %8.1f ms/s\n", name,
+				         count, asked, slept);
+			    },
+			    [](uint64_t address, double count, double zero) {
+				    LOGF("SleepStats: caller 0x%012" PRIx64 " %.0f/s, %.0f/s of zero length\n",
+				         address, count, zero);
+			    });
+			LOGF("SleepStats: yields %.0f/s, rests %.0f/s\n",
+			     static_cast<double>(::Common::SleepStats::g_yields.exchange(0)) / seconds,
+			     static_cast<double>(::Common::SleepStats::g_rests.exchange(0)) / seconds);
+		});
+	}
+	part("faults", [seconds] { ::Common::FaultProfile::Report(seconds); });
 	const auto frames = ::Common::FrameTiming::Take();
-	LOGF("PerfLog: flips %.1f/s, GPU thread busy %.0f ms/s, GPU waits %.0f ms/s (%.0f/s), "
-	     "present %.0f ms/s, submits %.0f/s, draws %.0f/s, dispatches %.0f/s, faults %.0f/s, "
-	     "compile %.0f ms/s, worst frame %.0f ms, hitches %u over 50 ms, %u over 100 ms\n",
-	     at(Counter::FlipsRequested), at(Counter::GpuThreadBusyNs) / 1e6,
-	     at(Counter::GpuWaitNs) / 1e6, at(Counter::GpuWaits), at(Counter::PresentNs) / 1e6,
-	     at(Counter::QueueSubmits), at(Counter::Draws), at(Counter::Dispatches),
-	     at(Counter::GpuFaults), (at(Counter::ShaderCompileNs) + at(Counter::PipelineCreateNs)) / 1e6,
-	     static_cast<double>(frames.worst_ns) / 1e6, static_cast<unsigned>(frames.over_50ms),
-	     static_cast<unsigned>(frames.over_100ms));
+	// kdiag reads this line and takes everything since the one before as its period, so it is last.
+	auto summary = [rate, frames] {
+		const auto at = [&](Counter counter) { return rate[static_cast<size_t>(counter)]; };
+		LOGF("PerfLog: flips %.1f/s, GPU thread busy %.0f ms/s, GPU waits %.0f ms/s (%.0f/s), "
+		     "present %.0f ms/s, submits %.0f/s, draws %.0f/s, dispatches %.0f/s, faults %.0f/s, "
+		     "compile %.0f ms/s, worst frame %.0f ms, hitches %u over 50 ms, %u over 100 ms, "
+		     "late %u over 17.5 ms, %u over 25 ms, %u over 33 ms\n",
+		     at(Counter::FlipsRequested), at(Counter::GpuThreadBusyNs) / 1e6,
+		     at(Counter::GpuWaitNs) / 1e6, at(Counter::GpuWaits), at(Counter::PresentNs) / 1e6,
+		     at(Counter::QueueSubmits), at(Counter::Draws), at(Counter::Dispatches),
+		     at(Counter::GpuFaults),
+		     (at(Counter::ShaderCompileNs) + at(Counter::PipelineCreateNs)) / 1e6,
+		     static_cast<double>(frames.worst_ns) / 1e6, static_cast<unsigned>(frames.over_50ms),
+		     static_cast<unsigned>(frames.over_100ms), static_cast<unsigned>(frames.over_17ms),
+		     static_cast<unsigned>(frames.over_25ms), static_cast<unsigned>(frames.over_33ms));
+	};
+	static const bool own_thread = [] {
+		const char* text = std::getenv("KYTY_REPORT_THREAD");
+		return text != nullptr && *text != '\0' && *text != '0';
+	}();
+	const auto collect_ms = MillisecondsSince(collect_start);
+	auto       write      = [parts = std::move(parts), summary = std::move(summary), collect_ms] {
+		std::string times;
+		for (const auto& [name, run]: parts) {
+			const auto start = std::chrono::steady_clock::now();
+			run();
+			times += fmt::format(" {} {:.2f}", name, MillisecondsSince(start));
+		}
+		LOGF("PerfReport: collected in %.2f ms on the GPU thread, written %s it, ms:%s\n",
+		     collect_ms, own_thread ? "beside" : "on", times.c_str());
+		summary();
+	};
+	if (own_thread) {
+		ReportThread::Get().Post(std::move(write));
+	} else {
+		write();
+	}
 }
 } // namespace
 
 void CommandScheduler::GpuTimeCollect() {
-	PerfLog(m_command.Recorder());
+	PerfLog(m_command.Recorder(), m_context);
 	if (m_gpu_time_pool == nullptr) {
 		return;
 	}
@@ -519,12 +712,24 @@ void CommandScheduler::GpuTimeCollect() {
 }
 
 namespace {
-bool GpuProfileEnabled() {
-	static const bool enabled = [] {
+// 1 marks every draw. 2 marks a run of draws to the same targets once, as "pass" with the first
+// color and the depth address in place of the shaders, so it costs little.
+uint32_t GpuProfileLevel() {
+	static const uint32_t level = [] {
 		const char* text = std::getenv("KYTY_GPU_PROFILE");
-		return text != nullptr && *text != '\0' && *text != '0';
+		return text == nullptr || *text == '\0' || *text == '0' ? 0u : *text == '2' ? 2u : 1u;
 	}();
-	return enabled;
+	return level;
+}
+// The same number of queries in all; level 2 needs few per command buffer, of many of them.
+uint32_t ProfileBlockCount() {
+	return GpuProfileLevel() == 2 ? 512u : 64u;
+}
+uint32_t ProfileQueries() {
+	return GpuProfileLevel() == 2 ? 512u : 4096u;
+}
+bool GpuProfileEnabled() {
+	return GpuProfileLevel() != 0;
 }
 } // namespace
 
@@ -536,45 +741,62 @@ void CommandScheduler::ProfileBegin() {
 	if (m_profile_pool == nullptr) {
 		vk::QueryPoolCreateInfo info {};
 		info.queryType  = vk::QueryType::eTimestamp;
-		info.queryCount = ProfileBlocks * ProfileBlockQueries;
+		info.queryCount = ProfileBlockCount() * ProfileQueries();
 		if (m_graphics.device.createQueryPool(&info, nullptr, &m_profile_pool) !=
 		    vk::Result::eSuccess) {
 			m_profile_pool = nullptr;
 			return;
 		}
-		m_profile_blocks.resize(ProfileBlocks);
+		m_profile_blocks.resize(ProfileBlockCount());
 	}
-	const auto index = m_profile_next % ProfileBlocks;
+	const auto index = m_profile_next % ProfileBlockCount();
 	auto&      block = m_profile_blocks[index];
 	if (block.tick != 0) {
 		// Every block still waits for its results; leave this command buffer unprofiled.
 		return;
 	}
-	m_command.Handle().resetQueryPool(m_profile_pool, index * ProfileBlockQueries,
-	                                  ProfileBlockQueries);
+	m_command.Handle().resetQueryPool(m_profile_pool, index * ProfileQueries(),
+	                                  ProfileQueries());
 	block.labels.clear();
 	block.used        = 0;
 	block.tick        = UINT64_MAX;
 	m_profile_current = static_cast<int32_t>(index);
 	m_command.Handle().writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, m_profile_pool,
-	                                  index * ProfileBlockQueries);
+	                                  index * ProfileQueries());
 	block.labels.push_back({"(command start)", 0, 0});
 	block.used = 1;
 }
 
 void CommandScheduler::ProfileMark(const char* kind, uint64_t shader, uint64_t secondary,
                                    uint64_t groups) {
+	if (std::exchange(m_profile_skip, false)) {
+		return;
+	}
 	if (m_profile_current < 0 || m_command.IsInvalid()) {
 		return;
 	}
 	auto& block = m_profile_blocks[m_profile_current];
-	if (block.used + 1 >= ProfileBlockQueries) {
+	if (block.used + 1 >= ProfileQueries()) {
 		return;
 	}
 	m_command.Handle().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_profile_pool,
-	                                  m_profile_current * ProfileBlockQueries + block.used);
+	                                  m_profile_current * ProfileQueries() + block.used);
 	block.labels.push_back({kind, shader, secondary, groups, g_guest_compute_queue});
 	block.used++;
+}
+
+void CommandScheduler::ProfilePass(uint64_t color, uint64_t depth) {
+	if (GpuProfileLevel() != 2) {
+		return;
+	}
+	if (m_profile_current >= 0) {
+		const auto& last = m_profile_blocks[m_profile_current].labels.back();
+		if (std::string_view {last.kind} != "pass" || last.shader != color ||
+		    last.secondary != depth) {
+			ProfileMark("pass", color, depth);
+		}
+	}
+	m_profile_skip = true;
 }
 
 void CommandScheduler::ProfileEnd() {
@@ -583,7 +805,7 @@ void CommandScheduler::ProfileEnd() {
 	}
 	auto& block = m_profile_blocks[m_profile_current];
 	m_command.Handle().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_profile_pool,
-	                                  m_profile_current * ProfileBlockQueries + block.used);
+	                                  m_profile_current * ProfileQueries() + block.used);
 	block.used++;
 }
 
@@ -602,7 +824,7 @@ void CommandScheduler::ProfileCollect(uint64_t known) {
 	}
 	std::vector<uint64_t> stamps;
 	const double          period = m_graphics.physical_device_properties.limits.timestampPeriod;
-	for (uint32_t index = 0; index < ProfileBlocks; index++) {
+	for (uint32_t index = 0; index < ProfileBlockCount(); index++) {
 		auto& block = m_profile_blocks[index];
 		if (block.tick == 0 || block.tick == UINT64_MAX || block.tick > known) {
 			continue;
@@ -610,7 +832,7 @@ void CommandScheduler::ProfileCollect(uint64_t known) {
 		stamps.assign(block.used, 0);
 		if (block.used >= 2 &&
 		    m_graphics.device.getQueryPoolResults(
-		        m_profile_pool, index * ProfileBlockQueries, block.used,
+		        m_profile_pool, index * ProfileQueries(), block.used,
 		        stamps.size() * sizeof(uint64_t), stamps.data(), sizeof(uint64_t),
 		        vk::QueryResultFlagBits::e64) == vk::Result::eSuccess) {
 			for (uint32_t i = 0; i + 1 < block.used && i < block.labels.size(); i++) {
@@ -828,11 +1050,83 @@ static bool GpuMarkersRequested() {
 	return requested;
 }
 
+void NoteStoredPipeline(vk::Pipeline pipeline) {
+	if (GpuMarkersRequested()) g_stored_pipelines.insert(PipelineHandle(pipeline));
+}
+
+void NotePipelineMade(vk::Pipeline pipeline, std::string origin) {
+	if (!GpuMarkersRequested()) return;
+	const auto       now = SteadyMicroseconds();
+	std::scoped_lock lock(g_made_mutex);
+	g_pipelines_made[PipelineHandle(pipeline)] = {now, std::move(origin)};
+}
+
+const void* PipelineFeedback::Chain(const void* next, uint32_t stages) {
+	if (!GpuMarkersRequested()) return next;
+	m_asked                            = true;
+	m_info.pNext                       = next;
+	m_info.pPipelineCreationFeedback   = &m_whole;
+	m_info.pipelineStageCreationFeedbackCount = stages <= MaxStages ? stages : 0u;
+	m_info.pPipelineStageCreationFeedbacks    = m_stages.data();
+	return &m_info;
+}
+
+std::string PipelineFeedback::Origin() const {
+	if (!m_asked) return {};
+	const auto name = [](const vk::PipelineCreationFeedback& feedback) {
+		using Flag = vk::PipelineCreationFeedbackFlagBits;
+		if (!(feedback.flags & Flag::eValid)) return "unknown";
+		return feedback.flags & Flag::eApplicationPipelineCacheHit ? "from-cache" : "not-from-cache";
+	};
+	auto text = fmt::sprintf("%s took=%.2f-ms", name(m_whole),
+	                         static_cast<double>(m_whole.duration) / 1'000'000.0);
+	for (uint32_t i = 0; i < m_info.pipelineStageCreationFeedbackCount; i++) {
+		text += fmt::sprintf("%s%s", i == 0 ? " stages=" : ",", name(m_stages[i]));
+	}
+	return text;
+}
+
 void CommandScheduler::NoteGpuPipeline(vk::Pipeline pipeline, bool joined, bool pushed) {
 	if (!GpuMarkersRequested()) return;
-	const auto handle    = reinterpret_cast<uint64_t>(static_cast<VkPipeline>(pipeline));
-	const auto first_use = m_gpu_trace_first_use.try_emplace(handle, m_gpu_trace_count).first->second;
-	m_gpu_trace_pipeline = {handle, first_use, joined, pushed};
+	const auto handle        = PipelineHandle(pipeline);
+	const auto [found, is_new] = m_gpu_trace_first_use.try_emplace(handle);
+	auto& first              = found->second;
+	if (is_new) {
+		first.record = m_gpu_trace_count.load();
+		std::scoped_lock lock(g_made_mutex);
+		if (const auto made = g_pipelines_made.find(handle); made != g_pipelines_made.end()) {
+			first.made_us = made->second.time_us;
+		}
+	}
+	m_gpu_trace_pipeline = {handle, first.record, joined, pushed,
+	                        g_stored_pipelines.contains(handle),
+	                        first.made_us >= 0 ? SteadyMicroseconds() - first.made_us : -1};
+}
+
+void CommandScheduler::WaitForNewPipeline(vk::Pipeline pipeline, NewPipeline use) {
+	static const uint32_t requested = [] {
+		const char* text = std::getenv("KYTY_NEW_PIPELINE_WAIT");
+		return text != nullptr ? static_cast<uint32_t>(std::strtoul(text, nullptr, 10)) : 0u;
+	}();
+	if ((requested & static_cast<uint32_t>(use)) == 0 || !pipeline ||
+	    !m_waited_pipelines.insert(PipelineHandle(pipeline)).second) {
+		return;
+	}
+	const auto begin = SteadyMicroseconds();
+	Wait(CurrentTick());
+	const auto end = SteadyMicroseconds();
+
+	static uint64_t waits     = 0;
+	static int64_t  waited_us = 0, longest_us = 0, logged_us = 0;
+	waits++;
+	waited_us += end - begin;
+	longest_us = std::max(longest_us, end - begin);
+	if (end - logged_us >= 5'000'000) {
+		logged_us = end;
+		LOGF("NewPipelineWait: %" PRIu64 " waits so far, %.1f ms together, longest %.1f ms\n",
+		     waits, static_cast<double>(waited_us) / 1000.0,
+		     static_cast<double>(longest_us) / 1000.0);
+	}
 }
 
 void CommandScheduler::MarkGpuWork(const char* kind, uint64_t shader, uint64_t secondary,
@@ -943,8 +1237,9 @@ static void LogDeviceFault(const GraphicContext& graphics) {
 }
 
 void CommandScheduler::DumpGpuWork(uint64_t failed_tick, uint64_t completed_tick) const {
-	const uint64_t count = std::min<uint64_t>(m_gpu_trace_count, GpuTraceCapacity);
-	const uint64_t begin = m_gpu_trace_count - count;
+	const uint64_t recorded = m_gpu_trace_count;
+	const uint64_t count    = std::min<uint64_t>(recorded, GpuTraceCapacity);
+	const uint64_t begin    = recorded - count;
 	// Markers hold the low 32 bits of a record count.
 	uint32_t reached = 0, finished = 0;
 	if (m_gpu_markers != nullptr) {
@@ -952,18 +1247,18 @@ void CommandScheduler::DumpGpuWork(uint64_t failed_tick, uint64_t completed_tick
 		std::memcpy(&reached, m_gpu_markers->Mapped().data(), 4u);
 		std::memcpy(&finished, m_gpu_markers->Mapped().data() + 4u, 4u);
 		Log::WriteToConsoleAndLog(fmt::sprintf(
-		    "GPU MARKERS: recorded=%" PRIu64 " reached=%u finished=%u\n", m_gpu_trace_count, reached,
+		    "GPU MARKERS: recorded=%" PRIu64 " reached=%u finished=%u\n", recorded, reached,
 		    finished));
 	}
 	uint64_t pending = begin;
-	while (pending < m_gpu_trace_count &&
+	while (pending < recorded &&
 	       m_gpu_trace[pending % GpuTraceCapacity].tick <= completed_tick) {
 		++pending;
 	}
 	Log::WriteToConsoleAndLog(fmt::sprintf(
 	    "GPU TRACE: failed_tick=%" PRIu64 " last_known_completed=%" PRIu64
 	    " retained=%" PRIu64 " pending_records=%" PRIu64 "\n",
-	    failed_tick, completed_tick, count, m_gpu_trace_count - pending));
+	    failed_tick, completed_tick, count, recorded - pending));
 	const auto emit = [&](uint64_t i) {
 		const auto& e = m_gpu_trace[i % GpuTraceCapacity];
 		std::string groups;
@@ -995,6 +1290,15 @@ void CommandScheduler::DumpGpuWork(uint64_t failed_tick, uint64_t completed_tick
 			groups += p.first_use == i
 			              ? std::string(" NEW")
 			              : fmt::sprintf(" first-used=%" PRIu64 "-jobs-ago", i - p.first_use);
+			if (p.age_us >= 0) {
+				groups += fmt::sprintf(" made=%.1f-ms-before", static_cast<double>(p.age_us) / 1000.0);
+			}
+			if (p.stored) groups += " from-store";
+			std::scoped_lock lock(g_made_mutex);
+			if (const auto made = g_pipelines_made.find(p.handle);
+			    made != g_pipelines_made.end() && !made->second.origin.empty()) {
+				groups += " code=" + made->second.origin;
+			}
 		}
 		Log::WriteToConsoleAndLog(fmt::sprintf(
 		    "GPU TRACE: tick=%" PRIu64 " %s shader=0x%016" PRIx64
@@ -1005,14 +1309,29 @@ void CommandScheduler::DumpGpuWork(uint64_t failed_tick, uint64_t completed_tick
 	// Include context immediately before the last observed completion, then the first
 	// outstanding commands and the newest commands. Never flood the crash log.
 	const uint64_t first = pending - std::min<uint64_t>(pending - begin, 16);
-	const uint64_t end = std::min<uint64_t>(m_gpu_trace_count, pending + 256);
+	const uint64_t end = std::min<uint64_t>(recorded, pending + 256);
 	for (uint64_t i = first; i < end; ++i) emit(i);
-	const uint64_t tail = m_gpu_trace_count - std::min<uint64_t>(count, 256);
+	const uint64_t tail = recorded - std::min<uint64_t>(count, 256);
 	if (tail > end) {
 		Log::WriteToConsoleAndLog("GPU TRACE: intervening records omitted\n");
 	}
-	for (uint64_t i = std::max(tail, end); i < m_gpu_trace_count; ++i) emit(i);
+	for (uint64_t i = std::max(tail, end); i < recorded; ++i) emit(i);
 	Log::WriteToConsoleAndLog("GPU TRACE: end (recorded commands, not proof of execution)\n");
+}
+
+void CommandScheduler::ReportDeviceLost(std::string_view error) {
+	// Another thread's fatal error must not end the process while the dump is being written.
+	static std::recursive_timed_mutex            mutex;
+	static bool                                  reported = false;
+	std::unique_lock<std::recursive_timed_mutex> lock(mutex, std::chrono::seconds {10});
+	if (!lock || reported || error.find("DeviceLost") == std::string_view::npos) return;
+	reported = true;
+	Log::WriteToConsoleAndLog(fmt::format("GPU LOST: first noticed by: {}\n", error));
+	std::scoped_lock schedulers(g_schedulers_mutex);
+	for (const auto* scheduler: g_schedulers) {
+		scheduler->DumpGpuWork(scheduler->CurrentTick() - 1, scheduler->m_master.KnownGpuTick());
+	}
+	if (!g_schedulers.empty()) LogDeviceFault(g_schedulers.front()->m_graphics);
 }
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
@@ -1021,49 +1340,59 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	m_command.EndRendering();
 	if (m_gpu_time_pool != nullptr &&
 	    m_gpu_time_ticks[m_gpu_time_slot % GpuTimeSlots] == UINT64_MAX) {
-		m_command.Handle().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
-		                                  m_gpu_time_pool,
-		                                  (m_gpu_time_slot % GpuTimeSlots) * 2u + 1u);
+		OwnStream().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_gpu_time_pool,
+		                           (m_gpu_time_slot % GpuTimeSlots) * 2u + 1u);
 	}
 	if (MappedGuestBuffers() || ZeroCopyRequested()) {
 		// Device writes reach mapped VRAM and imported guest memory only through a host-domain
 		// dependency.
 		const vk::MemoryBarrier host_barrier {.srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
 		                                      .dstAccessMask = vk::AccessFlagBits::eHostRead};
-		m_command.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-		                                   vk::PipelineStageFlagBits::eHost, {}, 1, &host_barrier,
-		                                   0, nullptr, 0, nullptr);
+		OwnStream().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+		                            vk::PipelineStageFlagBits::eHost, {}, 1, &host_barrier, 0,
+		                            nullptr, 0, nullptr);
 	}
 	ProfileEnd();
-	m_command.End();
+	const bool queued = QueuesSubmissions();
+	m_command.End(queued);
 	const auto buffer   = m_command.m_buffer;
 	auto&      graphics = m_graphics;
 	EXIT_IF(graphics.queue == nullptr);
 
-	vk::Result result;
+	vk::Result result = vk::Result::eSuccess;
 	uint64_t   tick;
-	{
+	if (queued) {
+		// The tick is given out here, so everything that waits for it can do so before the driver
+		// has the command buffer. Other users of the queue wait for the submission itself first
+		// (WaitForQueuedSubmissions).
+		tick = m_master.NextTick();
+		submit.AddSignal(m_master.Handle(), tick);
+		graphics.submissions_queued.fetch_add(1, std::memory_order_release);
+		auto* const recorder = m_command.Recorder();
+		recorder->Push([this, recorder, buffer, submit, tick](vk::CommandBuffer /*target*/) {
+			const auto start = std::chrono::steady_clock::now();
+			vk::Result submitted;
+			{
+				Common::LockGuard lock(m_graphics.queue_mutex);
+				submitted = SubmitToQueue(buffer, submit);
+			}
+			if (submitted != vk::Result::eSuccess) {
+				EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(submitted).c_str(),
+				     tick);
+			}
+			m_graphics.submissions_done.fetch_add(1, std::memory_order_release);
+			recorder->NoteSubmission(static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(
+			        std::chrono::steady_clock::now() - start)
+			        .count()));
+		});
+		recorder->Publish();
+	} else {
+		graphics.WaitForQueuedSubmissions();
 		Common::LockGuard lock(graphics.queue_mutex);
 		tick = m_master.NextTick();
 		submit.AddSignal(m_master.Handle(), tick);
-
-		vk::TimelineSemaphoreSubmitInfo timeline_info {};
-		timeline_info.waitSemaphoreValueCount   = submit.num_wait_semaphores;
-		timeline_info.pWaitSemaphoreValues      = submit.wait_ticks.data();
-		timeline_info.signalSemaphoreValueCount = submit.num_signal_semaphores;
-		timeline_info.pSignalSemaphoreValues    = submit.signal_ticks.data();
-
-		vk::SubmitInfo submit_info {};
-		submit_info.pNext                = &timeline_info;
-		submit_info.waitSemaphoreCount   = submit.num_wait_semaphores;
-		submit_info.pWaitSemaphores      = submit.wait_semaphores.data();
-		submit_info.pWaitDstStageMask    = submit.wait_stages.data();
-		submit_info.commandBufferCount   = 1;
-		submit_info.pCommandBuffers      = &buffer;
-		submit_info.signalSemaphoreCount = submit.num_signal_semaphores;
-		submit_info.pSignalSemaphores    = submit.signal_semaphores.data();
-
-		result = graphics.queue.submit(1, &submit_info, nullptr);
+		result = SubmitToQueue(buffer, submit);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
 	GpuTimeEnd(tick);
@@ -1071,15 +1400,36 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	GpuTimeCollect();
 
 	if (result != vk::Result::eSuccess) {
-		if (result == vk::Result::eErrorDeviceLost) {
-			DumpGpuWork(tick, m_master.KnownGpuTick());
-			LogDeviceFault(m_graphics);
-		}
 		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
 	}
 
 	m_command.m_buffer = nullptr;
 	return tick;
+}
+
+bool CommandScheduler::QueuesSubmissions() const {
+	return m_rendering_thread && m_command.Recorder() != nullptr &&
+	       DrawFeatures::On(DrawFeatures::SubmitThread);
+}
+
+vk::Result CommandScheduler::SubmitToQueue(vk::CommandBuffer buffer, const SubmitInfo& submit) const {
+	vk::TimelineSemaphoreSubmitInfo timeline_info {};
+	timeline_info.waitSemaphoreValueCount   = submit.num_wait_semaphores;
+	timeline_info.pWaitSemaphoreValues      = submit.wait_ticks.data();
+	timeline_info.signalSemaphoreValueCount = submit.num_signal_semaphores;
+	timeline_info.pSignalSemaphoreValues    = submit.signal_ticks.data();
+
+	vk::SubmitInfo submit_info {};
+	submit_info.pNext                = &timeline_info;
+	submit_info.waitSemaphoreCount   = submit.num_wait_semaphores;
+	submit_info.pWaitSemaphores      = submit.wait_semaphores.data();
+	submit_info.pWaitDstStageMask    = submit.wait_stages.data();
+	submit_info.commandBufferCount   = 1;
+	submit_info.pCommandBuffers      = &buffer;
+	submit_info.signalSemaphoreCount = submit.num_signal_semaphores;
+	submit_info.pSignalSemaphores    = submit.signal_semaphores.data();
+
+	return m_graphics.queue.submit(1, &submit_info, nullptr);
 }
 
 void CommandScheduler::BeginNext() {
