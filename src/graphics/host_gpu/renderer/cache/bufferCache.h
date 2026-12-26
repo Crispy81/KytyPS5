@@ -333,25 +333,29 @@ private:
 	static constexpr uint32_t STREAM_COPY_BITS = 10;
 
 	// KYTY_OBTAIN_MEMO: the answer ObtainBuffer gave for a range that was read, and the state it
-	// holds in.
-	struct Obtained {
-		uint64_t vaddr       = 0;
-		uint64_t size        = 0;
-		Buffer*  buffer      = nullptr;
-		uint64_t offset      = 0;
-		uint64_t window      = 0;
-		uint64_t guest_epoch = 0;
-		uint64_t tick        = 0;
-		uint64_t buffers     = 0; // m_buffer_changes
-		uint64_t position    = 0; // For a stream copy.
-		uint64_t writes      = 0; // The same: the dirty generation.
+	// holds in. One cache line: the counters are the low halves of the real ones. Ranges and
+	// offsets of 4 GiB and more are not remembered.
+	struct alignas(64) Obtained {
 		// Whether an image lay over the range when `registrations` images had been registered.
 		enum class Images : uint8_t { Unknown, None, Some };
-		Images   images        = Images::Unknown;
-		uint64_t registrations = 0;
-		uint64_t owned = ~uint64_t {0}; // m_buffer_changes when a guest buffer held the range.
+		uint64_t vaddr         = 0;
+		Buffer*  buffer        = nullptr;
+		uint64_t position      = 0; // For a stream copy.
+		uint32_t size          = 0;
+		uint32_t offset        = 0;
+		uint32_t window        = 0;
+		uint32_t guest_epoch   = 0;
+		uint32_t tick          = 0;
+		uint32_t buffers       = 0; // m_buffer_changes
+		uint32_t writes        = 0; // For a stream copy: the dirty generation.
+		uint32_t registrations = 0;
+		uint32_t owned  = UINT32_MAX; // m_buffer_changes when a guest buffer held the range.
+		Images   images = Images::Unknown;
 	};
-	static constexpr uint32_t OBTAINED_BITS = 12;
+	static_assert(sizeof(Obtained) == 64);
+	static constexpr uint32_t OBTAINED_BITS     = 12;
+	static constexpr uint32_t BIG_OBTAINED_BITS = 16; // KYTY_BIG_TABLE
+	[[nodiscard]] static uint32_t Low(uint64_t value) { return static_cast<uint32_t>(value); }
 	[[nodiscard]] Obtained& ObtainedSlot(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] static uint64_t ImageReadMin();
 	std::pair<Buffer*, uint64_t> ObtainBufferFull(uint64_t vaddr, uint64_t size, bool is_written,

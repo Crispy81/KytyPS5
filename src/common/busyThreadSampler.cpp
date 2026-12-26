@@ -23,6 +23,7 @@
 #include <iterator>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -443,7 +444,112 @@ void Run(DWORD gpu_thread) {
 	}
 }
 
+// Reads one thread and lists where it was: by function, by function with its callers, and by the
+// code within the functions.
+void RunOne(HANDLE thread, uint32_t seconds) {
+	constexpr size_t   Listed   = 80;
+	constexpr uint64_t CodeStep = 32;
+	::Common::HostException::BypassHandlerOnThisThread();
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+	Names                                     names;
+	std::unordered_map<std::string, uint64_t> functions;
+	std::unordered_map<std::string, uint64_t> places;
+	std::unordered_map<uint64_t, uint64_t>    code;
+	uint64_t                                  total = 0;
+	StackCopy                                 stack;
+	HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+	                                      TIMER_ALL_ACCESS);
+	const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+	while (std::chrono::steady_clock::now() < end) {
+		if (timer != nullptr) {
+			LARGE_INTEGER due {};
+			due.QuadPart = -10000; // 1 ms
+			SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+			WaitForSingleObject(timer, INFINITE);
+		} else {
+			Sleep(1);
+		}
+		// Until ResumeThread this thread may take no lock, the heap's included.
+		if (SuspendThread(thread) == static_cast<DWORD>(-1)) {
+			break;
+		}
+		CONTEXT context {};
+		context.ContextFlags = CONTEXT_CONTROL;
+		const bool   ok      = GetThreadContext(thread, &context) != 0;
+		const size_t words =
+		    ok ? Copy(context.Rsp & ~uint64_t {7}, stack.data(), sizeof(stack)) / 8u : 0;
+		ResumeThread(thread);
+		if (!ok || context.Rip == 0) {
+			continue;
+		}
+		total++;
+		auto place = names.Describe(context.Rip);
+		functions[place]++;
+		uint64_t last = 0;
+		if (names.InExe(context.Rip)) {
+			code[context.Rip & ~(CodeStep - 1u)]++;
+			last = names.ExeFunction(context.Rip);
+		}
+		// Return addresses, plus the odd stale one.
+		size_t callers = 0;
+		for (size_t i = 0; i < words && callers < MaxCallers; i++) {
+			if (!names.InExe(stack[i])) {
+				continue;
+			}
+			DWORD64    base     = 0;
+			const auto function = names.ExeFunction(stack[i]);
+			if (function == last || RtlLookupFunctionEntry(stack[i], &base, nullptr) == nullptr) {
+				continue;
+			}
+			last = function;
+			char text[32];
+			std::snprintf(text, sizeof(text), " < 0x%" PRIx64, function);
+			place += text;
+			callers++;
+		}
+		places[place]++;
+	}
+	if (timer != nullptr) {
+		CloseHandle(timer);
+	}
+	CloseHandle(thread);
+
+	const auto list = [&](const char* kind, const auto& counts, const auto& describe) {
+		using Item = typename std::remove_cvref_t<decltype(counts)>::value_type;
+		std::vector<const Item*> sorted;
+		sorted.reserve(counts.size());
+		for (const auto& item: counts) sorted.push_back(&item);
+		std::ranges::sort(sorted, [](const Item* a, const Item* b) { return a->second > b->second; });
+		for (size_t i = 0; i < std::min(Listed, sorted.size()); i++) {
+			LOGF("ThreadSampler: %s %.2f%% %s\n", kind,
+			     100.0 * static_cast<double>(sorted[i]->second) / static_cast<double>(total),
+			     describe(sorted[i]->first).c_str());
+		}
+	};
+	LOGF("ThreadSampler: %" PRIu64 " samples in %u s\n", total, seconds);
+	const auto same = [](const std::string& name) { return name; };
+	list("function", functions, same);
+	list("callers", places, same);
+	const auto base = reinterpret_cast<uint64_t>(GetModuleHandleA(nullptr));
+	list("code", code, [&](uint64_t address) {
+		char text[64];
+		std::snprintf(text, sizeof(text), "0x%" PRIx64 " in fn 0x%" PRIx64, address - base,
+		              names.ExeFunction(address));
+		return std::string(text);
+	});
+	LOGF("ThreadSampler: end\n");
+}
+
 } // namespace
+
+void SampleCurrentThread(uint32_t seconds) {
+	HANDLE thread =
+	    OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE,
+	               GetCurrentThreadId());
+	if (thread != nullptr) {
+		std::thread(RunOne, thread, seconds).detach();
+	}
+}
 
 void Start() {
 	const char* text = std::getenv("KYTY_SAMPLE_BUSY");
@@ -459,6 +565,7 @@ void Start() {
 #else
 
 void Start() {}
+void SampleCurrentThread(uint32_t) {}
 
 #endif
 

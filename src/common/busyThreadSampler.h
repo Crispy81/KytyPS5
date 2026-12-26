@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 // KYTY_SAMPLE_BUSY=1: what the busiest threads execute. Every millisecond one of the 16 threads
 // using the most CPU is read, in turn; every ten seconds the log lists where they were: guest
 // code by address, emulator code by function, system calls by name, each with the emulator
@@ -11,5 +13,9 @@ namespace Common::BusyThreadSampler {
 
 // Call from the GPU thread.
 void Start();
+
+// Reads only the calling thread, every millisecond for that long, then lists the functions it
+// spent its time in ("ThreadSampler:").
+void SampleCurrentThread(uint32_t seconds);
 
 } // namespace Common::BusyThreadSampler

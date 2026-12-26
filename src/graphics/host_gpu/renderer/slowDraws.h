@@ -42,6 +42,7 @@ inline constexpr std::array<const char*, StepCount> StepNames {
 struct Current {
 	uint64_t                        begin = 0;
 	uint64_t                        last  = 0;
+	bool                            timed = false; // Its steps too.
 	std::array<uint64_t, StepCount> steps {};
 	uint64_t                        wait_ns     = 0; // The counters at the start.
 	uint64_t                        compile_ns  = 0;
@@ -78,7 +79,7 @@ inline void Measure(uint64_t ticks) {
 
 // The step ends here.
 inline void Mark(Step step) {
-	if (g_current.begin != 0) {
+	if (g_current.timed) {
 		const auto now = Ticks();
 		g_current.steps[step] += now - g_current.last;
 		g_current.last = now;
@@ -103,8 +104,16 @@ public:
 		if (g_rate.ns == 0.0) {
 			Measure(now);
 		}
+		if (::Common::HostProfile::g_lean.load(std::memory_order_relaxed)) {
+			// Only how long it takes as a whole.
+			g_current.begin                            = now;
+			g_current.timed                            = false;
+			::Common::HostProfile::g_long_scopes.count = 0;
+			return;
+		}
 		g_current             = {};
 		g_current.begin       = now;
+		g_current.timed       = true;
 		::Common::HostProfile::g_long_scopes.count = 0;
 		g_current.last        = now;
 		g_current.wait_ns     = ::Common::DebugCounters::Get(Counter::GpuWaitNs);
@@ -115,13 +124,18 @@ public:
 		if (g_current.begin == 0) {
 			return;
 		}
-		Mark(Rest);
+		if (g_current.timed) {
+			Mark(Rest);
+		} else {
+			g_current.last = Ticks();
+		}
 		const auto total = static_cast<double>(g_current.last - g_current.begin) * g_rate.ns;
 		if (total >= SlowNs && g_logged < MostLogged) {
 			g_logged++;
 			Write(total);
 		}
 		g_current.begin = 0;
+		g_current.timed = false;
 	}
 	Draw(const Draw&)            = delete;
 	Draw& operator=(const Draw&) = delete;
@@ -131,10 +145,12 @@ private:
 		using ::Common::DebugCounters::Counter;
 		std::array<double, StepCount> ms {};
 		for (uint32_t i = 0; i < StepCount; i++) {
-			ms[i] = static_cast<double>(g_current.steps[i]) * g_rate.ns / 1e6;
+			ms[i] = g_current.timed ? static_cast<double>(g_current.steps[i]) * g_rate.ns / 1e6 : 0.0;
 		}
 		const auto since = [](Counter counter, uint64_t before) {
-			return static_cast<double>(::Common::DebugCounters::Get(counter) - before) / 1e6;
+			return g_current.timed
+			           ? static_cast<double>(::Common::DebugCounters::Get(counter) - before) / 1e6
+			           : 0.0;
 		};
 		std::string inside;
 		const auto& scopes = ::Common::HostProfile::g_long_scopes;

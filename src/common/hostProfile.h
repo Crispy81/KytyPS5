@@ -24,6 +24,7 @@ struct Slot {
 	std::atomic<uint64_t> count {0};
 	bool                  light   = false; // Also timed at level 2.
 	bool                  sampled = false; // Timed at level 2 in one draw of SampleEvery.
+	bool                  busy    = false; // Light, but entered in every draw: see g_lean.
 	// Of the sums, the calls of SlowNs or more: few dear calls or many cheap ones.
 	std::atomic<uint64_t> slow_ns {0};
 	std::atomic<uint64_t> slow_count {0};
@@ -44,18 +45,24 @@ namespace Detail {
 inline std::array<Slot, MaxSlots> g_slots {};
 inline std::atomic<size_t>        g_slot_count {0};
 inline std::mutex                 g_mutex;
+inline std::atomic<int>           g_level {-1}; // Not read yet.
+
+inline int ReadLevel() {
+	const char* text  = std::getenv("KYTY_HOST_PROFILE");
+	const int   level = text == nullptr || *text == '\0' || *text == '0' ? 0 : *text == '2' ? 2 : 1;
+	g_level.store(level, std::memory_order_relaxed);
+	return level;
+}
 } // namespace Detail
+
+// At level 2, leaves out what is timed in every draw and the sampled draws. Changes while the
+// emulator runs (KYTY_LEAN_MEASURE).
+inline std::atomic<bool> g_lean {false};
 
 // 0 off, 1 every scope, 2 the light ones.
 [[nodiscard]] inline int Level() {
-	static const int level = [] {
-		const char* text = std::getenv("KYTY_HOST_PROFILE");
-		if (text == nullptr || *text == '\0' || *text == '0') {
-			return 0;
-		}
-		return *text == '2' ? 2 : 1;
-	}();
-	return level;
+	const int level = Detail::g_level.load(std::memory_order_relaxed);
+	return level >= 0 ? level : Detail::ReadLevel();
 }
 
 // Reports are wanted.
@@ -90,6 +97,10 @@ inline std::mutex                 g_mutex;
 	return false;
 }
 
+[[nodiscard]] constexpr bool IsBusy(std::string_view name) {
+	return name == "draw" || name == "copy.guest-memory";
+}
+
 // The parts of a draw: too many to time each one of all draws.
 [[nodiscard]] constexpr bool IsSampled(std::string_view name) {
 	constexpr std::array<std::string_view, 27> names {
@@ -119,6 +130,7 @@ inline std::mutex                 g_mutex;
 	Detail::g_slots[index].name    = name;
 	Detail::g_slots[index].light   = IsLight(name);
 	Detail::g_slots[index].sampled = IsSampled(name);
+	Detail::g_slots[index].busy    = IsBusy(name);
 	Detail::g_slot_count.store(index + 1, std::memory_order_release);
 	return &Detail::g_slots[index];
 }
@@ -156,7 +168,7 @@ inline DrawShares g_dear_draws;
 class SampledDraw {
 public:
 	SampledDraw() {
-		if (Level() == 2) {
+		if (Level() == 2 && !g_lean.load(std::memory_order_relaxed)) {
 			static thread_local uint32_t draws = 0;
 			g_sampling                         = ++draws % SampleEvery == 0;
 			if (g_sampling) {
@@ -238,8 +250,11 @@ public:
 private:
 	[[nodiscard]] static bool Wanted(const Slot* slot) {
 		const auto level = Level();
-		return level == 1 || (level == 2 && slot != nullptr &&
-		                      (slot->light || (slot->sampled && g_sampling)));
+		if (level != 2 || slot == nullptr) {
+			return level == 1;
+		}
+		return slot->light ? !slot->busy || !g_lean.load(std::memory_order_relaxed)
+		                   : slot->sampled && g_sampling;
 	}
 
 	Slot*                                 m_slot;

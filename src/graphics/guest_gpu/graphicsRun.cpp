@@ -1108,6 +1108,7 @@ public:
 	[[nodiscard]] static bool Sample() {
 		static uint32_t packets = 0; // GPU thread.
 		return ::Common::HostProfile::Level() == 2 &&
+		       !::Common::HostProfile::g_lean.load(std::memory_order_relaxed) &&
 		       ++packets % ::Common::HostProfile::SampleEvery == 0;
 	}
 	// loop: when the turn of the packet loop began, for what it does outside the handlers.

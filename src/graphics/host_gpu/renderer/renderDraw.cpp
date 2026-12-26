@@ -23,6 +23,7 @@
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/drawFeatures.h"
 #include "graphics/host_gpu/renderer/drawReuse.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
@@ -1015,6 +1016,8 @@ static void NoteExecutedDraw(const CommandBuffer& buffer, const DrawCallInfo& dr
 
 void RenderExecutor::ReportLostDraws() {
 	if (!DropLogEnabled()) return;
+	static uint32_t draws = 0; // GPU thread.
+	if (DrawFeatures::On(DrawFeatures::LeanMeasure) && ++draws % 1024u != 0) return;
 	auto&      lost = GetLostDraws();
 	const auto now  = std::chrono::steady_clock::now();
 	if (now < lost.next_report) return;
@@ -2011,7 +2014,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	NoteExecutedDraw(buffer, draw);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
-	if (::Common::FreezeTrace::Enabled()) {
+	if (::Common::FreezeTrace::Enabled() && !DrawFeatures::On(DrawFeatures::LeanMeasure)) {
 		NoteDrawForBreakdown(buffer, draw, state, m_targets, emit, index_source.address);
 	}
 
@@ -2055,7 +2058,34 @@ static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig&        
 	return DrawEmitInfo {vertex_offset + first_vertex, instance_offset};
 }
 
+// A reset state for the next draw. It is several KiB, and all but a tessellated draw use only the
+// first of its three vertex stages. GPU thread, one draw at a time.
+static DrawRenderState& NextDrawState(const HW::UserConfig& ucfg, const DrawIndirectArgs& indirect) {
+	static DrawRenderState state;
+	static bool            used_stages = false; // The other two.
+	if (used_stages || !DrawFeatures::On(DrawFeatures::KeepDrawState)) {
+		std::destroy_at(&state);
+		::new (static_cast<void*>(&state)) DrawRenderState {};
+	} else {
+		auto& vertex = state.vertex_info[0];
+		auto& pixel  = state.ps_input_info;
+		std::destroy_at(&vertex);
+		::new (static_cast<void*>(&vertex)) ShaderVertexInputInfo {};
+		std::destroy_at(&pixel);
+		::new (static_cast<void*>(&pixel)) ShaderPixelInputInfo {};
+		state.mrt_mask                 = 0;
+		state.topology                 = vk::PrimitiveTopology::ePointList;
+		state.primitive_restart_enable = false;
+		state.ps_active                = false;
+	}
+	used_stages            = ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch;
+	state.indirect_offsets = indirect.offsets;
+	state.indirect_draw    = indirect.address != 0;
+	return state;
+}
+
 bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args) {
+	DrawFeatures::OnDraw();
 	if (auto* spec_guard = m_context.GetBufferCache().GetSpecGuard(); spec_guard != nullptr) {
 		spec_guard->BeginWork();
 	}
@@ -2105,8 +2135,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 
 	hw_check(buffer);
 
-	DrawRenderState state {.indirect_offsets = args.indirect.offsets,
-	                       .indirect_draw    = args.indirect.address != 0};
+	auto& state = NextDrawState(ucfg, args.indirect);
 	if (!GetDrawTopology(ucfg, state.topology)) {
 		return true;
 	}
@@ -2154,6 +2183,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
+	DrawFeatures::OnDraw();
 	if (auto* spec_guard = m_context.GetBufferCache().GetSpecGuard(); spec_guard != nullptr) {
 		spec_guard->BeginWork();
 	}
@@ -2201,8 +2231,7 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 
 	const DrawCallInfo draw {false, args.vertex_count, args.instance_count};
 
-	DrawRenderState state {.indirect_offsets = args.indirect.offsets,
-	                       .indirect_draw    = args.indirect.address != 0};
+	auto& state = NextDrawState(ucfg, args.indirect);
 	if (!GetDrawTopology(ucfg, state.topology)) {
 		ResetBindings();
 		return true;

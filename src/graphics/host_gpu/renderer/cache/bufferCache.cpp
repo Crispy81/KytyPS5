@@ -17,6 +17,7 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/cache/traceCapture.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/drawFeatures.h"
 #include "graphics/host_gpu/renderer/drawReuse.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -3261,36 +3262,39 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	bool       later = false;
 	const bool same  = last.buffer != nullptr && last.vaddr == vaddr && last.size == size;
 	using Images     = Obtained::Images;
-	const auto registrations = m_texture_cache.Registrations();
+	const auto registrations = Low(m_texture_cache.Registrations());
+	const auto window        = Low(m_draw_window);
+	const auto guest_epoch   = Low(m_guest_epoch);
+	const auto host_tick     = Low(m_scheduler.CurrentTick());
 	if (same && image_read && last.images == Images::Some && last.registrations == registrations) {
 		stats.images++;
 		return ObtainBufferFull(vaddr, size, is_written, is_texel_buffer, id);
 	}
-	if (level >= 5 && same && last.buffer != &m_stream_buffer && last.buffers == m_buffer_changes &&
-	    (last.window != m_draw_window || last.guest_epoch != m_guest_epoch ||
-	     last.tick != m_scheduler.CurrentTick()) &&
+	if (level >= 5 && same && last.buffer != &m_stream_buffer &&
+	    last.buffers == Low(m_buffer_changes) &&
+	    (last.window != window || last.guest_epoch != guest_epoch || last.tick != host_tick) &&
 	    // With no CPU bytes to upload, the full path finds the same buffer and leaves it alone.
 	    !m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
-		last.window      = m_draw_window;
-		last.guest_epoch = m_guest_epoch;
-		last.tick        = m_scheduler.CurrentTick();
+		last.window      = window;
+		last.guest_epoch = guest_epoch;
+		last.tick        = host_tick;
 		later            = true;
 	}
 	if (!same) {
 		stats.fresh++;
-	} else if (last.window != m_draw_window || last.guest_epoch != m_guest_epoch) {
+	} else if (last.window != window || last.guest_epoch != guest_epoch) {
 		stats.window++;
-	} else if (last.tick != m_scheduler.CurrentTick()) {
+	} else if (last.tick != host_tick) {
 		stats.submit++;
 	} else if (image_read ? last.images != Images::None || last.registrations != registrations
 	                      : last.images == Images::Some) {
 		stats.images++;
-	} else if (last.buffers != m_buffer_changes ||
+	} else if (last.buffers != Low(m_buffer_changes) ||
 	           (last.buffer == &m_stream_buffer &&
 	            // A copy taken at bind time ends when the ring comes near it, or when a shader may
 	            // have written the range since.
 	            (m_stream_buffer.Position() - last.position > m_stream_buffer.Size() / 8 ||
-	             last.writes != DirtyGeneration()))) {
+	             last.writes != Low(DirtyGeneration())))) {
 		stats.buffers++;
 	} else {
 		known = true;
@@ -3310,30 +3314,34 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		(right ? stats.reused : stats.wrong)++;
 		stats.reused_images += right && image_read ? 1u : 0u;
 	}
+	if (((size | result.second) >> 32u) != 0) {
+		last = {};
+		return result;
+	}
 	auto       images     = Images::Unknown;
-	const auto registered = m_texture_cache.Registrations();
+	const auto registered = Low(m_texture_cache.Registrations());
 	if (same && last.registrations == registered && last.images != Images::Unknown) {
 		images = last.images;
 	} else if (image_read && !m_texture_cache.LockHeldByCurrentThread()) {
 		images = m_texture_cache.IsRegionRegistered(vaddr, size) ? Images::Some : Images::None;
 	}
-	const auto owned = result.first != &m_stream_buffer                ? m_buffer_changes
+	const auto owned = result.first != &m_stream_buffer           ? Low(m_buffer_changes)
 	                   : last.vaddr == vaddr && last.size == size ? last.owned
-	                                                              : ~uint64_t {0};
+	                                                              : UINT32_MAX;
 	// The state after the lookup: it may have made a buffer or submitted.
-	last = {.vaddr       = vaddr,
-	        .size        = size,
-	        .buffer      = result.first,
-	        .offset      = result.second,
-	        .window      = m_draw_window,
-	        .guest_epoch = m_guest_epoch,
-	        .tick        = m_scheduler.CurrentTick(),
-	        .buffers     = m_buffer_changes,
-	        .position    = m_stream_buffer.Position(),
-	        .writes      = DirtyGeneration(),
-	        .images      = images,
+	last = {.vaddr         = vaddr,
+	        .buffer        = result.first,
+	        .position      = m_stream_buffer.Position(),
+	        .size          = Low(size),
+	        .offset        = Low(result.second),
+	        .window        = Low(m_draw_window),
+	        .guest_epoch   = Low(m_guest_epoch),
+	        .tick          = Low(m_scheduler.CurrentTick()),
+	        .buffers       = Low(m_buffer_changes),
+	        .writes        = Low(DirtyGeneration()),
 	        .registrations = registered,
-	        .owned         = owned};
+	        .owned         = owned,
+	        .images        = images};
 	return result;
 }
 
@@ -3352,15 +3360,17 @@ uint64_t BufferCache::ImageReadMin() {
 
 BufferCache::Obtained& BufferCache::ObtainedSlot(uint64_t vaddr, uint64_t size) {
 	if (m_obtained.empty()) {
-		m_obtained.resize(size_t {1} << OBTAINED_BITS);
+		m_obtained.resize(size_t {1} << BIG_OBTAINED_BITS);
 	}
-	return m_obtained[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull) >> (64u - OBTAINED_BITS)];
+	// An entry left by the other size answers for its own range only, and holds in the same state.
+	const auto bits = DrawFeatures::On(DrawFeatures::BigTable) ? BIG_OBTAINED_BITS : OBTAINED_BITS;
+	return m_obtained[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull) >> (64u - bits)];
 }
 
 BufferId BufferCache::EnsureBuffer(uint64_t vaddr, uint64_t size) {
 	auto&      last = ObtainedSlot(vaddr, size);
 	const bool same = last.vaddr == vaddr && last.size == size;
-	if (same && last.owned == m_buffer_changes) {
+	if (same && last.owned == Low(m_buffer_changes)) {
 		BindingMemo::g_stats.finds_kept++;
 		if (BindingMemo::BufferLevel() == 2 && !HoldsRange(vaddr, size)) {
 			BindingMemo::g_stats.buffers_wrong++;
@@ -3370,7 +3380,7 @@ BufferId BufferCache::EnsureBuffer(uint64_t vaddr, uint64_t size) {
 	BindingMemo::g_stats.finds_full++;
 	const auto id = FindBuffer(vaddr, size);
 	if (same) {
-		last.owned = m_buffer_changes;
+		last.owned = Low(m_buffer_changes);
 	}
 	return id;
 }
@@ -3398,14 +3408,16 @@ BindingMemo::ReadAnswer BufferCache::RepeatableRead(uint64_t vaddr, uint64_t siz
 	const auto& last       = ObtainedSlot(vaddr, size);
 	const bool  image_read = is_texel_buffer || size >= ImageReadMin();
 	if (last.buffer == nullptr || last.vaddr != vaddr || last.size != size ||
-	    last.window != m_draw_window || last.guest_epoch != m_guest_epoch ||
-	    last.tick != m_scheduler.CurrentTick() || last.buffers != m_buffer_changes ||
+	    last.window != Low(m_draw_window) || last.guest_epoch != Low(m_guest_epoch) ||
+	    last.tick != Low(m_scheduler.CurrentTick()) || last.buffers != Low(m_buffer_changes) ||
 	    (image_read ? last.images != Images::None ||
-	                      last.registrations != m_texture_cache.Registrations()
+	                      last.registrations != Low(m_texture_cache.Registrations())
 	                : last.images == Images::Some)) {
 		return {};
 	}
-	return {last.buffer, last.buffer == &m_stream_buffer, last.position, last.writes};
+	const auto writes = DirtyGeneration();
+	return {last.buffer, last.buffer == &m_stream_buffer, last.position,
+	        last.writes == Low(writes) ? writes : ~writes};
 }
 
 bool BufferCache::RepeatRead(const BindingMemo::ReadAnswer& answer) {

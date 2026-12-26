@@ -31,6 +31,8 @@ constexpr std::string_view LIVE_NAMES[] = {
     "KYTY_ALPHA_VIEW_READS_RED", "KYTY_HTILE_COPY_KEEPS_DEPTH", "KYTY_ARRAY_VIEW_OFFSET",
     "KYTY_PARTIAL_GPU_WRITES", "KYTY_LABEL_PASS",          "KYTY_TARGET_MEMO",
     "KYTY_CLEAR_DRAW",
+    "KYTY_LEAN_MEASURE",       "KYTY_BIG_TABLE",           "KYTY_SHADER_MEMOS",
+    "KYTY_SRT_PREFETCH",       "KYTY_KEEP_DRAW_STATE",
 };
 
 bool IsLive(std::string_view name) {

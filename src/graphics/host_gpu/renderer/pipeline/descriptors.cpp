@@ -23,6 +23,7 @@
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/drawFeatures.h"
 #include "graphics/host_gpu/renderer/drawReuse.h"
 #include "graphics/host_gpu/renderer/helperPass.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
@@ -1179,14 +1180,29 @@ void RenderExecutor::RefreshBindings(const ShaderStageRuntime& runtime,
 }
 
 StageMemo* RenderExecutor::MemoOf(const PreparedBindings& prepared) {
+	constexpr uint32_t Bits  = 8;
+	size_t             stage = m_stage_memos.size();
 	for (size_t i = 0; i < m_graphics_bindings.vertex.size(); i++) {
 		if (&prepared == &m_graphics_bindings.vertex[i]) {
-			return &m_stage_memos[i];
+			stage = i;
 		}
 	}
-	return &prepared == &m_graphics_bindings.pixel ? &m_stage_memos[3]
-	       : &prepared == &m_compute_bindings      ? &m_stage_memos[4]
-	                                               : nullptr;
+	if (&prepared == &m_graphics_bindings.pixel) {
+		stage = 3;
+	} else if (&prepared == &m_compute_bindings) {
+		stage = 4;
+	}
+	if (stage == m_stage_memos.size()) {
+		return nullptr;
+	}
+	auto& memos = m_stage_memos[stage];
+	if (memos.empty()) {
+		memos.resize(size_t {1} << Bits);
+	}
+	// Slots name their shader, so two shaders may share a memo.
+	return DrawFeatures::On(DrawFeatures::ShaderMemos)
+	           ? &memos[(prepared.runtime->module->id * 0x9e3779b97f4a7c15ull) >> (64u - Bits)]
+	           : &memos.front();
 }
 
 void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,

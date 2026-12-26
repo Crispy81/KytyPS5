@@ -13,6 +13,7 @@
 #include "common/timer.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/drawFeatures.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -508,6 +509,11 @@ void WindowContext::ProcessEvent(double time_s) {
 			case SDLK_F3:
 				if (pressed) {
 					ToggleCheatsPanel();
+				}
+				return;
+			case SDLK_F5:
+				if (pressed) {
+					DrawFeatures::ToggleTest();
 				}
 				return;
 			case SDLK_F7:
@@ -1074,8 +1080,8 @@ void WindowContext::UpdateTitle(uint64_t frame_num, double current_fps) {
 
 	const auto* device_name = graphic_ctx.GetPhysicalDeviceProperties().deviceName.data();
 	auto text = fmt::format(
-	    "{}[{} | {}] {}{}{}{}{}{}[{}] [{}], frame: {}, fps: {:.0f}",
-	    VideoRecorderActive() ? "[REC F10] " : "", KYTY_BUILD_LABEL, build_type,
+	    "{}{}[{} | {}] {}{}{}{}{}{}[{}] [{}], frame: {}, fps: {:.0f}",
+	    DrawFeatures::TestStatus(), VideoRecorderActive() ? "[REC F10] " : "", KYTY_BUILD_LABEL, build_type,
 	    (has_title ? title : ""), (has_title ? ", " : ""), (has_title_id ? title_id : ""),
 	    (has_title_id ? ", " : ""), (has_app_ver ? app_ver : ""), (has_app_ver ? " " : ""),
 	    device_name, processor_name, frame_num, current_fps);

@@ -260,9 +260,10 @@ private:
 	// The current draw's targets; PrepareDrawRenderState resolves them again for each draw.
 	DrawTargets                           m_targets;
 	PreparedBindings                     m_compute_bindings;
-	// What was bound last: three vertex stages, pixel, compute. Null for other bindings.
+	// What the shader in prepared.runtime bound last: three vertex stages, pixel, compute. Null for
+	// other bindings.
 	[[nodiscard]] StageMemo* MemoOf(const PreparedBindings& prepared);
-	std::array<StageMemo, 5> m_stage_memos;
+	std::array<std::vector<StageMemo>, 5> m_stage_memos; // Each by shader: see MemoOf.
 	std::vector<ImageId>                  m_bound_images;
 	std::vector<vk::DescriptorImageInfo>  m_descriptor_images;
 	std::vector<vk::WriteDescriptorSet>   m_descriptor_writes;

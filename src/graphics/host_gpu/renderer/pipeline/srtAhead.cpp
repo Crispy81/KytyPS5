@@ -5,6 +5,7 @@
 #include "common/threadUsage.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/renderer/bindingMemo.h"
+#include "graphics/host_gpu/renderer/drawFeatures.h"
 #include "graphics/host_gpu/renderer/srtFingerprint.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "kernel/memory.h"
@@ -71,6 +72,11 @@ struct Job {
 	uint64_t                   fingerprint = 0; // Of the specialization made; 0: none.
 	std::vector<Run>           runs;
 	std::vector<uint32_t>      words;
+	// For PrefetchAfter, which may look at a job that already serves another draw: only where to
+	// fetch from. Jobs are never freed.
+	std::atomic<Job*>          next {nullptr}; // Made after this one.
+	std::atomic<const void*>   runs_at {nullptr};
+	std::atomic<const void*>   words_at {nullptr};
 };
 
 namespace {
@@ -148,6 +154,27 @@ Shared& G() {
 
 void Count(Stat stat, uint64_t value = 1) {
 	G().stats[stat].fetch_add(value, std::memory_order_relaxed);
+}
+
+// Counts of the GPU thread, apart from those the other threads write all the time.
+struct alignas(64) OwnCounts {
+	std::array<std::atomic<uint64_t>, StatCount> values {};
+};
+OwnCounts g_gpu_counts;
+
+void CountOwn(Stat stat, uint64_t value = 1) {
+	g_gpu_counts.values[stat].fetch_add(value, std::memory_order_relaxed);
+}
+
+void Prefetch(const void* address, size_t lines) {
+#if defined(__clang__) || defined(__GNUC__)
+	for (size_t i = 0; address != nullptr && i < lines; i++) {
+		__builtin_prefetch(static_cast<const char*>(address) + i * 64u);
+	}
+#else
+	(void)address;
+	(void)lines;
+#endif
 }
 
 void Release(Job* job) {
@@ -250,6 +277,8 @@ private:
 			IR::IoAll(m_writer, job.specialization);
 			job.fingerprint = XXH3_64bits(m_writer.bytes.data(), m_writer.bytes.size());
 		}
+		job.runs_at.store(job.runs.data(), std::memory_order_relaxed);
+		job.words_at.store(job.words.data(), std::memory_order_relaxed);
 		return true;
 	}
 
@@ -758,6 +787,11 @@ private:
 		job->program           = program;
 		job->key               = job_key;
 		job->hash              = hash;
+		job->next.store(nullptr, std::memory_order_relaxed);
+		if (m_last_job != nullptr) {
+			m_last_job->next.store(job, std::memory_order_relaxed);
+		}
+		m_last_job = job;
 		job->refs.store(2u, std::memory_order_relaxed);
 		job->state.store(State::Queued, std::memory_order_release);
 		Count(Made);
@@ -859,6 +893,7 @@ private:
 	std::vector<uint32_t>                             m_pairs;
 	std::vector<Job*>                                 m_batch;
 	std::vector<Job*>                                 m_free;
+	Job*                                              m_last_job = nullptr;
 	Item                                              m_item;
 	Registers*                                        m_state   = nullptr;
 	uint64_t                                          m_packets = 0;
@@ -892,9 +927,24 @@ void Start() {
 	LOGF("SrtAhead: preparing shader tables with %u workers\n", workers);
 }
 
+// Draws take the jobs in the order they were made: what the next one compares, and the head of the
+// one after it. Another processor wrote both.
+void PrefetchAfter(const Job& job) {
+	if (!DrawFeatures::On(DrawFeatures::SrtPrefetch)) {
+		return;
+	}
+	if (const auto* next = job.next.load(std::memory_order_relaxed); next != nullptr) {
+		Prefetch(next->runs_at.load(std::memory_order_relaxed), 2);
+		Prefetch(next->words_at.load(std::memory_order_relaxed), 4);
+		if (const auto* after = next->next.load(std::memory_order_relaxed); after != nullptr) {
+			Prefetch(after, (sizeof(Job) + 63u) / 64u);
+		}
+	}
+}
+
 bool Unchanged(const Job& job) {
 	KYTY_HOST_SCOPE("prog.ahead-check");
-	Count(CheckedWords, job.words.size());
+	CountOwn(CheckedWords, job.words.size());
 	return std::ranges::all_of(job.runs, [&](const Run& run) {
 		return LibKernel::Memory::CompareWalkerWords(
 		    run.address, std::span(job.words).subspan(run.first, run.count), run.table);
@@ -968,7 +1018,7 @@ bool Adopt(ProgramInfo& info, const IR::SrtRuntime& runtime, IR::ResourceSnapsho
 	    runtime.user_data.size() > MaxUserData || runtime.workgroup_counts.size() > 3u) {
 		return false;
 	}
-	Count(Lookups);
+	CountOwn(Lookups);
 	if (runtime.indirect_args_address != 0u) {
 		Count(IndirectArgs);
 		return false;
@@ -1019,7 +1069,8 @@ bool Adopt(ProgramInfo& info, const IR::SrtRuntime& runtime, IR::ResourceSnapsho
 			}
 			info.attached = job;
 			Judge(info, true);
-			Count(Adopted);
+			CountOwn(Adopted);
+			PrefetchAfter(*job);
 			return true;
 		} else {
 			why = Changed;
@@ -1029,7 +1080,7 @@ bool Adopt(ProgramInfo& info, const IR::SrtRuntime& runtime, IR::ResourceSnapsho
 	}
 	if (why != Changed && info.attached != nullptr && info.attached->hash == hash &&
 	    info.attached->key == key && Unchanged(*info.attached)) {
-		Count(Reused);
+		CountOwn(Reused);
 		return true;
 	}
 	Count(why);
@@ -1078,7 +1129,10 @@ void Report(double seconds) {
 	}
 	std::array<double, StatCount> rate {};
 	for (uint32_t i = 0; i < StatCount; i++) {
-		rate[i] = static_cast<double>(g.stats[i].exchange(0, std::memory_order_relaxed)) / seconds;
+		rate[i] = static_cast<double>(
+		              g.stats[i].exchange(0, std::memory_order_relaxed) +
+		              g_gpu_counts.values[i].exchange(0, std::memory_order_relaxed)) /
+		          seconds;
 	}
 	const auto list = [&](uint32_t first, uint32_t last) {
 		std::string text;
