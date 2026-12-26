@@ -190,7 +190,10 @@ std::function<void()> CommandRecorder::TakeReport(double seconds) {
 	const auto full     = std::exchange(m_full, 0);
 	const auto busy_ns  = m_busy_ns.exchange(0);
 	const auto sleeps   = m_sleeps.exchange(0);
-	return [seconds, commands, full, busy_ns, sleeps, waits = std::move(waits)]() mutable {
+	const auto submits  = m_submissions.exchange(0);
+	const auto submit_ns = m_submit_ns.exchange(0);
+	return [seconds, commands, full, busy_ns, sleeps, submits, submit_ns,
+	        waits = std::move(waits)]() mutable {
 		Waits total;
 		for (const auto& [where, wait]: waits) {
 			total.count += wait.count;
@@ -203,6 +206,11 @@ std::function<void()> CommandRecorder::TakeReport(double seconds) {
 		     static_cast<double>(sleeps) / seconds,
 		     static_cast<double>(total.count) / seconds, static_cast<double>(total.ns) / 1e6 / seconds,
 		     static_cast<double>(full) / seconds);
+		if (submits != 0) {
+			LOGF("RecordThread: submitted %.0f/s, %.1f ms/s of its time\n",
+			     static_cast<double>(submits) / seconds,
+			     static_cast<double>(submit_ns) / 1e6 / seconds);
+		}
 		std::ranges::sort(waits, [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
 		for (size_t i = 0; i < std::min<size_t>(waits.size(), 6); i++) {
 			const auto& [where, wait] = waits[i];

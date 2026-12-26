@@ -27,6 +27,7 @@ constexpr std::array<Entry, Count> Entries {{
     {ShaderMemos, "KYTY_SHADER_MEMOS"},
     {SrtPrefetch, "KYTY_SRT_PREFETCH"},
     {KeepDrawState, "KYTY_KEEP_DRAW_STATE"},
+    {SubmitThread, "KYTY_SUBMIT_THREAD"},
 }};
 
 constexpr uint32_t Rounds         = 3;
@@ -44,6 +45,7 @@ struct Phase {
 };
 
 struct Test {
+	uint32_t           all = 0; // The features whose switches were on at the start.
 	std::vector<Phase> phases;
 	size_t             index = 0;
 	Clock::time_point  phase_start;
@@ -70,8 +72,8 @@ void Apply(uint32_t mask) {
 	::Common::HostProfile::g_lean.store((mask & LeanMeasure) != 0, std::memory_order_relaxed);
 }
 
-uint32_t MaskOf(uint32_t without) {
-	return without == AllOff ? 0u : without == Nothing ? All : All & ~uint32_t {Entries[without].feature};
+uint32_t MaskOf(uint32_t all, uint32_t without) {
+	return without == AllOff ? 0u : without == Nothing ? all : all & ~uint32_t {Entries[without].feature};
 }
 
 uint64_t Draws() {
@@ -136,9 +138,12 @@ void Report(const std::vector<Phase>& phases) {
 			sum += saved;
 			count++;
 		}
+		if (count == 0) {
+			continue; // Its switch is off, or no frames were measured.
+		}
 		LOGF("SpeedTest: %s saves %.2f ms a frame (each time:%s)\n",
 		     without == AllOff ? "everything together" : Entries[without].name,
-		     count != 0 ? sum / count : 0.0, each.c_str());
+		     sum / count, each.c_str());
 	}
 }
 
@@ -149,15 +154,19 @@ std::optional<Test>& Current() {
 
 void Begin(Clock::time_point now) {
 	auto& test = Current().emplace();
+	test.all   = Switches();
 	for (uint32_t round = 0; round < Rounds; round++) {
 		for (uint32_t without = 0; without <= AllOff; without++) {
+			if (without != AllOff && (test.all & Entries[without].feature) == 0) {
+				continue;
+			}
 			test.phases.push_back({.without = Nothing});
 			test.phases.push_back({.without = without});
 		}
 	}
 	test.phases.push_back({.without = Nothing});
 	test.phase_start = now;
-	Apply(MaskOf(test.phases.front().without));
+	Apply(MaskOf(test.all, test.phases.front().without));
 	g_percent.store(0, std::memory_order_relaxed);
 	::Log::WriteToConsoleAndLog("SpeedTest: started, stand still until the title no longer shows it\n");
 }
@@ -195,12 +204,12 @@ void Step(Test& test, Clock::time_point now, double frame_ms) {
 	test.phase_start = now;
 	g_percent.store(static_cast<int>(test.index * 85u / test.phases.size()), std::memory_order_relaxed);
 	if (test.index < test.phases.size()) {
-		Apply(MaskOf(test.phases[test.index].without));
+		Apply(MaskOf(test.all, test.phases[test.index].without));
 		return;
 	}
 	Report(test.phases);
 	// Last, what this thread executes with everything on.
-	Apply(All);
+	Apply(test.all);
 	test.sampling = true;
 	::Common::BusyThreadSampler::SampleCurrentThread(SampleSeconds);
 }

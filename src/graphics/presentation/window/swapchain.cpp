@@ -526,6 +526,7 @@ void Swapchain::Destroy() {
 	auto& graphics = m_window.graphic_ctx;
 
 	{
+		graphics.WaitForQueuedSubmissions();
 		Common::LockGuard queue_lock(graphics.queue_mutex);
 		RequireVulkanSuccess(graphics.queue.waitIdle(), "wait for swapchain queue");
 	}
@@ -994,6 +995,7 @@ Swapchain::Status Swapchain::Present() {
 
 	vk::Result result;
 	{
+		m_window.graphic_ctx.WaitForQueuedSubmissions();
 		Common::LockGuard lock(m_window.graphic_ctx.queue_mutex);
 		result = m_window.graphic_ctx.queue.presentKHR(&present);
 	}

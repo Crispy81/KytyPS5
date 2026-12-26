@@ -2240,7 +2240,7 @@ BufferCache::CopyList BufferCache::StartCopies(const std::vector<CopyWindow>& wi
 	m_scheduler.ProfileMark("buffer-download");
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
-	const auto              native = command.Handle();
+	const auto              native = command.WorkStream();
 	const vk::MemoryBarrier before {
 	    .srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
 	    .dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite};
@@ -2946,7 +2946,7 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	m_scheduler.ProfileMark("buffer-upload");
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
-	const auto              native = command.Handle();
+	const auto              native = command.WorkStream();
 	const vk::MemoryBarrier before {
 	    .srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
 		                 vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite,

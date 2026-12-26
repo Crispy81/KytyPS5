@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_BLITHELPER_H_
 
 #include "common/common.h"
+#include "graphics/host_gpu/renderer/commandStream.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <compare>
@@ -29,7 +30,7 @@ public:
 	[[nodiscard]] static bool CanClearColorSlices(vk::Format format);
 	// Inside a rendering of `slices` layers of one color target: clears each slice whose dword
 	// slice * colors.size() + slot in `predicates` is set to colors[slot], in one draw.
-	void ClearColorSlices(vk::CommandBuffer command, vk::Format format, uint32_t samples,
+	void ClearColorSlices(const CommandStream& command, vk::Format format, uint32_t samples,
 	                      vk::Rect2D area, uint32_t slices, vk::Buffer predicates,
 	                      std::span<const vk::ClearColorValue> colors);
 

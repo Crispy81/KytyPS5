@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -141,6 +142,51 @@ public:
 		Do([=](vk::CommandBuffer to) { to.dispatchIndirect(buffer, offset); });
 	}
 
+	void copyBuffer(vk::Buffer source, vk::Buffer destination, uint32_t count,
+	                const vk::BufferCopy* regions) const {
+		// In parts, so that a long list fits in the ring. The regions do not overlap, so neither
+		// the parts nor their order matter.
+		const uint32_t most = m_recorder != nullptr ? 4096u : count;
+		for (uint32_t first = 0; first < count; first += most) {
+			const auto        part = std::min(most, count - first);
+			const auto* const kept = Keep(regions + first, part);
+			Do([=](vk::CommandBuffer to) { to.copyBuffer(source, destination, part, kept); });
+		}
+	}
+	void fillBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::DeviceSize size,
+	                uint32_t value) const {
+		Do([=](vk::CommandBuffer to) { to.fillBuffer(buffer, offset, size, value); });
+	}
+	void clearColorImage(vk::Image image, vk::ImageLayout layout, const vk::ClearColorValue* color,
+	                     uint32_t count, const vk::ImageSubresourceRange* ranges) const {
+		color  = Keep(color, 1);
+		ranges = Keep(ranges, count);
+		Do([=](vk::CommandBuffer to) { to.clearColorImage(image, layout, color, count, ranges); });
+	}
+	void clearDepthStencilImage(vk::Image image, vk::ImageLayout layout,
+	                            const vk::ClearDepthStencilValue* value, uint32_t count,
+	                            const vk::ImageSubresourceRange* ranges) const {
+		value  = Keep(value, 1);
+		ranges = Keep(ranges, count);
+		Do([=](vk::CommandBuffer to) {
+			to.clearDepthStencilImage(image, layout, value, count, ranges);
+		});
+	}
+	void clearAttachments(uint32_t count, const vk::ClearAttachment* attachments,
+	                      uint32_t rect_count, const vk::ClearRect* rects) const {
+		attachments = Keep(attachments, count);
+		rects       = Keep(rects, rect_count);
+		Do([=](vk::CommandBuffer to) {
+			to.clearAttachments(count, attachments, rect_count, rects);
+		});
+	}
+
+	void resetQueryPool(vk::QueryPool pool, uint32_t first, uint32_t count) const {
+		Do([=](vk::CommandBuffer to) { to.resetQueryPool(pool, first, count); });
+	}
+	void writeTimestamp(vk::PipelineStageFlagBits stage, vk::QueryPool pool, uint32_t query) const {
+		Do([=](vk::CommandBuffer to) { to.writeTimestamp(stage, pool, query); });
+	}
 	void beginQuery(vk::QueryPool pool, uint32_t query, vk::QueryControlFlags flags) const {
 		Do([=](vk::CommandBuffer to) { to.beginQuery(pool, query, flags); });
 	}
@@ -154,6 +200,14 @@ public:
 		Do([](vk::CommandBuffer to) { to.endConditionalRenderingEXT(); });
 	}
 
+	void setViewport(uint32_t first, uint32_t count, const vk::Viewport* viewports) const {
+		viewports = Keep(viewports, count);
+		Do([=](vk::CommandBuffer to) { to.setViewport(first, count, viewports); });
+	}
+	void setScissor(uint32_t first, uint32_t count, const vk::Rect2D* scissors) const {
+		scissors = Keep(scissors, count);
+		Do([=](vk::CommandBuffer to) { to.setScissor(first, count, scissors); });
+	}
 	void setViewportWithCount(uint32_t count, const vk::Viewport* viewports) const {
 		viewports = Keep(viewports, count);
 		Do([=](vk::CommandBuffer to) { to.setViewportWithCount(count, viewports); });

@@ -1068,6 +1068,7 @@ struct SystemOverlay::Impl {
 	void FinishSplash() {
 		g_splash_active.store(false, std::memory_order_release);
 		if (splash_dds[0] || splash_dds[1]) {
+			graphics.WaitForQueuedSubmissions();
 			Common::LockGuard lock(graphics.queue_mutex);
 			RequireVulkanSuccess(graphics.queue.waitIdle(), "retire splash images");
 			splash_dds = {};
@@ -2068,6 +2069,7 @@ struct SystemOverlay::Impl {
 		rendering.pColorAttachments    = &color;
 		command.beginRendering(rendering);
 		{
+			graphics.WaitForQueuedSubmissions();
 			Common::LockGuard queue_lock(graphics.queue_mutex);
 			ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(),
 			                                static_cast<VkCommandBuffer>(command));

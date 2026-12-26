@@ -95,7 +95,9 @@ inline bool g_guest_compute_queue = false;
 
 class CommandScheduler {
 public:
-	CommandScheduler(RenderContext& context, GraphicContext& graphics);
+	// rendering: the scheduler of the GPU thread, whose submissions the recording thread may make
+	// (KYTY_SUBMIT_THREAD).
+	CommandScheduler(RenderContext& context, GraphicContext& graphics, bool rendering = false);
 	~CommandScheduler();
 	KYTY_CLASS_NO_COPY(CommandScheduler);
 
@@ -172,12 +174,13 @@ private:
 		~CommandPool();
 		KYTY_CLASS_NO_COPY(CommandPool);
 
-		vk::CommandBuffer Commit();
+		// recorder: may still record into command buffers of the pool; null without one.
+		vk::CommandBuffer Commit(CommandRecorder* recorder);
 
 	private:
 		static constexpr size_t GrowStep = 4;
 
-		size_t Grow();
+		size_t Grow(CommandRecorder* recorder);
 
 		GraphicContext&                m_graphics;
 		MasterSemaphore&               m_master;
@@ -219,6 +222,14 @@ private:
 	static void ReportDeviceLost(std::string_view error);
 
 	void BeginNext();
+	// Submissions go through the recording thread.
+	[[nodiscard]] bool QueuesSubmissions() const;
+	// Where the scheduler's own commands go.
+	[[nodiscard]] CommandStream OwnStream() const {
+		return QueuesSubmissions() ? m_command.Stream() : CommandStream(m_command.Handle());
+	}
+	// Under queue_mutex.
+	[[nodiscard]] vk::Result SubmitToQueue(vk::CommandBuffer buffer, const SubmitInfo& submit) const;
 	void PriorityOperationsThread(std::stop_token stop);
 	void QueueOperation(Common::UniqueFunction<void>&& operation, bool priority, GuestTouch touch);
 	void RunOperation(Common::UniqueFunction<void>&& operation);
@@ -227,6 +238,7 @@ private:
 	MasterSemaphore              m_master;
 	RenderContext&               m_context;
 	GraphicContext&              m_graphics;
+	const bool                   m_rendering_thread;
 	CommandPool                  m_command_pool;
 	std::unique_ptr<DescriptorHeap> m_helper_sets; // Made at first use; its sets live by m_master.
 	CommandBuffer                m_command;

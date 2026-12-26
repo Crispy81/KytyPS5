@@ -217,7 +217,7 @@ vk::Pipeline BlitHelper::GetClearPipeline(PipelineKey key) {
 	return pipeline;
 }
 
-void BlitHelper::ClearColorSlices(vk::CommandBuffer command, vk::Format format, uint32_t samples,
+void BlitHelper::ClearColorSlices(const CommandStream& command, vk::Format format, uint32_t samples,
                                   vk::Rect2D area, uint32_t slices, vk::Buffer predicates,
                                   std::span<const vk::ClearColorValue> colors) {
 	std::array<std::array<float, 4>, TileManager::ColorClearSlots> values {};

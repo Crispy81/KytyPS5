@@ -2457,7 +2457,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 				for (uint32_t slice = 0; slice < count && expand; slice++) {
 					m_buffer_cache.MarkColorMetadataChecked(run(slice), mip.size, keys);
 				}
-				const auto command = m_scheduler.Current().Handle();
+				const auto command = m_scheduler.Current().WorkStream();
 				const auto area    = [&] {
 					KYTY_HOST_SCOPE("targets.clear-gpu.begin");
 					return BeginColorRendering(image, view.format, view.base_level, image_first, count,
@@ -2490,7 +2490,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 							const vk::ConditionalRenderingBeginInfoEXT predicate {
 							    .buffer = predicates,
 							    .offset = (slice * clears.size() + key) * sizeof(uint32_t)};
-							command.beginConditionalRenderingEXT(&predicate);
+							command.beginConditionalRenderingEXT(predicate);
 							command.clearAttachments(1, &clears[key], 1, &rect);
 							command.endConditionalRenderingEXT();
 						}
@@ -3625,30 +3625,30 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 		}
 	}
 	command.EndRendering();
+	const auto stream = command.WorkStream();
 	// Transfer clears use the backing format; aliased clears must encode through their view.
 	if (format != image.backing.format || (image.info.IsVolume() && !full_image)) {
 		EXIT_NOT_IMPLEMENTED(range.aspectMask != vk::ImageAspectFlagBits::eColor ||
 		                     range.levelCount != 1);
 		BeginColorRendering(image, format, range.baseMipLevel, range.baseArrayLayer,
-		                    range.layerCount, &clear, command.Handle());
-		command.Handle().endRendering();
+		                    range.layerCount, &clear, stream);
+		stream.endRendering();
 		CommitGpuWrite(image);
 		return;
 	}
 	image.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {},
-	              command.Handle());
+	              stream);
 	auto native_range = range;
 	if (image.info.IsVolume()) {
 		native_range.baseArrayLayer = 0;
 		native_range.layerCount     = 1;
 	}
 	if (range.aspectMask == vk::ImageAspectFlagBits::eColor) {
-		command.Handle().clearColorImage(image.backing.image, vk::ImageLayout::eTransferDstOptimal,
-		                                 &clear.color, 1, &native_range);
+		stream.clearColorImage(image.backing.image, vk::ImageLayout::eTransferDstOptimal, &clear.color,
+		                       1, &native_range);
 	} else {
-		command.Handle().clearDepthStencilImage(image.backing.image,
-		                                        vk::ImageLayout::eTransferDstOptimal,
-		                                        &clear.depthStencil, 1, &native_range);
+		stream.clearDepthStencilImage(image.backing.image, vk::ImageLayout::eTransferDstOptimal,
+		                              &clear.depthStencil, 1, &native_range);
 	}
 	CommitGpuWrite(image);
 }
@@ -3656,7 +3656,7 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 vk::Rect2D TextureCache::BeginColorRendering(Image& image, vk::Format format, uint32_t level,
                                              uint32_t layer, uint32_t layers,
                                              const vk::ClearValue* clear,
-                                             vk::CommandBuffer     command) {
+                                             const CommandStream&  command) {
 	ImageViewInfo view {};
 	view.format      = format;
 	view.type        = layers == 1 ? vk::ImageViewType::e2D : vk::ImageViewType::e2DArray;
@@ -3683,7 +3683,7 @@ vk::Rect2D TextureCache::BeginColorRendering(Image& image, vk::Format format, ui
 	rendering.layerCount           = layers;
 	rendering.colorAttachmentCount = 1;
 	rendering.pColorAttachments    = &attachment;
-	command.beginRendering(&rendering);
+	command.beginRendering(rendering);
 	return rendering.renderArea;
 }
 

@@ -893,6 +893,8 @@ static bool KeepDraw(const HW::Context& regs) {
 // real depth comparison count, so clears and copies (compare always) keep waiting.
 // 1: depth-only draws, whose colour target registers may still hold an earlier small target.
 // 2: single triangles and quads (cards, decals) that only write depth or fill several targets.
+// 4: the same with one colour target. A full-screen pass with a depth comparison, such as fog or a
+// light, looks alike and is missing for the same moment, once.
 struct GeometryKind {
 	bool leftover_target = false;
 	bool card            = false;
@@ -912,7 +914,8 @@ static GeometryKind BackgroundGeometry(const HW::Context& regs) {
 	}
 	const bool depth_only = purpose == DrawPurpose::DepthOnly && targets == 0;
 	return {.leftover_target = (wanted & 1u) != 0 && depth_only,
-	        .card            = (wanted & 2u) != 0 && (depth_only || targets >= 2u)};
+	        .card            = ((wanted & 2u) != 0 && (depth_only || targets >= 2u)) ||
+	                           ((wanted & 4u) != 0 && targets == 1u)};
 }
 
 // KYTY_DROP_LOG=1: remembers every draw dropped because its shaders or pipeline were not ready,

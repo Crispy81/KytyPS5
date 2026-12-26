@@ -35,6 +35,15 @@ public:
 
 	// The command buffer later commands go to. Nothing may be queued.
 	void SetTarget(vk::CommandBuffer target);
+	// The same in the queue: the commands pushed after this go to it.
+	void PushTarget(vk::CommandBuffer target) {
+		Push([this, target](vk::CommandBuffer /*before*/) { m_target = target; });
+	}
+	// For a pushed command that submitted a command buffer: how long that took.
+	void NoteSubmission(uint64_t ns) {
+		m_submissions.fetch_add(1, std::memory_order_relaxed);
+		m_submit_ns.fetch_add(ns, std::memory_order_relaxed);
+	}
 
 	// Queues function(command buffer). It is copied as bytes; what it points to must come from Copy
 	// or outlive the command.
@@ -119,7 +128,8 @@ private:
 	uint64_t m_full        = 0;
 	std::map<std::pair<const char*, uint32_t>, Waits> m_waits;
 
-	// Set while nothing is queued; the release of m_write makes it visible to the thread.
+	// Set while nothing is queued, where the release of m_write makes it visible to the thread, or
+	// by the thread itself.
 	vk::CommandBuffer m_target = nullptr;
 
 	alignas(64) std::atomic<uint64_t> m_write {0};
@@ -129,6 +139,8 @@ private:
 	std::atomic<bool>                 m_stop {false};
 	std::atomic<uint64_t>             m_busy_ns {0};
 	std::atomic<uint64_t>             m_sleeps {0};
+	std::atomic<uint64_t>             m_submissions {0};
+	std::atomic<uint64_t>             m_submit_ns {0};
 	std::thread                       m_thread;
 };
 

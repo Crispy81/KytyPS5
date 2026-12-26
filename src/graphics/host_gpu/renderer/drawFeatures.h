@@ -8,8 +8,8 @@
 #include <string>
 
 // Savings in the work per draw that can be turned on and off while a game runs, and a test that
-// measures what each one saves (F5): the player stands still for about two minutes while it
-// leaves out one after the other, always between two stretches with all of them on.
+// measures what each one saves (F5): the player stands still for up to two minutes while it leaves
+// out one after the other, always between two stretches with every one on whose switch is on.
 namespace Libs::Graphics::DrawFeatures {
 
 enum Feature : uint32_t {
@@ -25,9 +25,12 @@ enum Feature : uint32_t {
 	SrtPrefetch = 1u << 3u,
 	// KYTY_KEEP_DRAW_STATE: a draw resets only the parts of its state that the last one filled.
 	KeepDrawState = 1u << 4u,
+	// KYTY_SUBMIT_THREAD: the recording thread (KYTY_RECORD_THREAD) also hands the rendering's
+	// command buffers to the driver, and buffer uploads, fills and image clears go through it, so
+	// that the GPU thread rarely waits for it.
+	SubmitThread = 1u << 5u,
 };
-inline constexpr uint32_t Count = 5;
-inline constexpr uint32_t All   = (1u << Count) - 1u;
+inline constexpr uint32_t Count = 6;
 
 inline std::atomic<uint32_t> g_mask {0}; // Written by the GPU thread.
 

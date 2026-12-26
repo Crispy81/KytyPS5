@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/drawFeatures.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -20,28 +21,44 @@ CommandBuffer::CommandBuffer(CommandScheduler& scheduler)
     : m_context(scheduler.Context()), m_graphics(scheduler.Graphics()),
       m_recorder(CommandRecorder::Enabled() ? std::make_unique<CommandRecorder>() : nullptr) {}
 
-void CommandBuffer::Begin() {
+CommandStream CommandBuffer::WorkStream(const std::source_location& where) const {
+	return DrawFeatures::On(DrawFeatures::SubmitThread) ? Stream() : CommandStream(Handle(where));
+}
+
+void CommandBuffer::Begin(bool queued) {
 	EXIT_IF(m_rendering || IsInvalid());
+	const auto begin = [](vk::CommandBuffer buffer) {
+		vk::CommandBufferBeginInfo begin_info {};
+		begin_info.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
+
+		auto result = buffer.begin(&begin_info);
+
+		EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	};
+	if (queued) {
+		m_recorder->PushTarget(m_buffer);
+		m_recorder->Push(begin);
+		return;
+	}
 	auto buffer = Handle();
 	if (m_recorder != nullptr) {
 		m_recorder->SetTarget(buffer);
 	}
-
-	vk::CommandBufferBeginInfo begin_info {};
-	begin_info.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
-
-	auto result = buffer.begin(&begin_info);
-
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	begin(buffer);
 }
 
-void CommandBuffer::End() const {
+void CommandBuffer::End(bool queued) const {
 	EndRendering();
-	auto buffer = Handle();
+	const auto end = [](vk::CommandBuffer buffer) {
+		auto result = buffer.end();
 
-	auto result = buffer.end();
-
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+		EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	};
+	if (queued) {
+		m_recorder->Push(end);
+	} else {
+		end(Handle());
+	}
 }
 
 void CommandBuffer::BeginRendering(const RenderState& state) const {

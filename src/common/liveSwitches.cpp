@@ -33,6 +33,7 @@ constexpr std::string_view LIVE_NAMES[] = {
     "KYTY_CLEAR_DRAW",
     "KYTY_LEAN_MEASURE",       "KYTY_BIG_TABLE",           "KYTY_SHADER_MEMOS",
     "KYTY_SRT_PREFETCH",       "KYTY_KEEP_DRAW_STATE",
+    "KYTY_SUBMIT_THREAD",
 };
 
 bool IsLive(std::string_view name) {

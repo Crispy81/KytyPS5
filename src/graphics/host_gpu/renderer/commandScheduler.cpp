@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/renderer/bindingMemo.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/drawFeatures.h"
 #include "graphics/host_gpu/renderer/drawReuse.h"
 #include "graphics/host_gpu/renderer/pipelineParts.h"
 #include "graphics/host_gpu/renderer/slowDraws.h"
@@ -87,7 +88,11 @@ CommandScheduler::CommandPool::~CommandPool() {
 	m_graphics.device.destroyCommandPool(m_pool, nullptr);
 }
 
-size_t CommandScheduler::CommandPool::Grow() {
+size_t CommandScheduler::CommandPool::Grow(CommandRecorder* recorder) {
+	// Recording into any command buffer of the pool counts as using the pool.
+	if (recorder != nullptr) {
+		recorder->Drain();
+	}
 	const auto first = m_ticks.size();
 	m_ticks.resize(first + GrowStep);
 	m_buffers.resize(first + GrowStep);
@@ -101,7 +106,7 @@ size_t CommandScheduler::CommandPool::Grow() {
 	return first;
 }
 
-vk::CommandBuffer CommandScheduler::CommandPool::Commit() {
+vk::CommandBuffer CommandScheduler::CommandPool::Commit(CommandRecorder* recorder) {
 	auto       gpu_tick = m_master.KnownGpuTick();
 	const auto search   = [this, &gpu_tick](size_t begin, size_t end) -> std::optional<size_t> {
 		for (size_t index = begin; index < end; ++index) {
@@ -124,7 +129,7 @@ vk::CommandBuffer CommandScheduler::CommandPool::Commit() {
 		found = search(0, m_hint);
 	}
 	if (!found) {
-		found           = Grow();
+		found           = Grow(recorder);
 		m_ticks[*found] = m_master.CurrentTick();
 	}
 
@@ -136,8 +141,8 @@ bool CommandScheduler::InDeferredOperation() noexcept {
 	return g_deferred_callback_scheduler != nullptr;
 }
 
-CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics)
-    : m_master(graphics), m_context(context), m_graphics(graphics),
+CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics, bool rendering)
+    : m_master(graphics), m_context(context), m_graphics(graphics), m_rendering_thread(rendering),
       m_command_pool(graphics, m_master), m_command(*this),
       m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {
 	std::scoped_lock lock(g_schedulers_mutex);
@@ -392,8 +397,8 @@ vk::DescriptorSet CommandScheduler::CommitHelperSet(vk::DescriptorSetLayout layo
 
 CommandBuffer& CommandScheduler::BeginCommand() {
 	EXIT_IF(!m_command.IsInvalid());
-	m_command.m_buffer = m_command_pool.Commit();
-	m_command.Begin();
+	m_command.m_buffer = m_command_pool.Commit(m_command.Recorder());
+	m_command.Begin(QueuesSubmissions());
 	m_dynamic_state.Invalidate();
 	GpuTimeBegin();
 	ProfileBegin();
@@ -417,9 +422,9 @@ void CommandScheduler::GpuTimeBegin() {
 		// The ring is full of unread results; drop this command buffer's timing.
 		return;
 	}
-	m_command.Handle().resetQueryPool(m_gpu_time_pool, slot * 2u, 2u);
-	m_command.Handle().writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, m_gpu_time_pool,
-	                                  slot * 2u);
+	const auto stream = OwnStream();
+	stream.resetQueryPool(m_gpu_time_pool, slot * 2u, 2u);
+	stream.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, m_gpu_time_pool, slot * 2u);
 	m_gpu_time_ticks[slot]  = UINT64_MAX;
 	m_gpu_time_joined[slot] = HalvesCompare::Joined();
 }
@@ -1335,49 +1340,59 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	m_command.EndRendering();
 	if (m_gpu_time_pool != nullptr &&
 	    m_gpu_time_ticks[m_gpu_time_slot % GpuTimeSlots] == UINT64_MAX) {
-		m_command.Handle().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
-		                                  m_gpu_time_pool,
-		                                  (m_gpu_time_slot % GpuTimeSlots) * 2u + 1u);
+		OwnStream().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_gpu_time_pool,
+		                           (m_gpu_time_slot % GpuTimeSlots) * 2u + 1u);
 	}
 	if (MappedGuestBuffers() || ZeroCopyRequested()) {
 		// Device writes reach mapped VRAM and imported guest memory only through a host-domain
 		// dependency.
 		const vk::MemoryBarrier host_barrier {.srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
 		                                      .dstAccessMask = vk::AccessFlagBits::eHostRead};
-		m_command.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-		                                   vk::PipelineStageFlagBits::eHost, {}, 1, &host_barrier,
-		                                   0, nullptr, 0, nullptr);
+		OwnStream().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+		                            vk::PipelineStageFlagBits::eHost, {}, 1, &host_barrier, 0,
+		                            nullptr, 0, nullptr);
 	}
 	ProfileEnd();
-	m_command.End();
+	const bool queued = QueuesSubmissions();
+	m_command.End(queued);
 	const auto buffer   = m_command.m_buffer;
 	auto&      graphics = m_graphics;
 	EXIT_IF(graphics.queue == nullptr);
 
-	vk::Result result;
+	vk::Result result = vk::Result::eSuccess;
 	uint64_t   tick;
-	{
+	if (queued) {
+		// The tick is given out here, so everything that waits for it can do so before the driver
+		// has the command buffer. Other users of the queue wait for the submission itself first
+		// (WaitForQueuedSubmissions).
+		tick = m_master.NextTick();
+		submit.AddSignal(m_master.Handle(), tick);
+		graphics.submissions_queued.fetch_add(1, std::memory_order_release);
+		auto* const recorder = m_command.Recorder();
+		recorder->Push([this, recorder, buffer, submit, tick](vk::CommandBuffer /*target*/) {
+			const auto start = std::chrono::steady_clock::now();
+			vk::Result submitted;
+			{
+				Common::LockGuard lock(m_graphics.queue_mutex);
+				submitted = SubmitToQueue(buffer, submit);
+			}
+			if (submitted != vk::Result::eSuccess) {
+				EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(submitted).c_str(),
+				     tick);
+			}
+			m_graphics.submissions_done.fetch_add(1, std::memory_order_release);
+			recorder->NoteSubmission(static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(
+			        std::chrono::steady_clock::now() - start)
+			        .count()));
+		});
+		recorder->Publish();
+	} else {
+		graphics.WaitForQueuedSubmissions();
 		Common::LockGuard lock(graphics.queue_mutex);
 		tick = m_master.NextTick();
 		submit.AddSignal(m_master.Handle(), tick);
-
-		vk::TimelineSemaphoreSubmitInfo timeline_info {};
-		timeline_info.waitSemaphoreValueCount   = submit.num_wait_semaphores;
-		timeline_info.pWaitSemaphoreValues      = submit.wait_ticks.data();
-		timeline_info.signalSemaphoreValueCount = submit.num_signal_semaphores;
-		timeline_info.pSignalSemaphoreValues    = submit.signal_ticks.data();
-
-		vk::SubmitInfo submit_info {};
-		submit_info.pNext                = &timeline_info;
-		submit_info.waitSemaphoreCount   = submit.num_wait_semaphores;
-		submit_info.pWaitSemaphores      = submit.wait_semaphores.data();
-		submit_info.pWaitDstStageMask    = submit.wait_stages.data();
-		submit_info.commandBufferCount   = 1;
-		submit_info.pCommandBuffers      = &buffer;
-		submit_info.signalSemaphoreCount = submit.num_signal_semaphores;
-		submit_info.pSignalSemaphores    = submit.signal_semaphores.data();
-
-		result = graphics.queue.submit(1, &submit_info, nullptr);
+		result = SubmitToQueue(buffer, submit);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
 	GpuTimeEnd(tick);
@@ -1390,6 +1405,31 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 
 	m_command.m_buffer = nullptr;
 	return tick;
+}
+
+bool CommandScheduler::QueuesSubmissions() const {
+	return m_rendering_thread && m_command.Recorder() != nullptr &&
+	       DrawFeatures::On(DrawFeatures::SubmitThread);
+}
+
+vk::Result CommandScheduler::SubmitToQueue(vk::CommandBuffer buffer, const SubmitInfo& submit) const {
+	vk::TimelineSemaphoreSubmitInfo timeline_info {};
+	timeline_info.waitSemaphoreValueCount   = submit.num_wait_semaphores;
+	timeline_info.pWaitSemaphoreValues      = submit.wait_ticks.data();
+	timeline_info.signalSemaphoreValueCount = submit.num_signal_semaphores;
+	timeline_info.pSignalSemaphoreValues    = submit.signal_ticks.data();
+
+	vk::SubmitInfo submit_info {};
+	submit_info.pNext                = &timeline_info;
+	submit_info.waitSemaphoreCount   = submit.num_wait_semaphores;
+	submit_info.pWaitSemaphores      = submit.wait_semaphores.data();
+	submit_info.pWaitDstStageMask    = submit.wait_stages.data();
+	submit_info.commandBufferCount   = 1;
+	submit_info.pCommandBuffers      = &buffer;
+	submit_info.signalSemaphoreCount = submit.num_signal_semaphores;
+	submit_info.pSignalSemaphores    = submit.signal_semaphores.data();
+
+	return m_graphics.queue.submit(1, &submit_info, nullptr);
 }
 
 void CommandScheduler::BeginNext() {

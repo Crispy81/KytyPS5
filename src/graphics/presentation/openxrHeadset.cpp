@@ -396,6 +396,7 @@ bool CopyToSwapchain(const VulkanImage& staging) {
 	uint32_t                    image = 0;
 	XrSwapchainImageAcquireInfo acquire {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
 	{
+		g.graphics->WaitForQueuedSubmissions();
 		Common::LockGuard queue_lock(g.graphics->queue_mutex);
 		if (!Ok(xrAcquireSwapchainImage(g.swapchain, &acquire, &image), "acquire")) {
 			return false;
@@ -430,6 +431,7 @@ bool CopyToSwapchain(const VulkanImage& staging) {
 		(void)g.graphics->device.resetFences(1, &g.fence);
 		vk::Result result {};
 		{
+			g.graphics->WaitForQueuedSubmissions();
 			Common::LockGuard queue_lock(g.graphics->queue_mutex);
 			result = g.graphics->queue.submit(1, &submit, g.fence);
 		}
@@ -438,6 +440,7 @@ bool CopyToSwapchain(const VulkanImage& staging) {
 		             vk::Result::eSuccess;
 	}
 	XrSwapchainImageReleaseInfo release {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+	g.graphics->WaitForQueuedSubmissions();
 	Common::LockGuard           queue_lock(g.graphics->queue_mutex);
 	return Ok(xrReleaseSwapchainImage(g.swapchain, &release), "release") && copied;
 }
@@ -520,6 +523,7 @@ void ThreadMain() {
 		PollInput(frame.predictedDisplayTime);
 		XrFrameBeginInfo begin {XR_TYPE_FRAME_BEGIN_INFO};
 		{
+			g.graphics->WaitForQueuedSubmissions();
 			Common::LockGuard queue_lock(g.graphics->queue_mutex);
 			if (!Ok(xrBeginFrame(g.session, &begin), "xrBeginFrame")) {
 				continue;
@@ -537,6 +541,7 @@ void ThreadMain() {
 			end.layerCount = 1;
 			end.layers     = &layers;
 		}
+		g.graphics->WaitForQueuedSubmissions();
 		Common::LockGuard queue_lock(g.graphics->queue_mutex);
 		(void)Ok(xrEndFrame(g.session, &end), "xrEndFrame");
 	}
@@ -696,6 +701,7 @@ void OpenXrShutdown() {
 		return;
 	}
 	{
+		g.graphics->WaitForQueuedSubmissions();
 		Common::LockGuard queue_lock(g.graphics->queue_mutex);
 		(void)g.graphics->device.waitIdle();
 	}

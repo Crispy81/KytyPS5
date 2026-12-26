@@ -118,6 +118,10 @@ public:
 	}
 	// For the commands of draws and dispatches: queued for the recording thread when there is one.
 	[[nodiscard]] CommandStream Stream() const { return {m_buffer, m_recorder.get()}; }
+	// For uploads, fills and clears between them: queued as well with KYTY_SUBMIT_THREAD, otherwise
+	// the command buffer itself, like Handle().
+	[[nodiscard]] CommandStream
+	WorkStream(const std::source_location& where = std::source_location::current()) const;
 	[[nodiscard]] CommandRecorder* Recorder() const noexcept { return m_recorder.get(); }
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
@@ -133,8 +137,9 @@ private:
 		m_shaders     = &shaders;
 	}
 
-	void Begin();
-	void End() const;
+	// queued: by the recording thread, after everything queued before.
+	void Begin(bool queued);
+	void End(bool queued) const;
 	// Rendering begins and ends in the queue while it holds commands, else directly.
 	[[nodiscard]] CommandStream RenderingStream() const {
 		return {m_buffer,

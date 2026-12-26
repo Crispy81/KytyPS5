@@ -19,11 +19,11 @@ bool BoundTablesEnabled() {
 	return enabled;
 }
 
-void SetHelperDescriptors(CommandScheduler& scheduler, vk::CommandBuffer command,
+void SetHelperDescriptors(CommandScheduler& scheduler, const CommandStream& command,
                           vk::PipelineBindPoint point, vk::DescriptorSetLayout set_layout,
                           vk::PipelineLayout layout, uint32_t count,
                           const vk::WriteDescriptorSet* writes) {
-	if (TableCheck::Enabled() && command != scheduler.Current().Stream().Target()) {
+	if (TableCheck::Enabled() && command.Target() != scheduler.Current().Stream().Target()) {
 		EXIT("TableCheck: one of the emulator's own passes records in an earlier command buffer\n");
 	}
 	if (!BoundTablesEnabled()) {
@@ -41,7 +41,7 @@ void SetHelperDescriptors(CommandScheduler& scheduler, vk::CommandBuffer command
 	command.bindDescriptorSets(point, layout, 0, 1, &set, 0, nullptr);
 }
 
-void BindHelperPass(CommandScheduler& scheduler, vk::CommandBuffer command,
+void BindHelperPass(CommandScheduler& scheduler, const CommandStream& command,
                     vk::PipelineBindPoint point, vk::Pipeline pipeline,
                     vk::DescriptorSetLayout set_layout, vk::PipelineLayout layout, uint32_t count,
                     const vk::WriteDescriptorSet* writes) {

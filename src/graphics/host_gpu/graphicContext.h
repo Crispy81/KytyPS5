@@ -6,7 +6,9 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/vulkanCommon.h" // IWYU pragma: export
 
+#include <atomic>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <map>
 #include <mutex>
@@ -83,6 +85,19 @@ struct GraphicContext {
 	Common::Mutex                      queue_mutex;
 	uint32_t                           queue_family = static_cast<uint32_t>(-1);
 	vk::Queue                          queue        = nullptr;
+	// KYTY_SUBMIT_THREAD: submissions of the rendering that were queued for the recording thread,
+	// and those of them that reached the driver.
+	std::atomic<uint64_t>              submissions_queued {0};
+	std::atomic<uint64_t>              submissions_done {0};
+
+	// Before any other use of the queue, and before taking queue_mutex, which the recording thread
+	// needs: everything submitted so far is in the queue, in its order.
+	void WaitForQueuedSubmissions() const {
+		const auto queued = submissions_queued.load(std::memory_order_acquire);
+		while (submissions_done.load(std::memory_order_acquire) < queued) {
+			std::this_thread::yield();
+		}
+	}
 
 	[[nodiscard]] const vk::PhysicalDeviceProperties& GetPhysicalDeviceProperties() const {
 		return physical_device_properties;
