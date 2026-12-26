@@ -2265,13 +2265,15 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
 		                    std::chrono::steady_clock::now() - begin).count();
 		static uint32_t logged = 0;
-		if (ms >= 50 && logged < 300) {
+		if (ms >= 20 && logged < 1000) {
 			logged++;
 			const auto& rt = ctx.GetRenderTarget(0);
-			LOGF("SyncPipeline: %u ms, target=0x%016" PRIx64 " %ux%u z_test=%d ps=0x%016" PRIx64 "\n",
+			LOGF("SyncPipeline: %u ms, target=0x%016" PRIx64 " %ux%u z_test=%d zfunc=%u mask=0x%08x ps=0x%016" PRIx64 "\n",
 			     static_cast<uint32_t>(ms), static_cast<uint64_t>(rt.base.addr),
 			     static_cast<uint32_t>(rt.attrib2.width) + 1u,
 			     static_cast<uint32_t>(rt.attrib2.height) + 1u, ctx.GetDepthControl().z_enable ? 1 : 0,
+			     static_cast<uint32_t>(ctx.GetDepthControl().zfunc),
+			     static_cast<uint32_t>(ctx.GetRenderTargetMask()),
 			     ps_active ? ps_input_info.stage.module->info.shader_hash : uint64_t {0});
 		}
 	}

@@ -18,6 +18,7 @@ namespace {
 // Every switch whose code reads it through this module.
 constexpr std::string_view LIVE_NAMES[] = {
     "KYTY_INSPECT_SHADERS",    "KYTY_INSPECT_ALWAYS",      "KYTY_INSPECT_MAX",
+    "KYTY_BACKGROUND_DRAWS",
     "KYTY_SKIP_WORK",          "KYTY_FRESH_SHADERS",       "KYTY_DEPTH_FUNC",
     "KYTY_DEPTH_BIAS_SHADERS", "KYTY_DEPTH_BIAS_CONSTANT", "KYTY_DEPTH_BIAS_SLOPE",
     "KYTY_FORCE_DEPTH_ALWAYS", "KYTY_SKIP_DEPTH_SHADERS",  "KYTY_TRACE_DRAWS",

@@ -887,6 +887,33 @@ static bool KeepDraw(const HW::Context& regs) {
 	}
 }
 
+// KYTY_BACKGROUND_DRAWS=<sum>, off by default: scene geometry that PrepareDrawRenderState would
+// otherwise take for a feedback pass and wait for while its shaders compile. Only draws with a
+// real depth comparison count, so clears and copies (compare always) keep waiting.
+// 1: depth-only draws, whose colour target registers may still hold an earlier small target.
+// 2: single triangles and quads (cards, decals) that only write depth or fill several targets.
+struct GeometryKind {
+	bool leftover_target = false;
+	bool card            = false;
+};
+
+static GeometryKind BackgroundGeometry(const HW::Context& regs) {
+	static thread_local LiveSwitches::Cached<uint64_t> kinds(
+	    [] { return LiveSwitches::Number("KYTY_BACKGROUND_DRAWS", 0); });
+	const auto wanted = kinds.Value();
+	if (wanted == 0) return {};
+	const auto purpose = PurposeOf(regs);
+	const auto zfunc   = regs.GetDepthControl().zfunc;
+	if (purpose == DrawPurpose::Paint || zfunc == 0u || zfunc == 7u) return {};
+	uint32_t targets = 0;
+	for (uint32_t mask = regs.GetRenderTargetMask(); mask != 0; mask >>= 4u) {
+		targets += (mask & 0xfu) != 0 ? 1u : 0u;
+	}
+	const bool depth_only = purpose == DrawPurpose::DepthOnly && targets == 0;
+	return {.leftover_target = (wanted & 1u) != 0 && depth_only,
+	        .card            = (wanted & 2u) != 0 && (depth_only || targets >= 2u)};
+}
+
 // KYTY_DROP_LOG=1: remembers every draw dropped because its shaders or pipeline were not ready,
 // forgets it once the same draw (shaders, target, indices) runs, and lists those that never came
 // back with the state of the image they should have filled. GPU thread only.
@@ -1169,7 +1196,9 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		// depth tested, which the feedback passes above never are.
 		const bool  small_scene = small_target && !full_screen && AsyncSmallScenes() &&
 		                         buffer.GetRegisters().GetDepthControl().z_enable;
-		cache.SetSyncCompile(full_screen || (small_target && !small_scene) ||
+		const auto  geometry = BackgroundGeometry(buffer.GetRegisters());
+		cache.SetSyncCompile((full_screen && !geometry.card) ||
+		                     (small_target && !small_scene && !geometry.leftover_target) ||
 		                     KeepDraw(buffer.GetRegisters()));
 		cache.GetGraphicsPrograms(buffer, state);
 	}

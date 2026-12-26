@@ -118,6 +118,32 @@ jobs:
           Get-ChildItem $bin -Filter "llvm-prof*" | ForEach-Object { Write-Host "Found $($_.FullName)" }
           Get-Command llvm-profdata -All -ErrorAction SilentlyContinue |
             ForEach-Object { Write-Host "On the path: $($_.Source)"; & $_.Source --version }
+          if ($mode -eq "use") {
+            # The compiler's own llvm-profdata reads the recordings made with this compiler.
+            $tool = Join-Path $bin "llvm-profdata.exe"
+            if (-not (Test-Path $tool)) { $tool = (Get-Command llvm-profdata -ErrorAction Stop).Source }
+            New-Item -ItemType Directory -Force _Build/pgo | Out-Null
+            $raw = @()
+            foreach ($file in Get-ChildItem tools/pgo -Filter "*.profraw.gz") {
+              $out = Join-Path (Resolve-Path _Build/pgo) $file.BaseName
+              $source = [IO.Compression.GZipStream]::new([IO.File]::OpenRead($file.FullName), [IO.Compression.CompressionMode]::Decompress)
+              $target = [IO.File]::Create($out)
+              $source.CopyTo($target)
+              $target.Dispose()
+              $source.Dispose()
+              $raw += $out
+            }
+            if ($raw.Count -eq 0) { Write-Host "No recordings in tools/pgo"; exit 1 }
+            & $tool merge -o _Build/pgo/merged.profdata @raw
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            & $tool show --topn=20 _Build/pgo/merged.profdata
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            # Named after its contents, so that sccache never reuses objects made with another one.
+            $hash = (Get-FileHash _Build/pgo/merged.profdata -Algorithm SHA256).Hash.Substring(0, 16).ToLowerInvariant()
+            Rename-Item _Build/pgo/merged.profdata "kyty_$hash.profdata"
+            $profile_path = (Resolve-Path "_Build/pgo/kyty_$hash.profdata").Path.Replace("\", "/")
+            "profile=$profile_path" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          }
           exit 0
 
       - name: Configure
@@ -128,6 +154,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release ^
             -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON ^
             -DKYTY_PGO=${{ steps.pgo.outputs.mode }} ^
+            "-DKYTY_PGO_PROFILE=${{ steps.pgo.outputs.profile }}" ^
             -DKYTY_BUILD_ORIGIN=%KYTY_BUILD_ORIGIN% ^
             -DKYTY_BUILD_REPOSITORY=%KYTY_BUILD_REPOSITORY% ^
             -DKYTY_RELEASE_TAG=${{ needs.metadata.outputs.release_tag }} ^
@@ -188,6 +215,15 @@ jobs:
           name: KytyPS5-Windows-x64
           path: _Build/windows/install/**
           if-no-files-found: error
+
+      # Any later compiler reads the merged form, unlike the raw recordings.
+      - name: Upload merged profile
+        if: steps.pgo.outputs.mode == 'use'
+        uses: actions/upload-artifact@v4
+        with:
+          name: KytyPS5-Profile
+          path: _Build/pgo/*.profdata
+          if-no-files-found: warn
 
       # The linker map turns sampled addresses into function names.
       - name: Upload linker map
